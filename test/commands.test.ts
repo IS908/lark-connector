@@ -1,0 +1,254 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { CommandHandler, HANDOFF_PROMPT, type AccessControl } from '../src/app/command-handler.js';
+import { parseCommand } from '../src/domain/commands.js';
+import { deferred, failedRun, makeKit, okRun, processResult, tick, turn, type Kit, type SpawnFn } from './helpers/runner-kit.js';
+
+function fakeAccess(): AccessControl & { calls: unknown[] } {
+  const lists = { allowed_user_ids: [] as string[], allowed_chat_ids: [] as string[], group_no_mention_chat_ids: [] as string[] };
+  const calls: unknown[] = [];
+  return {
+    calls,
+    snapshot: () => ({ ...lists }),
+    async mutate(args) {
+      calls.push(args);
+      const list = lists[args.list];
+      const has = list.includes(args.value);
+      if (args.action === 'add' && !has) list.push(args.value);
+      if (args.action === 'remove' && has) list.splice(list.indexOf(args.value), 1);
+      return { changed: args.action === 'add' ? !has : has, snapshot: { ...lists } };
+    },
+  };
+}
+
+async function setup(spawn: SpawnFn, env: Record<string, string> = {}, agents?: Parameters<typeof makeKit>[0]['agents']) {
+  const kit = await makeKit({ spawn, agents, env: { LARK_OWNER_OPEN_ID: 'ou_owner', ...env } });
+  const access = fakeAccess();
+  const handler = new CommandHandler({ runner: kit.runner, registry: kit.registry, sessions: kit.sessions, chatDefaults: kit.chatDefaults, access, config: kit.config });
+  const run = (text: string, senderId = 'ou_user', chatId = 'oc_1') => handler.handle(parseCommand(text)!, { chatId, senderId });
+  return { kit, access, handler, run };
+}
+const session = (kit: Kit, key = 'chat:oc_1') => kit.sessions.get(key);
+
+test('parseCommand', () => {
+  assert.equal(parseCommand('hello'), null);
+  assert.equal(parseCommand('/unknown'), null);
+  assert.equal(parseCommand('/newspaper'), null);
+  assert.equal(parseCommand('/new thing'), null);
+  assert.equal(parseCommand('not /agent'), null);
+  assert.deepEqual(parseCommand('/agent'), { kind: 'agent-show' });
+  assert.deepEqual(parseCommand('  /AGENT  '), { kind: 'agent-show' });
+  assert.deepEqual(parseCommand('/agent b'), { kind: 'agent-switch', agentId: 'b', fresh: false });
+  assert.deepEqual(parseCommand('/agent  b  --fresh'), { kind: 'agent-switch', agentId: 'b', fresh: true });
+  assert.deepEqual(parseCommand('/agent --fresh b'), { kind: 'agent-switch', agentId: 'b', fresh: true });
+  assert.deepEqual(parseCommand('/model'), { kind: 'model-show' });
+  assert.deepEqual(parseCommand('/model reset'), { kind: 'model-reset' });
+  assert.deepEqual(parseCommand('/model my model "x"; $(id)'), { kind: 'model-set', name: 'my model "x"; $(id)' });
+  assert.deepEqual(parseCommand('/new'), { kind: 'new' });
+  assert.deepEqual(parseCommand('/stop'), { kind: 'stop' });
+  assert.deepEqual(parseCommand('/help'), { kind: 'help' });
+  assert.deepEqual(parseCommand('/access add user ou_1'), { kind: 'access', args: ['add', 'user', 'ou_1'] });
+  assert.equal(parseCommand('/agent a b c')!.kind, 'invalid');
+  assert.equal(parseCommand('/agent --fresh')!.kind, 'invalid');
+  assert.equal(parseCommand('/stop please')!.kind, 'invalid', 'a stop request with extra words must not be queued behind the turn');
+  assert.equal(parseCommand('/stop now!')!.kind, 'invalid');
+});
+
+test('a leading @mention placeholder does not hide the command', () => {
+  assert.deepEqual(parseCommand('@_user_1 /agent b'), { kind: 'agent-switch', agentId: 'b', fresh: false });
+});
+
+test('/agent shows the current agent and every agent with its status', async () => {
+  const { run } = await setup(async () => okRun('s', 'x'), {}, { a: {}, b: { probe: { available: false, detail: 'command not found: fake-b' } } });
+  const { reply } = await run('/agent');
+  assert.match(reply, /Fake a/);
+  assert.match(reply, /command not found: fake-b/);
+  assert.match(reply, /workspace-write/);
+});
+
+test('switch to unknown or disabled agent is rejected with the available list', async () => {
+  const { kit, run } = await setup(async () => okRun('s', 'x'), {}, { a: {}, b: { probe: { available: false, detail: 'gone' } }, c: {} });
+  for (const target of ['ghost', 'b']) {
+    const { reply } = await run(`/agent ${target}`);
+    assert.match(reply, /a/);
+    assert.match(reply, /\bc\b/);
+    assert.equal((await session(kit))?.agent ?? null, null);
+  }
+  assert.equal(kit.calls.length, 0);
+});
+
+test('switching to the agent already in use changes nothing', async () => {
+  const { kit, run } = await setup(async () => okRun('sid-a', 'x'));
+  await kit.runner.runChatTurn(turn());
+  await run('/agent a');
+  assert.equal((await session(kit))?.sessionId, 'sid-a');
+  assert.equal(kit.calls.length, 1);
+});
+
+test('handoff: old agent summarises, new agent starts fresh with pendingHandoff', async () => {
+  let n = 0;
+  const { kit, run } = await setup(async () => (++n === 1 ? okRun('sid-a', 'chat reply') : okRun('sid-a', 'we discussed X and decided Y')));
+  await kit.runner.runChatTurn(turn());
+  const { reply } = await run('/agent b');
+  const summaryRequest = kit.adapters.a.requests[1];
+  assert.deepEqual([summaryRequest.resumeSessionId, summaryRequest.sandbox, summaryRequest.prompt], ['sid-a', 'read-only', HANDOFF_PROMPT]);
+  assert.equal(kit.calls[1].timeoutMs, 120000);
+  const rec = await session(kit);
+  assert.deepEqual([rec?.agent, rec?.sessionId, rec?.sessionAgent], ['b', null, null]);
+  assert.deepEqual([rec?.pendingHandoff?.from, rec?.pendingHandoff?.summary], ['Fake a', 'we discussed X and decided Y']);
+  assert.match(reply, /Fake b/);
+  assert.match(reply, /交接/);
+});
+
+test('handoff failure falls back to fresh and says so', async () => {
+  let n = 0;
+  const { kit, run } = await setup(async () => (++n === 1 ? okRun('sid-a', 'x') : failedRun('boom')));
+  await kit.runner.runChatTurn(turn());
+  const { reply } = await run('/agent b');
+  const rec = await session(kit);
+  assert.deepEqual([rec?.agent, rec?.sessionId, rec?.pendingHandoff], ['b', null, undefined]);
+  assert.match(reply, /交接失败/);
+  assert.match(reply, /不继承/);
+});
+
+test('handoff timeout falls back to fresh', async () => {
+  let n = 0;
+  const { kit, run } = await setup(async () => (++n === 1 ? okRun('sid-a', 'x') : processResult({ timedOut: true, exitCode: null })));
+  await kit.runner.runChatTurn(turn());
+  const { reply } = await run('/agent b');
+  assert.equal((await session(kit))?.pendingHandoff, undefined);
+  assert.match(reply, /交接失败/);
+});
+
+test('--fresh skips the summary run', async () => {
+  const { kit, run } = await setup(async () => okRun('sid-a', 'x'));
+  await kit.runner.runChatTurn(turn());
+  await kit.sessions.update('chat:oc_1', 'oc_1', undefined, (r) => ({ ...r, pendingHandoff: { from: 'old', summary: 'stale', createdAt: 1 } }));
+  const { reply } = await run('/agent b --fresh');
+  assert.equal(kit.calls.length, 1);
+  const rec = await session(kit);
+  assert.deepEqual([rec?.agent, rec?.sessionId, rec?.pendingHandoff], ['b', null, undefined]);
+  assert.match(reply, /不继承/);
+});
+
+test('LARK_AGENT_SWITCH_MODE=fresh makes plain /agent a direct switch', async () => {
+  const { kit, run } = await setup(async () => okRun('sid-a', 'x'), { LARK_AGENT_SWITCH_MODE: 'fresh' });
+  await kit.runner.runChatTurn(turn());
+  await run('/agent b');
+  assert.equal(kit.calls.length, 1);
+});
+
+test('no previous session → no summary run even in handoff mode', async () => {
+  const { kit, run } = await setup(async () => okRun('s', 'x'));
+  await run('/agent b');
+  assert.equal(kit.calls.length, 0);
+  assert.equal((await session(kit))?.agent, 'b');
+});
+
+test('commands are refused while a turn is running, except /stop', async () => {
+  const gate = deferred();
+  const { kit, run } = await setup((opts) => new Promise((resolve) => {
+    opts.signal?.addEventListener('abort', () => resolve(processResult({ aborted: true, exitCode: null })));
+    void gate.promise.then(() => resolve(okRun('s', 'done')));
+  }));
+  const running = kit.runner.runChatTurn(turn());
+  await tick(15);
+  for (const text of ['/agent b', '/agent b --fresh', '/model x', '/model reset', '/new']) {
+    assert.match((await run(text)).reply, /\/stop/, text);
+  }
+  assert.equal((await session(kit))?.agent ?? null, null);
+  assert.doesNotMatch((await run('/agent')).reply, /请先/);
+  const { reply } = await run('/stop');
+  assert.match(reply, /已终止/);
+  assert.equal((await running).failure, 'aborted');
+  gate.resolve();
+});
+
+test('/stop with nothing running says so', async () => {
+  const { run } = await setup(async () => okRun('s', 'x'));
+  assert.match((await run('/stop')).reply, /没有在运行/);
+});
+
+test('/model stores raw name per agent; reset removes it; /model shows aliases', async () => {
+  const { kit, run } = await setup(async () => okRun('s', 'x'), { LARK_AGENT_A_MODEL_ALIASES: '{"fast":"a-fast-1"}' }, { a: { defaultModelAliases: { neon: 'neon-high' } }, b: {} });
+  await run('/model neon');
+  assert.deepEqual((await session(kit))?.models, { a: 'neon' });
+  const shown = (await run('/model')).reply;
+  assert.match(shown, /neon-high/);
+  assert.match(shown, /a-fast-1/);
+  await run('/agent b --fresh');
+  await run('/model weird name "q"');
+  assert.deepEqual((await session(kit))?.models, { a: 'neon', b: 'weird name "q"' });
+  await run('/model reset');
+  assert.deepEqual((await session(kit))?.models, { a: 'neon' });
+});
+
+test('/new clears the session and any pending handoff but keeps agent and models', async () => {
+  const { kit, run } = await setup(async () => okRun('sid-a', 'x'));
+  await kit.runner.runChatTurn(turn());
+  await kit.sessions.update('chat:oc_1', 'oc_1', undefined, (r) => ({ ...r, agent: 'a', models: { a: 'm' }, pendingHandoff: { from: 'x', summary: 's', createdAt: 1 } }));
+  await run('/new');
+  const rec = await session(kit);
+  assert.deepEqual([rec?.sessionId, rec?.pendingHandoff, rec?.agent, rec?.models], [null, undefined, 'a', { a: 'm' }]);
+});
+
+test('/access is owner-only', async () => {
+  const { access, run } = await setup(async () => okRun('s', 'x'));
+  assert.match((await run('/access add user ou_new', 'ou_user')).reply, /owner/);
+  assert.equal(access.calls.length, 0);
+  await run('/access add user ou_new', 'ou_owner');
+  assert.deepEqual(access.calls, [{ action: 'add', list: 'allowed_user_ids', value: 'ou_new', updatedBy: 'ou_owner' }]);
+  await run('/access add no-mention oc_grp', 'ou_owner');
+  await run('/access remove chat oc_x', 'ou_owner');
+  assert.deepEqual(access.calls.slice(1).map((c) => (c as { list: string }).list), ['group_no_mention_chat_ids', 'allowed_chat_ids']);
+  assert.match((await run('/access', 'ou_owner')).reply, /ou_new/);
+});
+
+test('/access rejects malformed input and an unset owner', async () => {
+  const { access, run } = await setup(async () => okRun('s', 'x'));
+  for (const text of ['/access add user', '/access add user not-an-id', '/access frobnicate user ou_1', '/access add chat ou_wrong_kind']) {
+    await run(text, 'ou_owner');
+  }
+  assert.equal(access.calls.length, 0);
+  const noOwner = await setup(async () => okRun('s', 'x'), { LARK_OWNER_OPEN_ID: '' });
+  assert.match((await noOwner.run('/access', 'ou_anyone')).reply, /LARK_OWNER_OPEN_ID/);
+});
+
+test('/help lists every command; invalid input explains itself', async () => {
+  const { run } = await setup(async () => okRun('s', 'x'));
+  const help = (await run('/help')).reply;
+  for (const c of ['/agent', '/model', '/new', '/stop', '/access', '/help']) assert.ok(help.includes(c), c);
+  assert.match((await run('/agent a b c')).reply, /\/agent/);
+});
+
+test('/model refuses names that could be read as an option, carry control characters, or are too long', async () => {
+  const { kit, run } = await setup(async () => okRun('s', 'x'));
+  for (const bad of ['--dangerously-skip-permissions', '-m other', 'a\tb', 'x'.repeat(129)]) {
+    const { reply } = await run(`/model ${bad}`);
+    assert.match(reply, /模型名/, bad);
+  }
+  assert.deepEqual((await session(kit))?.models ?? {}, {});
+  await run('/model constructor');
+  assert.deepEqual((await session(kit))?.models, { a: 'constructor' });
+});
+
+test('handoff: the user is told at once, the session is busy meanwhile, and /stop cancels the switch', async () => {
+  let n = 0;
+  const { kit, handler } = await setup((opts) => new Promise((resolve) => {
+    if (++n === 1) { resolve(okRun('sid-a', 'x')); return; }
+    opts.signal?.addEventListener('abort', () => resolve(processResult({ aborted: true, exitCode: null })));
+  }));
+  await kit.runner.runChatTurn(turn());
+  const notes: string[] = [];
+  const ctx = { chatId: 'oc_1', senderId: 'ou_user', notify: async (text: string) => { notes.push(text); } };
+  const switching = handler.handle(parseCommand('/agent b')!, ctx);
+  await tick(20);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /总结/);
+  assert.equal(kit.runner.isRunning('chat:oc_1'), true);
+  assert.match((await handler.handle(parseCommand('/agent b --fresh')!, ctx)).reply, /\/stop/, 'a second switch is refused while the first is summarising');
+  assert.match((await handler.handle(parseCommand('/stop')!, ctx)).reply, /已终止/);
+  assert.match((await switching).reply, /已取消/);
+  const rec = await session(kit);
+  assert.deepEqual([rec?.agent ?? null, rec?.sessionId, rec?.pendingHandoff], [null, 'sid-a', undefined]);
+});

@@ -1,0 +1,174 @@
+// Wiring test: real LarkChannel, real reply sender and access control, fake Feishu client, fake agent processes.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { test } from 'node:test';
+import type { NormalizedMessage } from '@larksuite/channel';
+import { createApp, type App } from '../src/bootstrap/app.js';
+import { appConfig } from '../src/config.js';
+import { accessControlStore } from '../src/infra/lark/runtime-access-control.js';
+import { fakeAdapter } from './helpers/fake-adapter.js';
+import { okRun, processResult, tick, type SpawnFn } from './helpers/runner-kit.js';
+
+interface ApiCall { method: string; args: any }
+
+async function makeApp(spawn: SpawnFn): Promise<{ app: App; calls: ApiCall[]; texts: () => string[] }> {
+  const config = { ...appConfig, defaultAgent: 'a', agentRulesFile: null, progressMaxMessages: 0 };
+  const app = await createApp({ config, adapters: [fakeAdapter('a'), fakeAdapter('b')], spawn, log: () => {} });
+  const calls: ApiCall[] = [];
+  const im = (app.channel.getClient() as any).im.v1;
+  im.message.create = async (args: any) => { calls.push({ method: 'message.create', args }); return { data: { message_id: `om_created_${calls.length}` } }; };
+  im.message.reply = async (args: any) => { calls.push({ method: 'message.reply', args }); return { data: { message_id: `om_replied_${calls.length}` } }; };
+  im.messageReaction.create = async (args: any) => { calls.push({ method: 'reaction.create', args }); return { data: { reaction_id: `r_${calls.length}` } }; };
+  im.messageReaction.delete = async (args: any) => { calls.push({ method: 'reaction.delete', args }); return {}; };
+  const texts = (): string[] => calls.filter((c) => c.method.startsWith('message.')).map((c) => String(c.args?.data?.content ?? ''));
+  return { app, calls, texts };
+}
+
+let seq = 0;
+function sdkMessage(over: Partial<NormalizedMessage> & { content: string }): NormalizedMessage {
+  return {
+    messageId: `om_app_${++seq}`, chatId: 'oc_app', chatType: 'p2p', senderId: 'ou_app_user', rawContentType: 'text',
+    mentionedBot: false, mentionAll: false, mentions: [], resources: [], createTime: Date.now(), ...over,
+  } as unknown as NormalizedMessage;
+}
+async function until(predicate: () => boolean, what: string): Promise<void> {
+  for (let i = 0; i < 300 && !predicate(); i++) await tick(5);
+  assert.equal(predicate(), true, `not reached in time: ${what}`);
+}
+const replyAgent: SpawnFn = async (opts) => okRun(`sid-${opts.invocation.command}`, `answer from ${opts.invocation.command}`);
+
+test('createApp prepares the data directories with private permissions', async () => {
+  const { app } = await makeApp(replyAgent);
+  for (const dir of [appConfig.home, appConfig.sessionsDir, appConfig.inboxDir, appConfig.turnsDir]) {
+    assert.equal(fs.statSync(dir).isDirectory(), true, dir);
+    assert.equal(fs.statSync(dir).mode & 0o077, 0, `${dir} must not be group/world accessible`);
+  }
+  assert.deepEqual(app.registry.statuses().map((s) => [s.id, s.available]), [['a', true], ['b', true]]);
+});
+
+test('a direct message is answered by the agent as a reply to that message', async () => {
+  const { app, calls, texts } = await makeApp(replyAgent);
+  const m = sdkMessage({ content: 'hello' });
+  await app.channel.handleSdkMessageEvent(m);
+  await until(() => texts().some((t) => t.includes('answer from fake-a')), 'agent reply');
+  const reply = calls.find((c) => c.method === 'message.reply');
+  assert.equal(reply?.args?.path?.message_id, m.messageId);
+  assert.equal(reply?.args?.data?.msg_type, 'text', 'a short answer is sent as plain text, not as a card');
+  assert.ok(calls.some((c) => c.method === 'reaction.create'), 'the message was acknowledged');
+});
+
+test('a sender outside the allow-list gets no acknowledgement and no reply', async () => {
+  const { app, calls } = await makeApp(replyAgent);
+  accessControlStore.replaceForTest({ allowed_user_ids: ['ou_someone_else'] });
+  try {
+    await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_blocked', content: 'hello' }));
+    await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_blocked', content: '/agent b' }));
+    await tick(60);
+    assert.deepEqual(calls, []);
+    assert.equal(await app.sessions.get('chat:oc_blocked'), null);
+  } finally {
+    accessControlStore.replaceForTest({});
+  }
+});
+
+test('a group message that does not @mention the bot is ignored; one that does is answered', async () => {
+  const { app, texts } = await makeApp(replyAgent);
+  await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_group', chatType: 'group', content: 'talking among ourselves' } as any));
+  await tick(60);
+  assert.deepEqual(texts(), []);
+  await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_group', chatType: 'group', content: 'what is this', mentionedBot: true } as any));
+  await until(() => texts().length === 1, 'group reply');
+});
+
+test('/agent switches the chat to another agent; the next message is answered by it', async () => {
+  const { app, texts } = await makeApp(replyAgent);
+  await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_switch', content: '/agent b --fresh' }));
+  await until(() => texts().some((t) => t.includes('Fake b')), 'switch confirmation');
+  await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_switch', content: 'hi' }));
+  await until(() => texts().some((t) => t.includes('answer from fake-b')), 'reply from the new agent');
+  assert.equal((await app.sessions.get('chat:oc_switch'))?.sessionAgent, 'b');
+});
+
+test('/stop interrupts a running turn through the real channel queue', async () => {
+  let started = 0;
+  const { app, texts } = await makeApp((opts) => new Promise((resolve) => {
+    started++;
+    opts.signal?.addEventListener('abort', () => resolve(processResult({ aborted: true, exitCode: null })));
+  }));
+  await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_stop', content: 'long job' }));
+  await until(() => started === 1, 'turn started');
+  await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_stop', content: '/stop' }));
+  await until(() => texts().some((t) => t.includes('已终止')), 'stop confirmation');
+  await until(() => !app.runner.isRunning('chat:oc_stop'), 'turn ended');
+});
+
+test('abortAll stops every running turn (used at shutdown)', async () => {
+  let started = 0;
+  const { app } = await makeApp((opts) => new Promise((resolve) => {
+    started++;
+    opts.signal?.addEventListener('abort', () => resolve(processResult({ aborted: true, exitCode: null })));
+  }));
+  await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_x1', content: 'one' }));
+  await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_x2', content: 'two' }));
+  await until(() => started === 2, 'both turns started');
+  assert.equal(app.runner.abortAll(), 2);
+  await until(() => !app.runner.isRunning('chat:oc_x1') && !app.runner.isRunning('chat:oc_x2'), 'both ended');
+});
+
+test('housekeeping removes stale turn directories and old inbox files', async () => {
+  const { app } = await makeApp(replyAgent);
+  const staleTurn = `${appConfig.turnsDir}/turn-stale`;
+  const oldFile = `${appConfig.inboxDir}/old.bin`;
+  fs.mkdirSync(staleTurn, { recursive: true });
+  fs.writeFileSync(oldFile, 'x');
+  const longAgo = new Date(Date.now() - 400 * 3600 * 1000);
+  fs.utimesSync(staleTurn, longAgo, longAgo);
+  fs.utimesSync(oldFile, longAgo, longAgo);
+  await app.housekeeping();
+  assert.deepEqual([fs.existsSync(staleTurn), fs.existsSync(oldFile)], [false, false]);
+});
+
+test('a structured answer is sent as a card whose footer names the agent, model and usage', async () => {
+  const { app, calls } = await makeApp(async () => okRun('sid-card', '## Result\n\n- first point\n- second point\n\n```\ncode\n```'));
+  const m = sdkMessage({ chatId: 'oc_card', content: 'explain' });
+  await app.channel.handleSdkMessageEvent(m);
+  await until(() => calls.some((c) => c.method === 'message.reply'), 'card reply');
+  const reply = calls.find((c) => c.method === 'message.reply');
+  assert.equal(reply?.args?.data?.msg_type, 'interactive');
+  assert.match(String(reply?.args?.data?.content), /Fake a · default · in 10 \/ out 3/);
+});
+
+test('a file the agent creates in its per-turn scratch directory can be sent to the chat', async () => {
+  const { app, calls, texts } = await makeApp(async (opts) => {
+    const env = opts.invocation.env;
+    const scratch = env.LARK_ACTIONS_FILE.replace(/\/actions\.jsonl$/, '');
+    const produced = `${scratch}/chart.txt`;
+    fs.writeFileSync(produced, 'generated by the agent');
+    fs.appendFileSync(env.LARK_ACTIONS_FILE, `${JSON.stringify({ version: 1, token: env.LARK_ACTIONS_TOKEN, type: 'lark_action_request',
+      actions: [{ type: 'send_message', message: { kind: 'file', source: 'local_path', path: produced } }] })}\n`);
+    return okRun('sid-file', 'here is the file');
+  });
+  const im = (app.channel.getClient() as any).im.v1;
+  im.file.create = async (args: any) => { calls.push({ method: 'file.create', args }); return { data: { file_key: 'file_uploaded' } }; };
+  await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_sendfile', content: 'make me a file' }));
+  await until(() => calls.some((c) => c.method === 'file.create'), 'file upload');
+  await until(() => calls.some((c) => c.method.startsWith('message.') && c.args?.data?.msg_type === 'file'), 'file message');
+  assert.equal(texts().some((t) => t.includes('not allowed')), false, 'no rejection notice');
+});
+
+test("the connector's own state is still refused when an agent asks to send it", async () => {
+  const { app, calls, texts } = await makeApp(async (opts) => {
+    const env = opts.invocation.env;
+    fs.appendFileSync(env.LARK_ACTIONS_FILE, `${JSON.stringify({ version: 1, token: env.LARK_ACTIONS_TOKEN, type: 'lark_action_request',
+      actions: [{ type: 'send_message', message: { kind: 'file', source: 'local_path', path: appConfig.accessControlConfigPath } }] })}\n`);
+    return okRun('sid-deny', 'sending it');
+  });
+  fs.writeFileSync(appConfig.accessControlConfigPath, JSON.stringify({ version: 1, revision: 0, allowed_user_ids: [], allowed_chat_ids: [], group_no_mention_chat_ids: [] }));
+  try {
+    await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_deny', content: 'send me your config' }));
+    await until(() => texts().some((t) => t.includes('not allowed')), 'rejection notice');
+    assert.equal(calls.some((c) => c.method === 'file.create'), false);
+  } finally {
+    fs.rmSync(appConfig.accessControlConfigPath, { force: true });
+  }
+});

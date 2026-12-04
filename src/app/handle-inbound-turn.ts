@@ -1,0 +1,236 @@
+import fs from 'node:fs/promises';
+import type { AppConfig } from '../config.js';
+import { parseCommand } from '../domain/commands.js';
+import {
+  createActionChannel, readActions, type ActionChannel, type ActionContext, type ActionHandler,
+} from '../infra/actions/action-channel.js';
+import type { LarkMessage } from '../infra/lark/lark-message.js';
+import type { ReplyRequest, ReplySendResult } from '../infra/lark/reply-sender.js';
+import type { AgentTurnRunner, TurnOutcome } from './agent-turn-runner.js';
+import type { CommandHandler } from './command-handler.js';
+import { ProgressReporter } from './progress-reporter.js';
+import { buildChatPrompt, NO_REPLY_SENTINEL } from './prompt-builder.js';
+
+export interface InboundDeps {
+  runner: AgentTurnRunner;
+  commands: CommandHandler;
+  config: Pick<AppConfig, 'turnsDir' | 'inboxDir' | 'agentRulesFile' | 'progressFirstDelayMs' | 'progressMaxMessages' | 'progressMinIntervalMs'>;
+  sendReply: (request: ReplyRequest) => Promise<ReplySendResult>;
+  /** Removes the "working on it" reaction from a message that will get no reply. */
+  revokeAck: (messageId: string) => void;
+  actionHandlers: ActionHandler[];
+  log?: (line: string) => void;
+}
+
+const MAX_RULES_BYTES = 64 * 1024;
+const MAX_ERROR_CHARS = 300;
+
+/**
+ * Thread id used for session bookkeeping. Only real topic threads (`omt_…`) split a chat into
+ * separate sessions; a quote-reply carries the quoted message id (`om_…`) as its thread and
+ * stays in the chat's session, so the chosen agent and the context follow the user.
+ */
+export function sessionThreadId(message: { threadId?: string }): string | undefined {
+  return message.threadId?.startsWith('omt_') ? message.threadId : undefined;
+}
+
+function imagePathsOf(message: LarkMessage): string[] {
+  if (message.imagePaths?.length) return message.imagePaths;
+  return message.imagePath ? [message.imagePath] : [];
+}
+
+function footer(outcome: TurnOutcome): string {
+  const parts = [outcome.agentDisplayName, outcome.model ?? 'default'];
+  const { inputTokens, outputTokens } = outcome.usage;
+  if (inputTokens !== undefined || outputTokens !== undefined) parts.push(`in ${inputTokens ?? '?'} / out ${outputTokens ?? '?'}`);
+  return parts.join(' · ');
+}
+
+function clip(text: string | undefined): string {
+  const flat = (text ?? '').replace(/\s+/g, ' ').trim();
+  return flat.length <= MAX_ERROR_CHARS ? flat : `${flat.slice(0, MAX_ERROR_CHARS)}…`;
+}
+
+/** What the user is told when a turn did not produce an answer. Null means: say nothing. */
+function failureReply(outcome: TurnOutcome): string | null {
+  const agent = outcome.agentDisplayName;
+  switch (outcome.failure) {
+    case 'aborted': return null; // the /stop command already answered
+    case 'timeout': return `${agent} 这一轮运行超时，已终止（${clip(outcome.errorSummary)}）。可以把任务拆小后再试。`;
+    case 'empty-output': return `${agent} 运行结束，但没有任何输出。可以换个说法再试一次。`;
+    case 'auth': return `${agent} 需要重新登录：请 owner 在本机重新登录这个命令行工具后再试。`;
+    case 'rate-limit': return `${agent} 当前被限流或额度已用完，请稍后再试。`;
+    case 'agent-unavailable': return `${agent} 当前不可用：${clip(outcome.errorSummary)}。可以用 /agent 查看并切换到其他 agent。`;
+    case 'spawn': return `无法启动 ${agent}：${clip(outcome.errorSummary)}`;
+    default: return `${agent} 运行失败：${clip(outcome.errorSummary) || '原因未知'}`;
+  }
+}
+
+/**
+ * The two entry points the channel calls for an inbound message:
+ * `intercept` (before the queue — in-chat commands) and `message` (inside the per-conversation queue).
+ */
+export function createInboundHandlers(deps: InboundDeps): {
+  intercept: (message: LarkMessage) => Promise<boolean>;
+  message: (message: LarkMessage) => Promise<void>;
+} {
+  const log = deps.log ?? (() => {});
+  const handlersByType = new Map(deps.actionHandlers.map((h) => [h.type, h]));
+
+  const safeSend = async (request: ReplyRequest): Promise<boolean> => {
+    try {
+      const result = await deps.sendReply(request);
+      if (result.isError) log(`[inbound] reply failed: ${result.errorText ?? result.statusText}`);
+      return !result.isError;
+    } catch (err) {
+      log(`[inbound] reply failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  };
+
+  const routed = (message: LarkMessage, text: string): ReplyRequest => ({
+    chat_id: message.chatId,
+    text,
+    reply_to: message.messageId,
+    ...(message.threadId ? { thread_id: message.threadId } : {}),
+  });
+
+  const readRules = async (): Promise<string | null> => {
+    if (!deps.config.agentRulesFile) return null;
+    try {
+      const text = await fs.readFile(deps.config.agentRulesFile, 'utf8');
+      return text.length > MAX_RULES_BYTES ? text.slice(0, MAX_RULES_BYTES) : text;
+    } catch {
+      return null;
+    }
+  };
+
+  const runActions = async (channel: ActionChannel, message: LarkMessage, outcome: TurnOutcome): Promise<void> => {
+    const { actions, rejected } = await readActions(channel);
+    const problems = rejected.map((r) => r.reason);
+    const ctx: ActionContext = {
+      chatId: message.chatId,
+      ...(message.threadId ? { threadId: message.threadId } : {}),
+      replyTo: message.messageId,
+      senderId: message.senderId,
+      cwd: outcome.cwd,
+      currentImagePaths: imagePathsOf(message),
+    };
+    for (const action of actions) {
+      const handler = handlersByType.get(action.type);
+      if (!handler) {
+        problems.push(`no handler for action "${action.type}"`);
+        continue;
+      }
+      try {
+        const result = await handler.handle(action, ctx);
+        if (!result.ok) problems.push(result.message);
+      } catch (err) {
+        problems.push(err instanceof Error ? err.message : String(err));
+      }
+    }
+    if (problems.length) {
+      log(`[inbound] ${problems.length} action problem(s) for message ${message.messageId}: ${problems.map((p) => clip(p)).join(' | ')}`);
+      await safeSend({ ...routed(message, `有 ${problems.length} 个附加动作没有执行：\n${problems.map((p) => `- ${clip(p)}`).join('\n')}`), routing: 'standalone' });
+    }
+  };
+
+  return {
+    async intercept(message) {
+      if (message.messageType === 'reaction') return false;
+      // Only the user's own words can carry a command — never quoted or enriched content.
+      const command = parseCommand(message.currentUserText ?? message.text);
+      if (!command) return false;
+      let reply: string;
+      try {
+        ({ reply } = await deps.commands.handle(command, {
+          chatId: message.chatId, threadId: sessionThreadId(message), senderId: message.senderId,
+          notify: async (text) => { await safeSend({ ...routed(message, text), routing: 'standalone' }); },
+        }));
+      } catch (err) {
+        log(`[inbound] command failed: ${err instanceof Error ? err.message : String(err)}`);
+        reply = '这条指令执行失败，请稍后再试。';
+      }
+      // Standalone: a command reply must not count as the answer to a turn that is still running.
+      await safeSend({ ...routed(message, reply), routing: 'standalone' });
+      return true;
+    },
+
+    async message(message) {
+      // An emoji on one of the bot's replies is a turn too, but one the agent may answer with silence:
+      // nothing is sent unless the agent produced a real reply.
+      const isReaction = message.messageType === 'reaction';
+
+      const rules = await readRules();
+      let channel: ActionChannel | null = null;
+      const progress = new ProgressReporter({
+        firstDelayMs: deps.config.progressFirstDelayMs,
+        maxMessages: isReaction ? 0 : deps.config.progressMaxMessages,
+        minIntervalMs: deps.config.progressMinIntervalMs,
+        send: async (text) => { await safeSend({ ...routed(message, text), routing: 'standalone' }); },
+      });
+
+      try {
+        channel = await createActionChannel(deps.config.turnsDir, deps.actionHandlers);
+        const actionChannel = channel;
+        const images = imagePathsOf(message);
+        const hasAttachments = images.length > 0 || (message.filePaths?.length ?? 0) > 0;
+        progress.start();
+        const outcome = await deps.runner.runChatTurn({
+          chatId: message.chatId,
+          threadId: sessionThreadId(message),
+          buildPrompt: (ctx) => buildChatPrompt({
+            message,
+            agentDisplayName: ctx.agentDisplayName,
+            newSession: ctx.newSession,
+            rulesText: ctx.injectRules ? rules : null,
+            handoff: ctx.handoff,
+            actionInstructions: ctx.sandbox === 'read-only' || deps.actionHandlers.length === 0 ? null : actionChannel.promptInstructions,
+            imageInput: ctx.imageInput,
+          }),
+          imagePaths: images,
+          extraWritableDirs: [actionChannel.dir],
+          extraReadableDirs: hasAttachments ? [deps.config.inboxDir] : [],
+          env: actionChannel.env,
+          scratchDir: actionChannel.dir,
+          onEvent: (event) => progress.onEvent(event),
+        });
+        progress.stop();
+        log(`[inbound] turn done message=${message.messageId} chat=${message.chatId} agent=${outcome.agentId} model=${outcome.model ?? 'default'}`
+          + ` ok=${outcome.ok}${outcome.failure ? ` failure=${outcome.failure}` : ''} new_session=${outcome.newSession}`
+          + ` context_reset=${outcome.contextReset} in=${outcome.usage.inputTokens ?? '?'} out=${outcome.usage.outputTokens ?? '?'} ms=${outcome.durationMs}`
+          + (outcome.failure ? ` error=${clip(outcome.errorSummary)}` : ''));
+
+        if (outcome.ok) {
+          if (outcome.text.trim() === NO_REPLY_SENTINEL) {
+            deps.revokeAck(message.messageId);
+          } else {
+            const prefix = outcome.contextReset ? '（之前的会话无法续上，上下文已重置。）\n\n' : '';
+            // The reply sender picks the form: short answers as plain text, structured ones as a card.
+            // Only cards show the footer (agent · model · usage); /agent tells the user the same at any time.
+            await safeSend({ ...routed(message, prefix + outcome.text), runtimeFooter: footer(outcome) });
+          }
+        } else {
+          const text = isReaction ? null : failureReply(outcome);
+          if (text === null) {
+            if (outcome.failure !== 'aborted') log(`[inbound] no reply for ${message.messageId}: ${outcome.failure} ${clip(outcome.errorSummary)}`);
+            deps.revokeAck(message.messageId);
+          } else {
+            await safeSend(routed(message, text));
+          }
+        }
+
+        // Actions only count when the agent ran to a normal end, and never at the read-only tier.
+        if ((outcome.ok || outcome.failure === 'empty-output') && outcome.sandbox !== 'read-only') {
+          await runActions(actionChannel, message, outcome);
+        }
+      } catch (err) {
+        log(`[inbound] turn failed for message ${message.messageId}: ${err instanceof Error ? err.message : String(err)}`);
+        if (!isReaction) await safeSend(routed(message, '处理这条消息时出错了，请稍后再试。'));
+      } finally {
+        progress.stop();
+        await channel?.cleanup().catch(() => undefined);
+      }
+    },
+  };
+}

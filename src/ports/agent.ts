@@ -1,0 +1,100 @@
+import type { SandboxLevel } from '../domain/sandbox.js';
+
+export type { SandboxLevel } from '../domain/sandbox.js';
+
+/**
+ * Agent adapter contract.
+ *
+ * An adapter is stateless and does exactly two things: turn a turn request
+ * into a child-process invocation, and translate that CLI's event stream into
+ * the neutral events below. Processes, timeouts, sessions and Feishu delivery
+ * belong to the channel core.
+ */
+export interface AgentCapabilities {
+  resume: boolean;
+  /** How this agent receives images: a CLI flag, a path written into the prompt, or not at all. */
+  imageInput: 'flag' | 'path-in-prompt' | 'none';
+  /** Tiers this agent can honour. A configured tier outside this list disables the agent. */
+  sandboxLevels: SandboxLevel[];
+  /** 'os': the write boundary is enforced by the operating system. 'rules': it is not a hard boundary. */
+  sandboxEnforcement: 'os' | 'rules';
+  /** Whether the agent can run without loading the user's global configuration. */
+  isolation: boolean;
+  listModels: boolean;
+}
+
+export interface AgentTurnRequest {
+  prompt: string;
+  cwd: string;
+  resumeSessionId: string | null;
+  /** Model id after alias resolution, or null for the CLI default. */
+  model: string | null;
+  sandbox: SandboxLevel;
+  imagePaths: string[];
+  /** Directories the agent must be able to write besides cwd (the action channel directory). */
+  extraWritableDirs: string[];
+  /** Directories the agent must be able to read besides cwd (inbound attachments). */
+  extraReadableDirs: string[];
+  inheritUserConfig: boolean;
+  /** Per-turn temporary directory owned by the core. */
+  scratchDir: string;
+  /** Command override from configuration, or null for the adapter's default. */
+  command: string | null;
+  /** Complete environment for the child. Already stripped of channel credentials. */
+  env: Record<string, string>;
+}
+
+export interface AgentInvocation {
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  stdin: string | null;
+}
+
+export type AgentEvent =
+  | { kind: 'session'; sessionId: string; model?: string }
+  | { kind: 'text'; text: string }
+  | { kind: 'tool'; phase: 'start' | 'end'; name: string; summary?: string }
+  | { kind: 'usage'; inputTokens?: number; cachedTokens?: number; outputTokens?: number }
+  | { kind: 'result'; ok: boolean; text?: string; error?: string };
+
+export interface AgentExit {
+  code: number | null;
+  stderrTail: string;
+  stdoutTail: string;
+  /** Error text from the adapter's own parsed result event, when classifying a failure. */
+  resultError?: string;
+}
+
+export interface AgentEventParser {
+  /** One stdout line. Lines the adapter does not understand yield no events and never throw. */
+  push(stdoutLine: string): AgentEvent[];
+  /** Called once after the process exits; emits the final `result` if the stream did not. */
+  finish(exit: AgentExit): AgentEvent[];
+}
+
+export type AgentFailureKind = 'resume-invalid' | 'auth' | 'rate-limit' | 'unknown';
+
+export interface AgentModelInfo {
+  id: string;
+  label?: string;
+}
+
+export interface AgentProbeResult {
+  available: boolean;
+  version?: string;
+  detail?: string;
+}
+
+export interface AgentAdapter {
+  readonly id: string;
+  readonly displayName: string;
+  readonly capabilities: AgentCapabilities;
+  /** Aliases the adapter ships with; configuration aliases take precedence. */
+  readonly defaultModelAliases?: Record<string, string>;
+  buildInvocation(req: AgentTurnRequest): AgentInvocation;
+  createEventParser(req: AgentTurnRequest): AgentEventParser;
+  classifyFailure(exit: AgentExit): AgentFailureKind;
+  probe(command: string | null): Promise<AgentProbeResult>;
+  listModels?(command: string | null): Promise<AgentModelInfo[]>;
+}

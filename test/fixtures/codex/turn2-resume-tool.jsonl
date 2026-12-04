@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"01a24043-c827-7bc0-a517-8ac63b03883d"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’ll check the current directory and count its files.\n"}}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc 'ls -la\nfind . -maxdepth 1 -type f | wc -l'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc 'ls -la\nfind . -maxdepth 1 -type f | wc -l'","aggregated_output":"total 0\ndrwxr-xr-x@ 4 user  wheel  128 Dec  4 16:55 .\ndrwxr-xr-x@ 5 user  wheel  160 Dec  4 16:55 ..\n-rw-r--r--@ 1 user  wheel    0 Dec  4 16:55 a.txt\n-rw-r--r--@ 1 user  wheel    0 Dec  4 16:55 b.txt\n       2\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"BLUE-42\n2"}}
+{"type":"turn.completed","usage":{"input_tokens":72078,"cached_input_tokens":47616,"cache_write_input_tokens":0,"output_tokens":76,"reasoning_output_tokens":0}}

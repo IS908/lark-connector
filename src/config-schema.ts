@@ -1,0 +1,156 @@
+import os from 'node:os';
+import path from 'node:path';
+import { SANDBOX_LEVELS } from './domain/sandbox.js';
+
+/**
+ * Single source of truth for every supported environment variable.
+ * `.env.example` and the configuration docs are generated from this file.
+ */
+export type ConfigKind = 'string' | 'int' | 'bool' | 'choice' | 'record';
+
+export interface ConfigContext {
+  home: string;
+  /** Values already resolved earlier in the list (by field name). */
+  get(field: string): unknown;
+}
+
+export interface ConfigItem {
+  env: string;
+  field: string;
+  kind: ConfigKind;
+  group: string;
+  zh: string;
+  en: string;
+  required?: boolean;
+  sensitive?: boolean;
+  /** Empty string means "explicitly off" and resolves to null. */
+  emptyIsNull?: boolean;
+  /** Empty string is a meaningful value and is kept as ''. */
+  emptyAllowed?: boolean;
+  nullable?: boolean;
+  choices?: readonly string[];
+  min?: number;
+  default?: unknown | ((ctx: ConfigContext) => unknown);
+  defaultDisplay?: string;
+}
+
+const item = (i: ConfigItem): ConfigItem => i;
+
+export const GLOBAL_CONFIG_ITEMS: readonly ConfigItem[] = [
+  item({ env: 'LARK_APP_ID', field: 'appId', kind: 'string', group: 'Credentials', required: true,
+    zh: '飞书应用的 App ID。', en: 'Feishu/Lark app id.' }),
+  item({ env: 'LARK_APP_SECRET', field: 'appSecret', kind: 'string', group: 'Credentials', required: true, sensitive: true,
+    zh: '飞书应用的 App Secret。只在本机使用，不会传给 agent 子进程。', en: 'Feishu/Lark app secret. Never passed to agent child processes.' }),
+  item({ env: 'LARK_OWNER_OPEN_ID', field: 'ownerOpenId', kind: 'string', group: 'Credentials', nullable: true, default: null, defaultDisplay: '(unset)',
+    zh: 'owner 的 open_id。只有 owner 能用 /access。', en: 'Owner open_id. Only the owner may use /access.' }),
+
+  item({ env: 'LARK_DEFAULT_AGENT', field: 'defaultAgent', kind: 'string', group: 'Agents', default: 'codex',
+    zh: '全局默认 agent。', en: 'Default agent for chats with no other setting.' }),
+  item({ env: 'LARK_AGENT_SANDBOX', field: 'agentSandbox', kind: 'choice', choices: SANDBOX_LEVELS, group: 'Agents', default: 'workspace-write',
+    zh: '全局默认权限档位：只读 / 可写工作目录 / 全权限。', en: 'Default permission tier for all agents.' }),
+  item({ env: 'LARK_AGENT_TIMEOUT_MS', field: 'agentTimeoutMs', kind: 'int', min: 1000, group: 'Agents', default: 600_000,
+    zh: '单轮 agent 运行的超时（毫秒）。', en: 'Timeout for one agent turn in milliseconds.' }),
+  item({ env: 'LARK_MAX_CONCURRENT_TURNS', field: 'maxConcurrentTurns', kind: 'int', min: 1, group: 'Agents', default: 4,
+    zh: '同时运行的 agent 进程总数上限。', en: 'Maximum agent processes running at once.' }),
+  item({ env: 'LARK_AGENT_MAX_CONCURRENT', field: 'agentMaxConcurrent', kind: 'int', min: 1, group: 'Agents', default: 2,
+    zh: '每种 agent 同时运行的进程数上限。', en: 'Maximum concurrent processes per agent.' }),
+  item({ env: 'LARK_AGENT_SWITCH_MODE', field: 'agentSwitchMode', kind: 'choice', choices: ['handoff', 'fresh'], group: 'Agents', default: 'handoff',
+    zh: '切换 agent 的默认模式：handoff 先由旧 agent 总结交接；fresh 不继承上下文。', en: 'Default agent switch mode.' }),
+  item({ env: 'LARK_HANDOFF_TIMEOUT_MS', field: 'handoffTimeoutMs', kind: 'int', min: 1000, group: 'Agents', default: 120_000,
+    zh: '交接总结的超时（毫秒），超时后退回直接切。', en: 'Timeout for the handoff summary run.' }),
+  item({ env: 'LARK_AGENT_CWD', field: 'agentCwd', kind: 'string', group: 'Agents',
+    default: (ctx: ConfigContext) => path.join(ctx.home, 'workdir'), defaultDisplay: '<home>/workdir',
+    zh: 'agent 的默认工作目录。', en: 'Default working directory for agents.' }),
+  item({ env: 'LARK_AGENT_RULES_FILE', field: 'agentRulesFile', kind: 'string', group: 'Agents', emptyIsNull: true, nullable: true,
+    default: () => path.join(os.homedir(), '.claude', 'CLAUDE.md'), defaultDisplay: '~/.claude/CLAUDE.md',
+    zh: '规则文件：内容在每个新会话开头注入给所有 agent。留空关闭。', en: 'Rules file injected at the start of every new session. Empty disables it.' }),
+
+  item({ env: 'LARK_PROGRESS_FIRST_DELAY_MS', field: 'progressFirstDelayMs', kind: 'int', min: 0, group: 'Messaging', default: 30_000,
+    zh: '一轮运行多久后才发第一条进度消息（毫秒）。', en: 'Delay before the first progress message.' }),
+  item({ env: 'LARK_PROGRESS_MAX_MESSAGES', field: 'progressMaxMessages', kind: 'int', min: 0, group: 'Messaging', default: 3,
+    zh: '每轮最多几条进度消息。0 关闭。', en: 'Maximum progress messages per turn. 0 disables.' }),
+  item({ env: 'LARK_PROGRESS_MIN_INTERVAL_MS', field: 'progressMinIntervalMs', kind: 'int', min: 0, group: 'Messaging', default: 15_000,
+    zh: '两条进度消息的最小间隔（毫秒）。', en: 'Minimum gap between progress messages.' }),
+
+  // Keys below keep the names and defaults of codex-lark-plugin v2.22.0 because the ported channel code reads them.
+  item({ env: 'LARK_ACK_EMOJI', field: 'ackEmoji', kind: 'string', group: 'Messaging', default: 'MeMeMe', emptyAllowed: true,
+    zh: '群里收到消息时加的确认表情。留空关闭。', en: 'Acknowledgement reaction added on receive in groups. Empty disables it.' }),
+  item({ env: 'LARK_TEXT_CHUNK_LIMIT', field: 'textChunkLimit', kind: 'int', min: 1, group: 'Messaging', default: 4_000,
+    zh: '单条文本消息的最大字符数，超出自动分段。', en: 'Maximum characters per text message.' }),
+  item({ env: 'LARK_FEISHU_API_TIMEOUT_MS', field: 'feishuApiTimeoutMs', kind: 'int', min: 1, group: 'Reliability', default: 30_000,
+    zh: '飞书 API 调用超时。', en: 'Feishu API call timeout.' }),
+  item({ env: 'LARK_FEISHU_API_RETRY_ATTEMPTS', field: 'feishuApiRetryAttempts', kind: 'int', min: 1, group: 'Reliability', default: 3,
+    zh: '飞书 API 重试次数。', en: 'Feishu API retry attempts.' }),
+  item({ env: 'LARK_FEISHU_API_RETRY_BASE_DELAY_MS', field: 'feishuApiRetryBaseDelayMs', kind: 'int', min: 0, group: 'Reliability', default: 250,
+    zh: '飞书 API 重试的基础间隔。', en: 'Base delay between Feishu API retries.' }),
+  item({ env: 'LARK_DOWNLOAD_TIMEOUT_MS', field: 'downloadTimeoutMs', kind: 'int', min: 1, group: 'Reliability', default: 60_000,
+    zh: '入站附件下载超时。', en: 'Inbound attachment download timeout.' }),
+  item({ env: 'LARK_DOWNLOAD_MAX_BYTES', field: 'downloadMaxBytes', kind: 'int', min: 1, group: 'Reliability', default: 25 * 1_024 * 1_024,
+    zh: '入站附件大小上限。', en: 'Inbound attachment size limit.' }),
+  item({ env: 'LARK_QUEUE_HANDLER_TIMEOUT_MS', field: 'queueHandlerTimeoutMs', kind: 'int', min: 0, group: 'Reliability',
+    default: 0,
+    zh: '每个会话队列的处理超时；0 关闭（默认）。agent 进程自身已有超时，队列再设超时会让同一会话的两轮重叠运行。',
+    en: 'Per-conversation queue handler timeout; 0 (default) disables it. Agent runs have their own timeout; a queue timeout would let two turns of one conversation overlap.' }),
+  item({ env: 'LARK_REPLY_OBLIGATION_TIMEOUT_MS', field: 'replyObligationTimeoutMs', kind: 'int', min: 0, group: 'Reliability',
+    default: (ctx: ConfigContext) => Math.max(60_000, Number(ctx.get('agentTimeoutMs')) + 60_000), defaultDisplay: 'max(60000, LARK_AGENT_TIMEOUT_MS + 60000)',
+    zh: '等待可见回复的最长时间。', en: 'Maximum wait for a visible reply.' }),
+  item({ env: 'LARK_QUOTED_CONTEXT_MAX_DEPTH', field: 'quotedContextMaxDepth', kind: 'int', min: 0, group: 'Quoted context', default: 4,
+    zh: '引用消息向上追溯的最大层数。', en: 'Maximum depth when following quoted messages.' }),
+  item({ env: 'LARK_QUOTED_CONTEXT_MAX_BYTES', field: 'quotedContextMaxBytes', kind: 'int', min: 0, group: 'Quoted context', default: 12_000,
+    zh: '引用上下文的最大字节数。', en: 'Maximum bytes of quoted context.' }),
+  item({ env: 'LARK_QUOTED_CARD_USER_FETCH_ENABLED', field: 'quotedCardUserFetchEnabled', kind: 'bool', group: 'Quoted context', default: true,
+    zh: '是否用本机 lark-cli 以用户身份读取被引用的卡片内容。', en: 'Fetch quoted card content with the local lark-cli as the user.' }),
+  item({ env: 'LARK_QUOTED_CARD_USER_FETCH_COMMAND', field: 'quotedCardUserFetchCommand', kind: 'string', group: 'Quoted context', default: 'lark-cli',
+    zh: '读取被引用卡片所用的命令。', en: 'Command used to fetch quoted cards.' }),
+  item({ env: 'LARK_QUOTED_CARD_USER_FETCH_TIMEOUT_MS', field: 'quotedCardUserFetchTimeoutMs', kind: 'int', min: 1, group: 'Quoted context', default: 10_000,
+    zh: '读取被引用卡片的超时。', en: 'Timeout for fetching quoted cards.' }),
+  item({ env: 'LARK_QUOTED_CARD_USER_FETCH_MAX_BYTES', field: 'quotedCardUserFetchMaxBytes', kind: 'int', min: 1, group: 'Quoted context', default: 256 * 1_024,
+    zh: '读取被引用卡片的输出上限。', en: 'Output limit when fetching quoted cards.' }),
+  item({ env: 'LARK_CARD_CONTEXT_CACHE_SIZE', field: 'cardContextCacheSize', kind: 'int', min: 1, group: 'Resource governance', default: 200,
+    zh: '卡片上下文缓存条数。', en: 'Card context cache size.' }),
+  item({ env: 'LARK_CARD_CONTEXT_CACHE_TTL_MS', field: 'cardContextCacheTtlMs', kind: 'int', min: 1, group: 'Resource governance', default: 30 * 60 * 1_000,
+    zh: '卡片上下文缓存有效期。', en: 'Card context cache TTL.' }),
+  item({ env: 'LARK_CHAT_TYPE_CACHE_SIZE', field: 'chatTypeCacheSize', kind: 'int', min: 1, group: 'Resource governance', default: 1_000,
+    zh: '会话类型缓存条数。', en: 'Chat type cache size.' }),
+  item({ env: 'LARK_NAME_CACHE_SIZE', field: 'nameCacheSize', kind: 'int', min: 1, group: 'Resource governance', default: 1_000,
+    zh: '用户显示名缓存条数。', en: 'Display name cache size.' }),
+  item({ env: 'LARK_BOT_MESSAGE_TRACKER_SIZE', field: 'botMessageTrackerSize', kind: 'int', min: 1, group: 'Resource governance', default: 500,
+    zh: '跟踪的机器人消息条数。', en: 'Tracked bot message count.' }),
+  item({ env: 'LARK_LATEST_MESSAGE_TRACKER_SIZE', field: 'latestMessageTrackerSize', kind: 'int', min: 1, group: 'Resource governance', default: 1_000,
+    zh: '跟踪的最新入站消息条数。', en: 'Tracked latest inbound message count.' }),
+  item({ env: 'LARK_INBOX_MAX_AGE_HOURS', field: 'inboxMaxAgeHours', kind: 'int', min: 0, group: 'Resource governance', default: 168,
+    zh: '入站附件保留的最长小时数；0 不按时间清理。', en: 'Maximum age of downloaded attachments in hours; 0 disables age-based cleanup.' }),
+  item({ env: 'LARK_INBOX_MAX_BYTES', field: 'inboxMaxBytes', kind: 'int', min: 0, group: 'Resource governance', default: 200 * 1_024 * 1_024,
+    zh: '入站附件目录的总大小上限；0 不按大小清理。', en: 'Total size limit of the attachment inbox; 0 disables size-based cleanup.' }),
+  item({ env: 'LARK_LOG_MAX_BYTES', field: 'logMaxBytes', kind: 'int', min: 1, group: 'Resource governance', default: 5 * 1_024 * 1_024,
+    zh: '单个日志文件的大小上限。', en: 'Maximum size of one log file.' }),
+  item({ env: 'LARK_LOG_MAX_FILES', field: 'logMaxFiles', kind: 'int', min: 1, group: 'Resource governance', default: 5,
+    zh: '保留的日志文件数。', en: 'Number of rotated log files kept.' }),
+  item({ env: 'LARK_LOG_ARCHIVE_RETENTION_MONTHS', field: 'logArchiveRetentionMonths', kind: 'int', min: 0, group: 'Resource governance', default: 6,
+    zh: '日志归档保留月数。', en: 'Months of log archives kept.' }),
+  item({ env: 'LARK_CRON_TIMEZONE', field: 'cronTimezone', kind: 'string', group: 'Resource governance',
+    default: () => Intl.DateTimeFormat().resolvedOptions().timeZone, defaultDisplay: 'system timezone',
+    zh: '本地日志时间戳使用的 IANA 时区。', en: 'IANA timezone used for local log timestamps.' }),
+];
+
+/** Per-agent settings. `{ID}` is the agent id in upper case with `-` replaced by `_`. */
+export const AGENT_CONFIG_ITEMS: readonly ConfigItem[] = [
+  item({ env: 'LARK_AGENT_{ID}_ENABLED', field: 'enabled', kind: 'bool', group: 'Per agent', default: true,
+    zh: '是否启用该 agent。', en: 'Whether this agent is enabled.' }),
+  item({ env: 'LARK_AGENT_{ID}_COMMAND', field: 'command', kind: 'string', group: 'Per agent', nullable: true, default: null, defaultDisplay: '(adapter default)',
+    zh: '该 agent 的命令名或路径。', en: 'Command name or path for this agent.' }),
+  item({ env: 'LARK_AGENT_{ID}_MODEL', field: 'model', kind: 'string', group: 'Per agent', nullable: true, default: null, defaultDisplay: '(CLI default)',
+    zh: '该 agent 的默认模型。', en: 'Default model for this agent.' }),
+  item({ env: 'LARK_AGENT_{ID}_MODEL_ALIASES', field: 'modelAliases', kind: 'record', group: 'Per agent', default: () => ({}), defaultDisplay: '{}',
+    zh: '模型别名表，JSON 对象，例如 {"neon":"gemini-4-neon-high"}。', en: 'Model alias map as a JSON object.' }),
+  item({ env: 'LARK_AGENT_{ID}_SANDBOX', field: 'sandbox', kind: 'choice', choices: SANDBOX_LEVELS, group: 'Per agent', nullable: true, default: null, defaultDisplay: '(LARK_AGENT_SANDBOX)',
+    zh: '该 agent 的权限档位，覆盖全局默认。', en: 'Permission tier for this agent, overriding the global default.' }),
+  item({ env: 'LARK_AGENT_{ID}_INHERIT_USER_CONFIG', field: 'inheritUserConfig', kind: 'bool', group: 'Per agent', default: false,
+    zh: '是否让该 agent 加载你的全局配置、hooks、插件和 MCP。', en: 'Let this agent load your global config, hooks, plugins and MCP servers.' }),
+  item({ env: 'LARK_AGENT_{ID}_MAX_CONCURRENT', field: 'maxConcurrent', kind: 'int', min: 1, group: 'Per agent', nullable: true, default: null, defaultDisplay: '(LARK_AGENT_MAX_CONCURRENT)',
+    zh: '该 agent 同时运行的进程数上限。', en: 'Maximum concurrent processes for this agent.' }),
+];
+
+export function agentEnvName(template: string, agentId: string): string {
+  return template.replace('{ID}', agentId.toUpperCase().replace(/[^A-Z0-9]+/g, '_'));
+}

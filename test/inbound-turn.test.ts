@@ -1,0 +1,359 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { CommandHandler } from '../src/app/command-handler.js';
+import { createInboundHandlers, sessionThreadId } from '../src/app/handle-inbound-turn.js';
+import type { ActionHandler } from '../src/infra/actions/action-channel.js';
+import type { LarkMessage } from '../src/infra/lark/lark-message.js';
+import type { ReplyRequest } from '../src/infra/lark/reply-sender.js';
+import type { FakeAdapterOptions } from './helpers/fake-adapter.js';
+import { deferred, failedRun, makeKit, okRun, processResult, tick, type SpawnFn } from './helpers/runner-kit.js';
+
+let seq = 0;
+const msg = (over: Partial<LarkMessage> = {}): LarkMessage => ({
+  messageId: `om_${++seq}`, chatId: 'oc_1', chatType: 'p2p', senderId: 'ou_user', text: 'hello', currentUserText: over.text ?? 'hello',
+  messageType: 'text', rawContent: '', ...over,
+});
+
+async function setup(spawn: SpawnFn, opts: { env?: Record<string, string>; agents?: Record<string, FakeAdapterOptions>; actionHandlers?: ActionHandler[] } = {}) {
+  const kit = await makeKit({ spawn, agents: opts.agents ?? { a: {}, b: {}, c: {} }, env: { LARK_AGENT_RULES_FILE: '', LARK_OWNER_OPEN_ID: 'ou_owner', ...opts.env } });
+  const sent: ReplyRequest[] = [];
+  const revoked: string[] = [];
+  const access = { snapshot: () => ({ allowed_user_ids: [], allowed_chat_ids: [], group_no_mention_chat_ids: [] }), mutate: async () => ({ changed: false, snapshot: access.snapshot() }) };
+  const commands = new CommandHandler({ runner: kit.runner, registry: kit.registry, sessions: kit.sessions, chatDefaults: kit.chatDefaults, access, config: kit.config });
+  const handlers = createInboundHandlers({
+    runner: kit.runner, commands, config: kit.config, actionHandlers: opts.actionHandlers ?? [],
+    sendReply: async (request) => { sent.push(request); return { sentCount: 1, statusText: 'sent', messageIds: [`om_reply_${sent.length}`] }; },
+    revokeAck: (messageId) => { revoked.push(messageId); },
+  });
+  return { kit, sent, revoked, ...handlers };
+}
+/** Fake process: answers with the adapter's own marker so cross-talk would show. */
+const echoAgent: SpawnFn = async (opts) => okRun(`sid-${opts.invocation.command}`, `reply from ${opts.invocation.command}`);
+
+test('sessionThreadId: only real topic threads split a chat into separate sessions', () => {
+  assert.equal(sessionThreadId({ threadId: 'omt_abc' }), 'omt_abc');
+  assert.equal(sessionThreadId({ threadId: 'om_quoted_root' }), undefined);
+  assert.equal(sessionThreadId({}), undefined);
+});
+
+test('a plain message is answered as a reply to it, with agent, model and usage in the footer', async () => {
+  const { sent, message } = await setup(echoAgent, { env: { LARK_AGENT_A_MODEL: 'model-x' } });
+  const m = msg({ threadId: 'omt_t1' });
+  await message(m);
+  assert.equal(sent.length, 1);
+  assert.deepEqual([sent[0].chat_id, sent[0].reply_to, sent[0].thread_id, sent[0].text], ['oc_1', m.messageId, 'omt_t1', 'reply from fake-a']);
+  assert.equal(sent[0].runtimeFooter, 'Fake a · model-x · in 10 / out 3');
+  assert.equal(sent[0].format, undefined, 'the reply sender decides: short answers go out as plain text, structured ones as cards');
+  assert.equal(sent[0].routing, undefined);
+});
+
+test('three chats on three agents reply independently and keep separate sessions', async () => {
+  const { kit, sent, intercept, message } = await setup(echoAgent);
+  for (const [chat, agent] of [['oc_1', 'a'], ['oc_2', 'b'], ['oc_3', 'c']] as const) {
+    assert.equal(await intercept(msg({ chatId: chat, text: `/agent ${agent} --fresh` })), true);
+  }
+  sent.length = 0;
+  await Promise.all(['oc_1', 'oc_2', 'oc_3'].map((chatId) => message(msg({ chatId }))));
+  const byChat = Object.fromEntries(sent.map((s) => [s.chat_id, s.text]));
+  assert.deepEqual(byChat, { oc_1: 'reply from fake-a', oc_2: 'reply from fake-b', oc_3: 'reply from fake-c' });
+  const agents = await Promise.all(['oc_1', 'oc_2', 'oc_3'].map(async (c) => (await kit.sessions.get(`chat:${c}`))?.sessionAgent));
+  assert.deepEqual(agents, ['a', 'b', 'c']);
+  const ids = await Promise.all(['oc_1', 'oc_2', 'oc_3'].map(async (c) => (await kit.sessions.get(`chat:${c}`))?.sessionId));
+  assert.deepEqual(ids, ['sid-fake-a', 'sid-fake-b', 'sid-fake-c']);
+});
+
+test("second message in a chat resumes that chat's session; a quote-reply stays in it", async () => {
+  const { kit, message } = await setup(echoAgent);
+  await message(msg());
+  await message(msg({ threadId: 'om_quoted_root', parentContent: 'earlier' }));
+  assert.deepEqual(kit.adapters.a.requests.map((r) => r.resumeSessionId), [null, 'sid-fake-a']);
+  assert.match(kit.adapters.a.requests[1].prompt, /\[Quoted message\]/);
+});
+
+test('commands are intercepted and answered; ordinary text is not', async () => {
+  const { sent, kit, intercept } = await setup(echoAgent);
+  assert.equal(await intercept(msg({ text: 'just chatting' })), false);
+  const m = msg({ text: '/help', threadId: 'omt_t9' });
+  assert.equal(await intercept(m), true);
+  assert.equal(kit.calls.length, 0);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /\/agent/);
+  assert.deepEqual([sent[0].reply_to, sent[0].thread_id, sent[0].routing], [m.messageId, 'omt_t9', 'standalone']);
+});
+
+test('the command is read from the unenriched text, not from quoted or enriched content', async () => {
+  const { intercept } = await setup(echoAgent);
+  assert.equal(await intercept(msg({ text: '[Memory]\n/stop', currentUserText: 'what does this mean' })), false);
+});
+
+test('a second message while a turn runs waits; /stop kills only the running turn and the queued message then runs', async () => {
+  let n = 0;
+  const { sent, intercept, message } = await setup((opts) => new Promise((resolve) => {
+    if (++n > 1) { resolve(okRun('sid', 'second done')); return; }
+    opts.signal?.addEventListener('abort', () => resolve(processResult({ aborted: true, exitCode: null })));
+  }));
+  const first = message(msg({ text: 'long task' }));
+  await tick(20);
+  const second = message(msg({ text: 'next' }));
+  await tick(20);
+  assert.equal(n, 1, 'the second turn has not started');
+  assert.equal(await intercept(msg({ text: '/stop' })), true);
+  await Promise.all([first, second]);
+  assert.equal(n, 2);
+  const texts = sent.map((s) => s.text);
+  assert.ok(texts.some((t) => /已终止/.test(t)));
+  assert.ok(texts.includes('second done'));
+  assert.equal(texts.filter((t) => /已终止/.test(t)).length, 1, 'the stopped turn itself stays silent');
+});
+
+test('/agent, /model, /new during a running turn are refused', async () => {
+  const gate = deferred();
+  const { sent, kit, intercept, message } = await setup(async () => { await gate.promise; return okRun('sid', 'done'); });
+  const running = message(msg());
+  await tick(20);
+  for (const text of ['/agent b', '/model m', '/new']) await intercept(msg({ text }));
+  assert.equal(sent.length, 3);
+  assert.ok(sent.every((s) => /\/stop/.test(s.text)));
+  assert.equal((await kit.sessions.get('chat:oc_1'))?.agent ?? null, null);
+  gate.resolve();
+  await running;
+});
+
+test('blank final text → explicit error reply, no empty message sent', async () => {
+  const { sent, message } = await setup(async () => okRun('sid', '   '));
+  await message(msg());
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0].text.trim().length > 0);
+  assert.match(sent[0].text, /没有任何输出/);
+});
+
+test('auth failure reply mentions re-login and names the agent', async () => {
+  const { sent, message } = await setup(async () => failedRun('please login', 'not logged in'), { agents: { a: { classify: () => 'auth' } } });
+  await message(msg());
+  assert.match(sent[0].text, /Fake a/);
+  assert.match(sent[0].text, /重新登录/);
+});
+
+test('each failure kind gets its own explanation', async () => {
+  const cases: Array<[SpawnFn, FakeAdapterOptions, RegExp]> = [
+    [async () => processResult({ timedOut: true, exitCode: null }), {}, /超时/],
+    [async () => failedRun('429', 'slow down'), { classify: () => 'rate-limit' }, /限流/],
+    [async () => failedRun('boom', 'kaboom happened'), {}, /kaboom happened/],
+    [async () => okRun('s', 'x'), { probe: { available: false, detail: 'command not found: fake-a' } }, /不可用.*command not found/],
+  ];
+  for (const [spawn, agent, pattern] of cases) {
+    const { sent, message } = await setup(spawn, { agents: { a: agent } });
+    await message(msg());
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].text, pattern);
+    assert.equal(sent[0].format, undefined, 'error notices stay plain text');
+  }
+});
+
+test('context reset is announced in front of the reply', async () => {
+  let n = 0;
+  const { sent, message } = await setup(async () => (++n === 2 ? failedRun('gone') : okRun(`sid-${n}`, 'answer')),
+    { agents: { a: { classify: (exit) => (/gone/.test(exit.stderrTail) ? 'resume-invalid' : 'unknown') } } });
+  await message(msg());
+  await message(msg());
+  assert.match(sent[1].text, /上下文已重置[\s\S]*answer/);
+});
+
+test('[LARK_NO_REPLY] sends nothing and releases the acknowledgement', async () => {
+  const { sent, revoked, message } = await setup(async () => okRun('sid', ' [LARK_NO_REPLY]\n'));
+  const m = msg();
+  await message(m);
+  assert.equal(sent.length, 0);
+  assert.deepEqual(revoked, [m.messageId]);
+});
+
+const reactionMsg = (): LarkMessage => msg({
+  messageId: 'om_bot_reply', messageType: 'reaction', text: '[Reaction Event]\nUser reacted with THUMBSUP', currentUserText: undefined,
+  reaction: { emojiType: 'THUMBSUP', operatorId: 'ou_user', targetMessageId: 'om_bot_reply', source: 'sdk', targetText: 'the earlier answer' },
+});
+
+test('an emoji reaction starts an agent turn in the same session; a reply goes under the reacted message', async () => {
+  const { sent, kit, message } = await setup(echoAgent);
+  await message(msg());
+  sent.length = 0;
+  await message(reactionMsg());
+  assert.equal(kit.calls.length, 2);
+  const request = kit.adapters.a.requests[1];
+  assert.equal(request.resumeSessionId, 'sid-fake-a', 'the reaction continues the chat session');
+  assert.match(request.prompt, /\[Reaction\]/);
+  assert.match(request.prompt, /THUMBSUP/);
+  assert.match(request.prompt, /the earlier answer/);
+  assert.match(request.prompt, /\[LARK_NO_REPLY\]/);
+  assert.deepEqual([sent.length, sent[0].reply_to, sent[0].text], [1, 'om_bot_reply', 'reply from fake-a']);
+});
+
+test('a reaction turn is never forced to reply: the sentinel, a failure, or empty output all stay silent', async () => {
+  const outcomes: SpawnFn[] = [
+    async () => okRun('sid', '[LARK_NO_REPLY]'),
+    async () => failedRun('boom', 'kaboom'),
+    async () => processResult({ timedOut: true, exitCode: null }),
+    async () => okRun('sid', '   '),
+  ];
+  for (const spawn of outcomes) {
+    const logs: string[] = [];
+    const { sent, kit, message } = await setup(spawn);
+    await message(reactionMsg());
+    assert.equal(kit.calls.length, 1);
+    assert.deepEqual(sent, []);
+  }
+});
+
+test('a reaction turn sends no progress messages and its text is never read as a command', async () => {
+  const { sent, intercept, message } = await setup(async (opts) => {
+    opts.onEvent?.({ kind: 'tool', phase: 'start', name: 'shell' });
+    return okRun('sid', '[LARK_NO_REPLY]');
+  }, { env: { LARK_PROGRESS_FIRST_DELAY_MS: '0', LARK_PROGRESS_MIN_INTERVAL_MS: '0' } });
+  const reaction = { ...reactionMsg(), text: '/stop' };
+  assert.equal(await intercept(reaction), false);
+  await message(reaction);
+  await tick(10);
+  assert.deepEqual(sent, []);
+});
+
+test('the prompt carries rules on a new session only, attachments, and action instructions', async () => {
+  const { kit, message } = await setup(echoAgent, { actionHandlers: [{ type: 'send_message', usage: 'USAGE-LINE', handle: async () => ({ ok: true, message: 'ok' }) }] });
+  const rules = path.join(kit.home, 'rules.md');
+  fs.writeFileSync(rules, 'RULE: never delete without asking');
+  (kit.config as { agentRulesFile: string | null }).agentRulesFile = rules;
+  await message(msg({ imagePaths: ['/inbox/a.png'], filePaths: ['/inbox/b.pdf'] }));
+  await message(msg());
+  const [first, second] = kit.adapters.a.requests;
+  assert.match(first.prompt, /RULE: never delete without asking/);
+  assert.doesNotMatch(second.prompt, /RULE: never delete/);
+  assert.match(first.prompt, /\/inbox\/a\.png/);
+  assert.match(first.prompt, /\/inbox\/b\.pdf/);
+  assert.match(first.prompt, /USAGE-LINE/);
+  assert.deepEqual(first.extraReadableDirs, [kit.config.inboxDir]);
+  assert.deepEqual(second.extraReadableDirs, []);
+  assert.equal(first.extraWritableDirs.length, 1);
+  assert.ok(first.extraWritableDirs[0].startsWith(kit.config.turnsDir));
+  assert.equal(first.env.LARK_ACTIONS_FILE, path.join(first.extraWritableDirs[0], 'actions.jsonl'));
+  assert.equal(fs.existsSync(first.extraWritableDirs[0]), false, 'the turn directory is removed afterwards');
+});
+
+test('read-only tier: no action instructions in the prompt', async () => {
+  const { kit, message } = await setup(echoAgent, {
+    env: { LARK_AGENT_SANDBOX: 'read-only' },
+    actionHandlers: [{ type: 'send_message', usage: 'USAGE-LINE', handle: async () => ({ ok: true, message: 'ok' }) }],
+  });
+  await message(msg());
+  assert.doesNotMatch(kit.adapters.a.requests[0].prompt, /USAGE-LINE/);
+});
+
+test('actions written by the agent run after the reply, with identity from the message', async () => {
+  const handled: unknown[] = [];
+  const handler: ActionHandler = { type: 'send_message', usage: 'u', handle: async (action, ctx) => { handled.push({ action, ctx }); return { ok: true, message: 'sent' }; } };
+  const { sent, kit, message } = await setup(async (opts) => {
+    const env = opts.invocation.env;
+    fs.appendFileSync(env.LARK_ACTIONS_FILE, `${JSON.stringify({ version: 1, token: env.LARK_ACTIONS_TOKEN, type: 'lark_action_request', actions: [{ type: 'send_message', message: { kind: 'file' } }] })}\n`);
+    return okRun('sid', 'file is on its way');
+  }, { actionHandlers: [handler] });
+  const m = msg({ threadId: 'omt_t2', imagePaths: ['/inbox/pic.png'] });
+  await message(m);
+  assert.equal(sent[0].text, 'file is on its way');
+  assert.deepEqual(handled, [{
+    action: { type: 'send_message', message: { kind: 'file' } },
+    ctx: { chatId: 'oc_1', threadId: 'omt_t2', replyTo: m.messageId, senderId: 'ou_user', cwd: path.join(kit.config.agentCwd, 'oc_1'), currentImagePaths: ['/inbox/pic.png'] },
+  }]);
+  assert.equal(sent.length, 1, 'a successful action adds no extra notice');
+});
+
+test('rejected or failed actions are reported to the chat in one short notice', async () => {
+  const handler: ActionHandler = { type: 'send_message', usage: 'u', handle: async () => ({ ok: false, message: 'File not found: /nope' }) };
+  const { sent, message } = await setup(async (opts) => {
+    const env = opts.invocation.env;
+    const line = (token: string) => `${JSON.stringify({ version: 1, token, type: 'lark_action_request', actions: [{ type: 'send_message' }] })}\n`;
+    fs.appendFileSync(env.LARK_ACTIONS_FILE, line(env.LARK_ACTIONS_TOKEN) + line('wrong-token'));
+    return okRun('sid', 'done');
+  }, { actionHandlers: [handler] });
+  await message(msg());
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].text, /File not found: \/nope/);
+  assert.match(sent[1].text, /token/);
+  assert.equal(sent[1].routing, 'standalone');
+});
+
+test('read-only tier: actions are not executed even if the agent managed to write the file', async () => {
+  const handled: unknown[] = [];
+  const handler: ActionHandler = { type: 'send_message', usage: 'u', handle: async (a) => { handled.push(a); return { ok: true, message: '' }; } };
+  const { kit, message } = await setup(async () => {
+    const [turnDir] = fs.readdirSync(kit.config.turnsDir);
+    const file = path.join(kit.config.turnsDir, turnDir, 'actions.jsonl');
+    fs.appendFileSync(file, `${JSON.stringify({ version: 1, token: 'whatever', type: 'lark_action_request', actions: [{ type: 'send_message' }] })}\n`);
+    return okRun('sid', 'done');
+  }, { env: { LARK_AGENT_SANDBOX: 'read-only' }, actionHandlers: [handler] });
+  await message(msg());
+  assert.equal(handled.length, 0);
+});
+
+test('a failed turn logs its reason, and a command that takes long tells the user it has started', async () => {
+  const kit = await makeKit({ spawn: async () => failedRun('stderr detail', 'the real reason'), agents: { a: { classify: () => 'auth' }, b: {} }, env: { LARK_AGENT_RULES_FILE: '' } });
+  const access = { snapshot: () => ({ allowed_user_ids: [], allowed_chat_ids: [], group_no_mention_chat_ids: [] }), mutate: async () => ({ changed: false, snapshot: access.snapshot() }) };
+  const notes: string[] = [];
+  const commands = { handle: async (_cmd: unknown, ctx: { notify?: (t: string) => Promise<void> }) => { await ctx.notify?.('working on it'); return { reply: 'done' }; } };
+  const logs: string[] = [];
+  const sent: ReplyRequest[] = [];
+  const { intercept, message } = createInboundHandlers({
+    runner: kit.runner, commands: commands as unknown as CommandHandler, config: kit.config, actionHandlers: [], revokeAck: () => {}, log: (l) => logs.push(l),
+    sendReply: async (request) => { sent.push(request); notes.push(request.text); return { sentCount: 1, statusText: 'sent' }; },
+  });
+  await message(msg());
+  assert.ok(logs.some((l) => /failure=auth/.test(l) && /the real reason/.test(l)), logs.join('\n'));
+  sent.length = 0;
+  await intercept(msg({ text: '/agent b' }));
+  assert.deepEqual(sent.map((s) => [s.text, s.routing]), [['working on it', 'standalone'], ['done', 'standalone']]);
+});
+
+test('actions are not executed when the turn failed', async () => {
+  const handled: unknown[] = [];
+  const handler: ActionHandler = { type: 'send_message', usage: 'u', handle: async (a) => { handled.push(a); return { ok: true, message: '' }; } };
+  const { message } = await setup(async (opts) => {
+    const env = opts.invocation.env;
+    fs.appendFileSync(env.LARK_ACTIONS_FILE, `${JSON.stringify({ version: 1, token: env.LARK_ACTIONS_TOKEN, type: 'lark_action_request', actions: [{ type: 'send_message' }] })}\n`);
+    return processResult({ timedOut: true, exitCode: null });
+  }, { actionHandlers: [handler] });
+  await message(msg());
+  assert.equal(handled.length, 0);
+});
+
+test('a failing reply send does not crash the handler and still cleans up', async () => {
+  const kit = await makeKit({ spawn: echoAgent, agents: { a: {} }, env: { LARK_AGENT_RULES_FILE: '' } });
+  const access = { snapshot: () => ({ allowed_user_ids: [], allowed_chat_ids: [], group_no_mention_chat_ids: [] }), mutate: async () => ({ changed: false, snapshot: access.snapshot() }) };
+  const commands = new CommandHandler({ runner: kit.runner, registry: kit.registry, sessions: kit.sessions, chatDefaults: kit.chatDefaults, access, config: kit.config });
+  const logs: string[] = [];
+  const { message } = createInboundHandlers({
+    runner: kit.runner, commands, config: kit.config, actionHandlers: [], revokeAck: () => {}, log: (l) => logs.push(l),
+    sendReply: async () => { throw new Error('feishu is down'); },
+  });
+  await assert.doesNotReject(message(msg()));
+  assert.ok(logs.some((l) => /feishu is down/.test(l)));
+  assert.equal(kit.runner.isRunning('chat:oc_1'), false);
+});
+
+test('every finished turn leaves one log line with agent, model, outcome and duration — and no message content', async () => {
+  const kit = await makeKit({ spawn: async () => okRun('sid', 'secret answer text'), agents: { a: {} }, env: { LARK_AGENT_RULES_FILE: '', LARK_AGENT_A_MODEL: 'model-x' } });
+  const access = { snapshot: () => ({ allowed_user_ids: [], allowed_chat_ids: [], group_no_mention_chat_ids: [] }), mutate: async () => ({ changed: false, snapshot: access.snapshot() }) };
+  const commands = new CommandHandler({ runner: kit.runner, registry: kit.registry, sessions: kit.sessions, chatDefaults: kit.chatDefaults, access, config: kit.config });
+  const logs: string[] = [];
+  const { message } = createInboundHandlers({
+    runner: kit.runner, commands, config: kit.config, actionHandlers: [], revokeAck: () => {}, log: (l) => logs.push(l),
+    sendReply: async () => ({ sentCount: 1, statusText: 'sent' }),
+  });
+  const m = msg({ text: 'user secret question' });
+  await message(m);
+  const line = logs.find((l) => l.includes(m.messageId) && l.includes('turn done'));
+  assert.ok(line, logs.join('\n'));
+  assert.match(line!, /agent=a/);
+  assert.match(line!, /model=model-x/);
+  assert.match(line!, /ok=true/);
+  assert.match(line!, /new_session=true/);
+  assert.match(line!, /ms=\d+/);
+  assert.ok(!logs.some((l) => l.includes('secret')));
+});

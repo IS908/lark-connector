@@ -1,0 +1,85 @@
+// Ported from codex-lark-plugin v2.22.0: src/lark-message.ts
+import type {
+  CardActionEvent,
+  CardActionResponse,
+  LarkChannel as SdkLarkChannel,
+  NormalizedMessage,
+  ReactionEvent,
+} from '@larksuite/channel';
+import type { SdkLarkTransportChannel } from './lark-transport-contracts.js';
+
+export interface LarkMessage {
+  messageId: string;
+  chatId: string;
+  chatType: string; // 'p2p' | 'group'
+  senderId: string;
+  senderName?: string;
+  chatName?: string;
+  text: string;
+  /** Unenriched current-turn user text. Routing classifiers must not inspect stored memory or quoted content. */
+  currentUserText?: string;
+  /** Unbatched text from the authenticated IM event, used for workspace selection. */
+  workspaceDirectiveText?: string;
+  /** Unenriched source envelope that may include selected document or parent-comment context. */
+  sourceContextText?: string;
+  messageType: string;
+  parentId?: string;
+  parentContent?: string;
+  threadId?: string;
+  rootMessageId?: string;
+  timestampMs?: number;
+  messagePosition?: string;
+  mentions?: Array<{ id: string; name: string }>;
+  /** True when this bot's open_id appears in mentions. Forwarded to the agent as meta.bot_mentioned. */
+  botMentioned?: boolean;
+  /** True when a trusted group allowlist let a non-@mention message reach the agent. */
+  unmentionedGroupTrigger?: boolean;
+  attachments?: Array<{ fileKey: string; fileName: string; fileType: string }>;
+  rawContent: string;
+  imagePath?: string;
+  imagePaths?: string[];
+  /** File keys aligned with imagePath/imagePaths for server-downloaded inbound images. */
+  downloadedImageFileKeys?: string[];
+  /** Local paths of inbound file attachments downloaded into the inbox directory. */
+  filePaths?: string[];
+  /** One human-readable reason per inbound attachment that could not be downloaded (too large, timeout, API failure). */
+  attachmentErrors?: string[];
+  docComment?: {
+    fileToken: string;
+    commentId: string;
+    fileType: string;
+    replyId?: string;
+  };
+  reaction?: {
+    emojiType: string;
+    operatorId: string;
+    targetMessageId: string;
+    source: 'sdk';
+    targetMessageType?: string;
+    targetText?: string;
+  };
+}
+
+export type MessageHandler = (message: LarkMessage) => Promise<void>;
+export type ControlMessageHandler = (message: LarkMessage) => Promise<boolean>;
+export type LarkCardActionResponse = CardActionResponse;
+export type CardActionHandler = (
+  event: CardActionEvent,
+) => Promise<LarkCardActionResponse | undefined>;
+
+export interface ChatVisibilityProvider {
+  isPrivateChat(chatId: string): boolean;
+}
+
+export interface SdkChannelRuntimeTarget {
+  setSdkTransportChannel(sdkChannel: SdkLarkTransportChannel): void;
+  handleSdkMessageEvent(
+    sdkMessage: NormalizedMessage,
+    sdkChannel?: Pick<SdkLarkChannel, 'downloadResource' | 'fetchMessage' | 'addReaction'>,
+  ): Promise<void>;
+  handleSdkReactionEvent(reaction: ReactionEvent): Promise<void>;
+  handleSdkCardActionEvent(
+    event: CardActionEvent,
+  ): Promise<LarkCardActionResponse | undefined>;
+  setBotOpenId(openId: string | undefined): void;
+}

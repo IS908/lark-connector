@@ -1,0 +1,9 @@
+lark-connector
+
+The Feishu/Lark channel modules under src/infra/lark/, the action channel under
+src/infra/actions/, and their tests under test/lark/ are ported from
+codex-lark-plugin v2.22.0 (https://github.com/IS908/codex-lark-plugin),
+licensed under the Apache License, Version 2.0. Each ported file names its
+source file in its first line. Changes made in this project: dependencies on
+memory, scheduled jobs, document comments and the Codex CLI were removed, and
+hooks for the multi-agent channel core were added.

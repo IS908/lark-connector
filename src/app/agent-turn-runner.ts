@@ -1,0 +1,432 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type { AppConfig } from '../config.js';
+import {
+  buildSessionKey, emptySession, resolveAgent, resolveCwd, resumableSessionId, withNewSession, type ChatDefault, type SessionRecord,
+} from '../domain/session.js';
+import { buildChildEnv, runAgentProcess, type AgentProcessResult } from '../infra/agents/process-runner.js';
+import type { AgentRegistry } from '../infra/agents/registry.js';
+import type { ChatDefaultsStore } from '../infra/store/chat-defaults.js';
+import type { FileSessionStore } from '../infra/store/session-store.js';
+import type { AgentAdapter, AgentCapabilities, AgentEvent, AgentFailureKind, AgentTurnRequest, SandboxLevel } from '../ports/agent.js';
+
+export type TurnFailure = 'agent-unavailable' | 'timeout' | 'aborted' | 'empty-output' | 'spawn' | AgentFailureKind;
+
+export interface TurnUsage {
+  inputTokens?: number;
+  cachedTokens?: number;
+  outputTokens?: number;
+}
+
+export interface TurnOutcome {
+  ok: boolean;
+  text: string;
+  agentId: string;
+  agentDisplayName: string;
+  model: string | null;
+  usage: TurnUsage;
+  failure?: TurnFailure;
+  errorSummary?: string;
+  /** The stored session could not be resumed, so this turn started over. */
+  contextReset: boolean;
+  /** This turn ran in a session the agent had not seen before. */
+  newSession: boolean;
+  /** Working directory the agent ran in. */
+  cwd: string;
+  /** Permission tier the turn ran at. */
+  sandbox: SandboxLevel;
+  durationMs: number;
+}
+
+/** What the prompt builder needs to know about the turn it is building for. */
+export interface PromptContext {
+  newSession: boolean;
+  agentDisplayName: string;
+  handoff?: { from: string; summary: string };
+  /** True when operator rules must be included (first turn of an agent session). */
+  injectRules: boolean;
+  imageInput: AgentCapabilities['imageInput'];
+  sandbox: SandboxLevel;
+}
+
+export interface ChatTurnInput {
+  chatId: string;
+  threadId?: string;
+  buildPrompt: (ctx: PromptContext) => string;
+  imagePaths: string[];
+  extraWritableDirs: string[];
+  extraReadableDirs: string[];
+  /** Extra environment for the child (action channel file and token). */
+  env: Record<string, string>;
+  scratchDir?: string;
+  onEvent?: (event: AgentEvent) => void;
+}
+
+export interface OnceInput {
+  agentId: string;
+  model?: string | null;
+  prompt: string;
+  sandbox: SandboxLevel;
+  cwd: string;
+  resumeSessionId?: string | null;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  /** When given, the run counts as that session being busy: /stop can end it and commands are held off. */
+  sessionKey?: string;
+}
+
+export interface TurnTarget {
+  agentId: string;
+  cwd: string;
+  /** Model as the user or configuration named it, before alias resolution. */
+  modelName: string | null;
+  model: string | null;
+}
+
+type RunnerConfig = Pick<AppConfig, 'defaultAgent' | 'agentCwd' | 'agentTimeoutMs' | 'maxConcurrentTurns' | 'agentMaxConcurrent'>;
+
+/** Directory name for a chat inside the work directory root. Never leaves that root. */
+function chatDirName(chatId: string): string {
+  return chatId.replace(/[^A-Za-z0-9_-]/g, '_') || '_';
+}
+
+/**
+ * Which agent, directory and model a chat's next turn would use.
+ * Unless the owner configured a directory for the chat, each chat works in its own directory under the
+ * work directory root, so files one chat's agent writes are never picked up by another chat's agent.
+ */
+export function resolveTarget(
+  record: SessionRecord | null, chatDefault: ChatDefault | undefined, config: Pick<AppConfig, 'defaultAgent' | 'agentCwd'>, registry: AgentRegistry,
+): TurnTarget {
+  const agentId = resolveAgent(record, chatDefault, config.defaultAgent);
+  const chatModel = (chatDefault?.agent ?? config.defaultAgent) === agentId ? chatDefault?.model : undefined;
+  const modelName = record?.models[agentId] ?? chatModel ?? null;
+  const defaultCwd = record ? path.join(config.agentCwd, chatDirName(record.chatId)) : config.agentCwd;
+  return { agentId, cwd: resolveCwd(chatDefault, defaultCwd), modelName, model: registry.resolveModel(agentId, modelName) };
+}
+
+class AbortedWhileWaiting extends Error {}
+
+class Semaphore {
+  private active = 0;
+  private readonly waiters: Array<{ grant: () => void; cancel: () => void }> = [];
+
+  constructor(private readonly limit: number) {}
+
+  acquire(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(new AbortedWhileWaiting());
+    if (this.active < this.limit) {
+      this.active++;
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        grant: (): void => {
+          signal?.removeEventListener('abort', waiter.cancel);
+          resolve();
+        },
+        cancel: (): void => {
+          const i = this.waiters.indexOf(waiter);
+          if (i >= 0) this.waiters.splice(i, 1);
+          reject(new AbortedWhileWaiting());
+        },
+      };
+      this.waiters.push(waiter);
+      signal?.addEventListener('abort', waiter.cancel, { once: true });
+    });
+  }
+
+  release(): void {
+    const next = this.waiters.shift();
+    if (next) next.grant(); // the slot passes straight to the next waiter
+    else this.active--;
+  }
+}
+
+interface Attempt {
+  outcome: TurnOutcome;
+  sessionId: string | null;
+}
+
+/**
+ * Runs agent turns. Owns everything the adapters do not: which agent a chat uses,
+ * the session id bookkeeping, concurrency limits, the one-time retry when a stored
+ * session can no longer be resumed, and stopping a running turn.
+ */
+export class AgentTurnRunner {
+  private readonly registry: AgentRegistry;
+  private readonly sessions: FileSessionStore;
+  private readonly chatDefaults: ChatDefaultsStore;
+  private readonly config: RunnerConfig;
+  private readonly spawn: typeof runAgentProcess;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly global: Semaphore;
+  private readonly perAgent = new Map<string, Semaphore>();
+  private readonly running = new Map<string, AbortController>();
+  /** Every run in flight, keyed or not, so shutdown can stop and wait for all of them. */
+  private readonly active = new Set<AbortController>();
+  /** Tail of the per-session chain: a session never has two agent processes at once. */
+  private readonly lanes = new Map<string, Promise<unknown>>();
+
+  constructor(deps: {
+    registry: AgentRegistry; sessions: FileSessionStore; chatDefaults: ChatDefaultsStore; config: RunnerConfig;
+    spawn?: typeof runAgentProcess; env?: NodeJS.ProcessEnv;
+  }) {
+    this.registry = deps.registry;
+    this.sessions = deps.sessions;
+    this.chatDefaults = deps.chatDefaults;
+    this.config = deps.config;
+    this.spawn = deps.spawn ?? runAgentProcess;
+    this.env = deps.env ?? process.env;
+    this.global = new Semaphore(deps.config.maxConcurrentTurns);
+  }
+
+  /** True from the moment a turn for this session is accepted until it has finished. */
+  isRunning(sessionKey: string): boolean {
+    return this.running.has(sessionKey) || this.lanes.has(sessionKey);
+  }
+
+  /** Stops the turn running for this session, if any. */
+  abort(sessionKey: string): boolean {
+    const controller = this.running.get(sessionKey);
+    if (!controller) return false;
+    controller.abort();
+    return true;
+  }
+
+  /** Stops every running turn. Returns how many were running. Used at shutdown. */
+  abortAll(): number {
+    const controllers = [...this.active];
+    for (const controller of controllers) controller.abort();
+    return controllers.length;
+  }
+
+  /** Resolves true once nothing is running, or false if that takes longer than `timeoutMs`. */
+  async waitIdle(timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.active.size > 0) {
+      if (Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return true;
+  }
+
+  /** Runs one chat turn. Turns of the same session are run one after another, in arrival order. */
+  runChatTurn(input: ChatTurnInput): Promise<TurnOutcome> {
+    const key = buildSessionKey(input.chatId, input.threadId);
+    const previous = this.lanes.get(key) ?? Promise.resolve();
+    const next: Promise<TurnOutcome> = previous.catch(() => undefined).then(async () => {
+      try {
+        return await this.runChatTurnNow(input, key);
+      } finally {
+        // Cleared before the caller sees the result, so the session is not reported busy a moment too long.
+        if (this.lanes.get(key) === next) this.lanes.delete(key);
+      }
+    });
+    this.lanes.set(key, next);
+    return next;
+  }
+
+  private async runChatTurnNow(input: ChatTurnInput, key: string): Promise<TurnOutcome> {
+    const started = Date.now();
+    const record = (await this.sessions.get(key)) ?? emptySession(input.chatId, input.threadId);
+    const target = resolveTarget(record, this.chatDefaults.get(input.chatId), this.config, this.registry);
+    const adapter = this.registry.get(target.agentId);
+    const status = this.registry.status(target.agentId);
+    const fail = (failure: TurnFailure, errorSummary: string): TurnOutcome => ({
+      ok: false, text: '', agentId: target.agentId, agentDisplayName: adapter?.displayName ?? target.agentId, model: target.model, usage: {},
+      failure, errorSummary, contextReset: false, newSession: false, cwd: target.cwd,
+      sandbox: this.registry.effectiveSandbox(target.agentId), durationMs: Date.now() - started,
+    });
+
+    if (!adapter || !status) return fail('agent-unavailable', `unknown agent "${target.agentId}"`);
+    if (!status.available) return fail('agent-unavailable', status.reason ?? 'not available');
+
+    const cwdProblem = await this.ensureCwd(target.cwd);
+    if (cwdProblem) return fail('spawn', cwdProblem);
+
+    const controller = new AbortController();
+    this.running.set(key, controller);
+    this.active.add(controller);
+    try {
+      const sandbox = this.registry.effectiveSandbox(target.agentId);
+      // The read-only tier has no action channel: the agent gets neither its location nor write access to it.
+      const withActions = sandbox !== 'read-only';
+      const resumeId = resumableSessionId(record, target.agentId, target.cwd);
+      const handoff = record.pendingHandoff ? { from: record.pendingHandoff.from, summary: record.pendingHandoff.summary } : undefined;
+
+      const attempt = (resumeSessionId: string | null): Promise<Attempt> => {
+        const prompt = input.buildPrompt({
+          newSession: resumeSessionId === null, agentDisplayName: adapter.displayName, handoff, injectRules: resumeSessionId === null,
+          imageInput: adapter.capabilities.imageInput, sandbox,
+        });
+        return this.execute(adapter, {
+          prompt, cwd: target.cwd, resumeSessionId, model: target.model, sandbox,
+          imagePaths: adapter.capabilities.imageInput === 'flag' ? input.imagePaths : [],
+          extraWritableDirs: withActions ? input.extraWritableDirs : [], extraReadableDirs: input.extraReadableDirs,
+          inheritUserConfig: this.registry.settings(adapter.id).inheritUserConfig,
+          scratchDir: input.scratchDir ?? target.cwd, command: this.registry.settings(adapter.id).command,
+          env: buildChildEnv(this.env, withActions ? input.env : {}),
+        }, { timeoutMs: this.config.agentTimeoutMs, signal: controller.signal, onEvent: input.onEvent, started });
+      };
+
+      let result = await attempt(resumeId);
+      let contextReset = false;
+      if (result.outcome.failure === 'resume-invalid' && resumeId !== null) {
+        await this.sessions.update(key, input.chatId, input.threadId, withNewSession);
+        contextReset = true;
+        result = await attempt(null);
+      }
+
+      const { outcome, sessionId } = result;
+      const finished = outcome.ok || outcome.failure === 'empty-output';
+      // Remember where the conversation lives whenever the agent told us — also when the turn was stopped or
+      // timed out, so the next message continues it instead of starting from nothing.
+      if (finished || (sessionId && outcome.failure !== 'resume-invalid')) {
+        await this.sessions.update(key, input.chatId, input.threadId, (current) => {
+          // A handoff summary counts as delivered only when the turn ran to a normal end.
+          const { pendingHandoff, ...rest } = current;
+          return {
+            ...rest,
+            ...(pendingHandoff && !finished ? { pendingHandoff } : {}),
+            sessionId: sessionId ?? (outcome.newSession ? null : current.sessionId),
+            sessionAgent: target.agentId,
+            cwd: target.cwd,
+            rulesInjected: finished ? true : current.rulesInjected,
+          };
+        });
+      }
+      return { ...outcome, contextReset, durationMs: Date.now() - started };
+    } finally {
+      this.active.delete(controller);
+      if (this.running.get(key) === controller) this.running.delete(key);
+    }
+  }
+
+  /** One prompt in, final text out. Never reads or writes a chat's session record. */
+  async runOnce(input: OnceInput): Promise<TurnOutcome> {
+    const started = Date.now();
+    const adapter = this.registry.get(input.agentId);
+    const status = this.registry.status(input.agentId);
+    const model = this.registry.resolveModel(input.agentId, input.model ?? null);
+    const fail = (failure: TurnFailure, errorSummary: string): TurnOutcome => ({
+      ok: false, text: '', agentId: input.agentId, agentDisplayName: adapter?.displayName ?? input.agentId, model, usage: {},
+      failure, errorSummary, contextReset: false, newSession: false, cwd: input.cwd, sandbox: input.sandbox, durationMs: Date.now() - started,
+    });
+    if (!adapter || !status) return fail('agent-unavailable', `unknown agent "${input.agentId}"`);
+    if (!status.available) return fail('agent-unavailable', status.reason ?? 'not available');
+    const cwdProblem = await this.ensureCwd(input.cwd);
+    if (cwdProblem) return fail('spawn', cwdProblem);
+
+    const controller = new AbortController();
+    const forwardAbort = (): void => controller.abort();
+    if (input.signal?.aborted) controller.abort();
+    else input.signal?.addEventListener('abort', forwardAbort, { once: true });
+    this.active.add(controller);
+    if (input.sessionKey) this.running.set(input.sessionKey, controller);
+    try {
+      const { outcome } = await this.execute(adapter, {
+        prompt: input.prompt, cwd: input.cwd, resumeSessionId: input.resumeSessionId ?? null, model, sandbox: input.sandbox,
+        imagePaths: [], extraWritableDirs: [], extraReadableDirs: [],
+        inheritUserConfig: this.registry.settings(adapter.id).inheritUserConfig,
+        scratchDir: input.cwd, command: this.registry.settings(adapter.id).command, env: buildChildEnv(this.env, {}),
+      }, { timeoutMs: input.timeoutMs ?? this.config.agentTimeoutMs, signal: controller.signal, started });
+      return { ...outcome, durationMs: Date.now() - started };
+    } finally {
+      input.signal?.removeEventListener('abort', forwardAbort);
+      this.active.delete(controller);
+      if (input.sessionKey && this.running.get(input.sessionKey) === controller) this.running.delete(input.sessionKey);
+    }
+  }
+
+  /** Directories under the work directory root are created on demand; a configured project directory must already exist. */
+  private async ensureCwd(cwd: string): Promise<string | null> {
+    try {
+      const root = this.config.agentCwd;
+      if (cwd === root || cwd.startsWith(root + path.sep)) await fs.mkdir(cwd, { recursive: true, mode: 0o700 });
+      const stat = await fs.stat(cwd);
+      return stat.isDirectory() ? null : `working directory is not a directory: ${cwd}`;
+    } catch {
+      return `working directory does not exist: ${cwd}`;
+    }
+  }
+
+  private agentSemaphore(agentId: string): Semaphore {
+    let semaphore = this.perAgent.get(agentId);
+    if (!semaphore) {
+      semaphore = new Semaphore(this.registry.settings(agentId).maxConcurrent ?? this.config.agentMaxConcurrent);
+      this.perAgent.set(agentId, semaphore);
+    }
+    return semaphore;
+  }
+
+  private async execute(
+    adapter: AgentAdapter, request: AgentTurnRequest,
+    opts: { timeoutMs: number; signal?: AbortSignal; onEvent?: (event: AgentEvent) => void; started: number },
+  ): Promise<Attempt> {
+    const base = {
+      text: '', agentId: adapter.id, agentDisplayName: adapter.displayName, model: request.model, usage: {} as TurnUsage,
+      contextReset: false, newSession: request.resumeSessionId === null, cwd: request.cwd, sandbox: request.sandbox, durationMs: 0,
+    };
+    const failed = (failure: TurnFailure, errorSummary: string, usage: TurnUsage = {}, sessionId: string | null = null): Attempt =>
+      ({ outcome: { ...base, ok: false, usage, failure, errorSummary }, sessionId });
+
+    // Per-agent slot first: a backlog on one agent must wait on that agent's limit, not occupy the
+    // global slots that other agents need.
+    const agentSlots = this.agentSemaphore(adapter.id);
+    try {
+      await agentSlots.acquire(opts.signal);
+    } catch {
+      return failed('aborted', 'stopped before it started');
+    }
+    try {
+      await this.global.acquire(opts.signal);
+    } catch {
+      agentSlots.release();
+      return failed('aborted', 'stopped before it started');
+    }
+
+    let run: AgentProcessResult;
+    try {
+      const invocation = adapter.buildInvocation(request);
+      run = await this.spawn({
+        invocation, cwd: request.cwd, parser: adapter.createEventParser(request),
+        timeoutMs: opts.timeoutMs, signal: opts.signal, onEvent: opts.onEvent,
+      });
+    } catch (err) {
+      return failed('unknown', err instanceof Error ? err.message : String(err));
+    } finally {
+      this.global.release();
+      agentSlots.release();
+    }
+
+    let sessionId: string | null = null;
+    let model = request.model;
+    let usage: TurnUsage = {};
+    let final: Extract<AgentEvent, { kind: 'result' }> | undefined;
+    for (const event of run.events) {
+      if (event.kind === 'session') {
+        sessionId = event.sessionId;
+        model = event.model ?? model;
+      } else if (event.kind === 'usage') {
+        usage = { inputTokens: event.inputTokens, cachedTokens: event.cachedTokens, outputTokens: event.outputTokens };
+      } else if (event.kind === 'result') {
+        final = event;
+      }
+    }
+    const withModel = (attempt: Attempt): Attempt => ({ ...attempt, outcome: { ...attempt.outcome, model } });
+
+    if (run.spawnError) return failed('spawn', run.spawnError.message);
+    if (run.aborted) return withModel(failed('aborted', 'stopped', usage, sessionId));
+    if (run.timedOut) return withModel(failed('timeout', `no result within ${Math.round(opts.timeoutMs / 1000)}s`, usage, sessionId));
+
+    if (final?.ok) {
+      const text = (final.text ?? '').trim();
+      if (!text) return withModel(failed('empty-output', 'the agent finished without any output', usage, sessionId));
+      return { outcome: { ...base, ok: true, text, model, usage }, sessionId };
+    }
+    // Classify from what the CLI itself reported, never from the transcript on stdout.
+    const kind = adapter.classifyFailure({ code: run.exitCode, stderrTail: run.stderrTail, stdoutTail: '', resultError: final?.error });
+    return withModel(failed(kind, final?.error ?? `exit code ${run.exitCode ?? 'unknown'}`, usage, sessionId));
+  }
+}
