@@ -60,6 +60,11 @@ export interface ChatTurnInput {
   env: Record<string, string>;
   scratchDir?: string;
   onEvent?: (event: AgentEvent) => void;
+  /**
+   * Whose private context this turn may carry (group chats with memory). A stored session bound to
+   * anything else is not resumed; the session this turn uses is bound to this value.
+   */
+  visibility?: { policy: string; senderId?: string } | null;
 }
 
 export interface OnceInput {
@@ -83,7 +88,17 @@ export interface TurnTarget {
   model: string | null;
 }
 
-type RunnerConfig = Pick<AppConfig, 'defaultAgent' | 'agentCwd' | 'agentTimeoutMs' | 'maxConcurrentTurns' | 'agentMaxConcurrent'>;
+type RunnerConfig = Pick<AppConfig, 'defaultAgent' | 'agentCwd' | 'agentTimeoutMs' | 'maxConcurrentTurns' | 'agentMaxConcurrent'
+  | 'home' | 'envPath' | 'accessControlConfigPath' | 'chatDefaultsPath' | 'sessionsDir' | 'debugLogPath' | 'memoriesDir' | 'privacyRulesPath'>;
+
+/**
+ * The connector's own files that no agent run should read: credentials, lists, session records, logs,
+ * memory. The work directory, the per-turn directory and the attachment inbox are not on this list.
+ */
+export function protectedPaths(config: RunnerConfig): string[] {
+  return [config.envPath, config.accessControlConfigPath, config.chatDefaultsPath, config.sessionsDir, path.dirname(config.debugLogPath),
+    config.memoriesDir, config.privacyRulesPath, path.join(config.home, 'jobs')];
+}
 
 /** Directory name for a chat inside the work directory root. Never leaves that root. */
 function chatDirName(chatId: string): string {
@@ -194,6 +209,24 @@ export class AgentTurnRunner {
     return true;
   }
 
+  /**
+   * Runs `fn` as if it were a turn of this session: it waits for the turn in progress, later turns
+   * wait for it, and the session counts as busy meanwhile. For operations that change what the next
+   * turn must see, such as starting a new conversation.
+   */
+  withSessionLock<T>(sessionKey: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.lanes.get(sessionKey) ?? Promise.resolve();
+    const next: Promise<T> = previous.catch(() => undefined).then(async () => {
+      try {
+        return await fn();
+      } finally {
+        if (this.lanes.get(sessionKey) === next) this.lanes.delete(sessionKey);
+      }
+    });
+    this.lanes.set(sessionKey, next);
+    return next;
+  }
+
   /** Stops every running turn. Returns how many were running. Used at shutdown. */
   abortAll(): number {
     const controllers = [...this.active];
@@ -252,7 +285,12 @@ export class AgentTurnRunner {
       const sandbox = this.registry.effectiveSandbox(target.agentId);
       // The read-only tier has no action channel: the agent gets neither its location nor write access to it.
       const withActions = sandbox !== 'read-only';
-      const resumeId = resumableSessionId(record, target.agentId, target.cwd);
+      const required = input.visibility ?? null;
+      const bound = record.memoryVisibility;
+      // Decided here, in the session's own queue: a turn never resumes a session that was given
+      // someone else's private lines, however the two messages were interleaved on the way in.
+      const visibilityMatches = !required || (bound?.policy === required.policy && bound?.senderId === required.senderId);
+      const resumeId = visibilityMatches ? resumableSessionId(record, target.agentId, target.cwd) : null;
       const handoff = record.pendingHandoff ? { from: record.pendingHandoff.from, summary: record.pendingHandoff.summary } : undefined;
 
       const attempt = (resumeSessionId: string | null): Promise<Attempt> => {
@@ -266,7 +304,7 @@ export class AgentTurnRunner {
           extraWritableDirs: withActions ? input.extraWritableDirs : [], extraReadableDirs: input.extraReadableDirs,
           inheritUserConfig: this.registry.settings(adapter.id).inheritUserConfig,
           scratchDir: input.scratchDir ?? target.cwd, command: this.registry.settings(adapter.id).command,
-          env: buildChildEnv(this.env, withActions ? input.env : {}),
+          env: buildChildEnv(this.env, withActions ? input.env : {}), deniedReadPaths: protectedPaths(this.config),
         }, { timeoutMs: this.config.agentTimeoutMs, signal: controller.signal, onEvent: input.onEvent, started });
       };
 
@@ -293,6 +331,7 @@ export class AgentTurnRunner {
             sessionAgent: target.agentId,
             cwd: target.cwd,
             rulesInjected: finished ? true : current.rulesInjected,
+            ...(required ? { memoryVisibility: required } : {}),
           };
         });
       }
@@ -330,6 +369,7 @@ export class AgentTurnRunner {
         imagePaths: [], extraWritableDirs: [], extraReadableDirs: [],
         inheritUserConfig: this.registry.settings(adapter.id).inheritUserConfig,
         scratchDir: input.cwd, command: this.registry.settings(adapter.id).command, env: buildChildEnv(this.env, {}),
+        deniedReadPaths: protectedPaths(this.config),
       }, { timeoutMs: input.timeoutMs ?? this.config.agentTimeoutMs, signal: controller.signal, started });
       return { ...outcome, durationMs: Date.now() - started };
     } finally {

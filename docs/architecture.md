@@ -1,0 +1,93 @@
+# 架构说明
+
+lark-connector 是一个独立常驻进程：收飞书消息，按会话选一个 agent 命令行工具执行，把结果发回飞书。
+它自己是宿主，不作为任何 agent 的插件运行。
+
+## 分层
+
+```text
+入口 (src/index.ts, src/bootstrap/)        装配和进程生命周期
+    ↓
+应用 (src/app/)                            用例：跑一轮、指令、切换 agent、记忆、定时任务
+    ↓
+领域 (src/domain/)                         纯模型：会话记录、指令解析、沙箱档位
+    ↓
+端口 (src/ports/)  ←  基础设施 (src/infra/)   适配、飞书收发、存储、回传动作、记忆、任务
+```
+
+内层不依赖外层。`npm run check:architecture`（`npm test` 的一部分）机械地检查：
+
+- `src/domain`、`src/ports` 不引用 `src/infra`、`src/app`。
+- `src/app` 只能从 `src/infra/agents` 引用注册表和子进程执行，不能引用任何具体适配。
+- `src/app`、`src/domain`、`src/ports`、`src/infra/lark`、`src/infra/memory`、`src/infra/jobs` 里不出现具体 agent 的名字。
+- `src/` 内没有运行时循环依赖。
+
+## 目录
+
+| 目录 | 内容 |
+|---|---|
+| `src/ports/agent.ts` | 适配接口和统一事件 |
+| `src/infra/agents/` | 三个适配、注册表、通用子进程执行 |
+| `src/infra/lark/` | 飞书收发、卡片、回复、附件下载、名单。从 codex-lark-plugin v2.22.0 移植，每个文件首行注明来源 |
+| `src/infra/store/` | 会话记录和按群默认值的文件存储 |
+| `src/infra/actions/` | agent 回传动作的文件通道和各个动作的处理 |
+| `src/infra/memory/` | 记忆的存储、检索、隐私规则（移植） |
+| `src/infra/jobs/` | 定时任务的定义、计划解析、存储和管理（移植） |
+| `src/app/` | 用例层 |
+| `src/bootstrap/app.ts` | 把所有部件接起来；不建立飞书连接，便于测试 |
+| `scripts/` | `doctor`、架构检查、真实 CLI 冒烟测试、文档生成 |
+
+## 一条消息的路径
+
+1. 飞书长连接收到事件，`LarkChannel` 做名单检查和群里是否 @ 的判断。不通过的直接丢弃。
+2. 通过的消息先交给「排队前」钩子：如果是会话内指令（`/agent`、`/stop` 等），立即处理并回复，不进队列。
+3. 其余消息加确认表情、下载附件、取引用内容，进入该会话的顺序队列。
+4. 队列里：记入记忆缓冲 → 检索记忆 → 交给入站用例。
+5. 入站用例为这一轮建回传通道，调用 `AgentTurnRunner.runChatTurn`。
+6. `AgentTurnRunner` 在该会话自己的执行队列里：读会话记录，决定用哪个 agent、哪个目录、哪个模型，能否续上已有的 agent 会话；拼 prompt；取并发名额；通过适配拼出命令行并启动子进程；把事件流翻译成统一事件。
+7. 结束后写回会话记录，回复用户，执行 agent 请求的回传动作，清理本轮目录。
+
+## 谁拥有什么状态
+
+| 状态 | 归属 | 存放 |
+|---|---|---|
+| 会话：当前 agent、agent 会话 id、各 agent 的模型、对话边界 | 「群」或「群 + 话题」 | `sessions/` 下每个会话一个 JSON |
+| agent 自己的对话历史 | 各 agent CLI | 各 CLI 自己的目录，connector 只记会话 id |
+| 记忆：摘要、画像、技能 | 用户和群，不属于 agent | `memories/` |
+| 定时任务 | 创建者；记录了运行它的 agent 和模型 | `jobs/` |
+| 名单 | owner | `access-control.json` |
+
+只有真正的话题（thread id 以 `omt_` 开头）才是独立会话；引用回复留在所在群的会话里。
+
+会话 id 只对「创建它的 agent + 当时的工作目录」有效。换 agent、换目录都会开新会话，绝不把一个 agent 的会话 id 交给另一个。
+
+## 适配层
+
+适配无状态，只做两件事：把一次请求拼成命令行（`buildInvocation`），把该 CLI 的输出翻译成统一事件（`createEventParser`）。
+另外提供能力声明、失败分类、可用性探测，可选提供列出模型。接口定义见 `src/ports/agent.ts`。
+
+进程管理、超时、杀进程组、并发、会话记录、续会话失败后的重开，都在主体里，对所有 agent 一致。
+
+### 新增一种 agent
+
+1. 新建 `src/infra/agents/<id>.ts`，实现 `AgentAdapter`。先用真实 CLI 摸清：非交互运行方式、事件流格式、续会话参数、权限参数、能否不加载用户全局配置、能否禁止读取指定路径。
+2. 在 `src/infra/agents/registry.ts` 的 `builtin()` 和 `src/infra/agents/ids.ts` 里登记。
+3. 录一份该 CLI 的事件流样本放进 `test/fixtures/<id>/`，照着已有的 `test/adapter-*.test.ts` 写适配测试。
+4. `npm run smoke -- <id>` 对真实 CLI 跑首轮加续会话。
+5. 在 `docs/agents.md` 补上安装、登录和限制。
+
+`src/app`、`src/domain`、`src/infra/lark` 不需要改；改了会被架构检查拦住。
+
+## agent 怎么回传动作
+
+agent 不通过 MCP 调用 connector。每一轮 connector 建一个目录，把其中一个文件的路径和一次性 token 通过环境变量交给 agent；
+agent 往文件里追加一行 JSON，connector 在 agent 退出后校验并执行。动作里出现任何身份字段都会被拒绝：身份只来自飞书事件。
+只读档没有回传通道。
+
+## 并发和故障隔离
+
+- 同一会话同一时刻只有一个 agent 进程。
+- 全局和每种 agent 各有并发上限；先取 agent 自己的名额，再取全局名额，所以一种 agent 积压不会占住别的 agent。
+- 每个子进程在自己的进程组里，超时先 SIGTERM 再 SIGKILL。agent 自身退出即视为这一轮结束，不等它留下的后台进程。
+- 启动时逐个探测 agent，不可用的只停用它自己。
+- 退出时先停止收消息，终止运行中的轮次并等待，最后兜底清理所有子进程组。

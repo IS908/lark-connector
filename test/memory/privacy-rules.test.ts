@@ -1,0 +1,193 @@
+// Ported from codex-lark-plugin v2.22.0: scripts/privacy-rules-smoke.ts
+// The body below is the reference smoke script wrapped in one node:test case; it is left unindented so it diffs cleanly against the source.
+import { test } from 'node:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { applyL1, loadL2Rules, addL2Rule, extractL2PrivatePhrases } from '../../src/infra/memory/privacy-rules.js';
+
+test('privacy-rules smoke', async () => {
+/**
+ * Privacy rules smoke test — runs as part of `npm test`.
+ * Exits non-zero if any assertion fails.
+ */
+
+function fail(msg: string): never {
+  throw new Error(msg);
+}
+
+// ── L1 classifier ──
+
+const l1Cases: [string, 'private' | 'public' | 'gray'][] = [
+  // NOTE: email intentionally NOT in L1 blacklist (work emails are commonly
+  // shared publicly); falls through to gray.
+  ['我的邮箱是 kk@example.com', 'gray'],
+  ['手机号 13800138000', 'private'],
+  ['薪资大概 3w', 'private'],
+  ['最近在准备跳槽', 'private'],
+  ['密码是 abc123!@#', 'private'],
+  ['token: sk-abcdef1234567890abcdef', 'private'],
+  ['我是 TikTok Live 团队的工程师', 'public'],
+  ['熟悉 TypeScript 和 Rust', 'public'],
+  ['这个 coffer word should stay gray', 'gray'],
+  ['PM2 process manager should stay gray', 'gray'],
+  ['晚上想吃烤鱼', 'gray'],
+  ['偏好会议安排在下午', 'gray'],
+];
+
+let l1Passed = 0;
+for (const [fact, expected] of l1Cases) {
+  const got = applyL1(fact);
+  if (got !== expected) fail(`L1: "${fact}" expected ${expected} got ${got}`);
+  l1Passed++;
+}
+
+// ── L2 file I/O ──
+
+const tmp = mkdtempSync(join(tmpdir(), 'privacy-rules-'));
+const tmpFile = join(tmp, 'rules.md');
+
+let l2Passed = 0;
+
+// L2.1 — empty load returns ''
+if ((await loadL2Rules(tmpFile)) !== '') fail('L2.1: empty load should return ""');
+l2Passed++;
+
+// L2.2 — append creates file + adds section header + rule
+await addL2Rule('涉及人际冲突的表述', 'Always private', tmpFile);
+const a = await loadL2Rules(tmpFile);
+if (!a.includes('## Always private')) fail('L2.2: header missing');
+if (!a.includes('- 涉及人际冲突的表述')) fail('L2.2: rule missing');
+l2Passed++;
+
+// L2.3 — second append under same section reuses header (only 1 occurrence)
+await addL2Rule('客户名 ACME Corp', 'Always private', tmpFile);
+const b = await loadL2Rules(tmpFile);
+if ((b.match(/## Always private/g) || []).length !== 1) fail('L2.3: section duplicated');
+if (!b.includes('- 客户名 ACME Corp')) fail('L2.3: second rule missing');
+l2Passed++;
+
+// L2.4 — new section created when different header used
+await addL2Rule('GitHub handle @kk', 'Always public', tmpFile);
+const c = await loadL2Rules(tmpFile);
+if (!c.includes('## Always public')) fail('L2.4: new section not created');
+if ((c.match(/## Always/g) || []).length !== 2) fail('L2.4: expected 2 "## Always" sections');
+l2Passed++;
+
+// L2.5 — old env override and old default path are intentionally ignored.
+{
+  const home = mkdtempSync(join(tmpdir(), 'privacy-rules-home-'));
+  const oldDir = join(home, '.codex', 'channels', 'lark');
+  mkdirSync(oldDir, { recursive: true });
+  writeFileSync(join(oldDir, 'privacy-rules.md'), '## Always private\n- should not load\n');
+  const result = spawnSync(
+    process.execPath,
+    [
+      '--import',
+      'tsx',
+      '--input-type=module',
+      '-e',
+      `
+        process.env.LARK_APP_ID = 'privacy_test_app';
+        process.env.LARK_APP_SECRET = 'privacy_test_secret';
+        process.env.LARK_PRIVACY_RULES_FILE = ${JSON.stringify(tmpFile)};
+        const { loadL2Rules } = await import('./src/infra/memory/privacy-rules.js');
+        const text = await loadL2Rules();
+        if (text !== '') {
+          console.error(text);
+          process.exit(1);
+        }
+      `,
+    ],
+    {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH ?? '', HOME: home },
+    },
+  );
+  rmSync(home, { recursive: true, force: true });
+  if (result.status !== 0) fail(`L2.5: old env/path should be ignored: ${result.stderr || result.stdout}`);
+}
+l2Passed++;
+
+// L2.6 — rejects empty / malformed / overbroad rules before persisting
+for (const bad of ['', ' ', '# heading', 'line one\nline two', 'a', 'ok', 'the', '的']) {
+  let rejected = false;
+  try {
+    await addL2Rule(bad, 'Always private', tmpFile);
+  } catch (err) {
+    rejected = /privacy rule/i.test(err instanceof Error ? err.message : String(err));
+  }
+if (!rejected) fail(`L2.6: bad rule should be rejected: ${JSON.stringify(bad)}`);
+}
+l2Passed++;
+
+rmSync(tmp, { recursive: true, force: true });
+
+// ── extractL2PrivatePhrases ──
+
+let extractPassed = 0;
+
+// E.1 — empty / null input
+if (extractL2PrivatePhrases('').length !== 0) fail('extract.1 empty');
+extractPassed++;
+
+// E.2 — only Always-private section
+const p2 = extractL2PrivatePhrases(`## Always private
+- 项目代号 Phoenix
+- 客户 ACME Corp
+`);
+if (p2.length !== 2) fail(`extract.2 count: got ${p2.length}`);
+if (p2[0] !== '项目代号 Phoenix') fail(`extract.2 item 0: ${p2[0]}`);
+extractPassed++;
+
+// E.3 — ignores Always-public section
+const p3 = extractL2PrivatePhrases(`## Always private
+- secret 1
+
+## Always public
+- public 1
+`);
+if (p3.length !== 1 || p3[0] !== 'secret 1') fail(`extract.3: ${JSON.stringify(p3)}`);
+extractPassed++;
+
+// E.4 — handles mixed-order sections
+const p4 = extractL2PrivatePhrases(`## Always public
+- visible
+
+## Always private
+- hidden
+`);
+if (p4.length !== 1 || p4[0] !== 'hidden') fail(`extract.4: ${JSON.stringify(p4)}`);
+extractPassed++;
+
+// E.5 — tolerates blank lines and comments between bullets
+const p5 = extractL2PrivatePhrases(`## Always private
+- first
+
+- second
+some non-bullet prose that should be ignored
+- third
+`);
+if (p5.length !== 3) fail(`extract.5 count: got ${p5.length}`);
+extractPassed++;
+
+// E.6 — no Always-private section returns []
+if (extractL2PrivatePhrases('## Always public\n- x\n').length !== 0) fail('extract.6');
+extractPassed++;
+
+// E.7 — overbroad manually-edited rules are ignored for deterministic migration
+const p7 = extractL2PrivatePhrases(`## Always private
+- 的
+- ok
+- the
+- 项目代号 Phoenix
+`);
+if (p7.length !== 1 || p7[0] !== '项目代号 Phoenix') fail(`extract.7: ${JSON.stringify(p7)}`);
+extractPassed++;
+
+if (l1Passed !== l1Cases.length || l2Passed !== 6 || extractPassed !== 7) {
+  fail(`privacy-rules smoke: L1 ${l1Passed}/${l1Cases.length}, L2 ${l2Passed}/6, extract ${extractPassed}/7`);
+}
+});

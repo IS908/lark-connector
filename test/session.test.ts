@@ -123,3 +123,24 @@ test('chat-defaults: bad JSON or bad shape throws with the path in the message',
   fs.writeFileSync(p, JSON.stringify({ version: 1, chats: { oc_1: { cwd: 'relative/path' } } }));
   await assert.rejects(new ChatDefaultsStore(p).load(), /absolute/);
 });
+
+test('boundary and memory visibility survive a store roundtrip; malformed values are dropped', async () => {
+  const dir = tmp();
+  const store = new FileSessionStore(dir);
+  await store.put(rec({ boundary: { generation: 3, cutoffMessageId: 'om_cut', cutoffTimestampMs: 1700000000000 }, memoryVisibility: { policy: 'group-sender-private', senderId: 'ou_1' } }));
+  const back = await store.get('chat:oc_1');
+  assert.deepEqual(back?.boundary, { generation: 3, cutoffMessageId: 'om_cut', cutoffTimestampMs: 1700000000000 });
+  assert.deepEqual(back?.memoryVisibility, { policy: 'group-sender-private', senderId: 'ou_1' });
+
+  const file = path.join(dir, `${Buffer.from('chat:oc_2').toString('base64url')}.json`);
+  fs.writeFileSync(file, JSON.stringify({ key: 'chat:oc_2', chatId: 'oc_2', boundary: { generation: 'x' }, memoryVisibility: 'nope' }));
+  const odd = await store.get('chat:oc_2');
+  assert.equal(odd?.boundary, undefined);
+  assert.equal(odd?.memoryVisibility, undefined);
+});
+
+test('withNewSession keeps the conversation boundary and drops the memory visibility binding', () => {
+  const r = withNewSession(rec({ sessionId: 'sid', sessionAgent: 'a', boundary: { generation: 2 }, memoryVisibility: { policy: 'p', senderId: 'ou_1' } }));
+  assert.deepEqual(r.boundary, { generation: 2 });
+  assert.equal(r.memoryVisibility, undefined);
+});

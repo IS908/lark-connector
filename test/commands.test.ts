@@ -25,7 +25,7 @@ async function setup(spawn: SpawnFn, env: Record<string, string> = {}, agents?: 
   const kit = await makeKit({ spawn, agents, env: { LARK_OWNER_OPEN_ID: 'ou_owner', ...env } });
   const access = fakeAccess();
   const handler = new CommandHandler({ runner: kit.runner, registry: kit.registry, sessions: kit.sessions, chatDefaults: kit.chatDefaults, access, config: kit.config });
-  const run = (text: string, senderId = 'ou_user', chatId = 'oc_1') => handler.handle(parseCommand(text)!, { chatId, senderId });
+  const run = (text: string, senderId = 'ou_user', chatId = 'oc_1') => handler.handle(parseCommand(text)!, { chatId, senderId, chatType: 'p2p' });
   return { kit, access, handler, run };
 }
 const session = (kit: Kit, key = 'chat:oc_1') => kit.sessions.get(key);
@@ -52,6 +52,15 @@ test('parseCommand', () => {
   assert.equal(parseCommand('/agent --fresh')!.kind, 'invalid');
   assert.equal(parseCommand('/stop please')!.kind, 'invalid', 'a stop request with extra words must not be queued behind the turn');
   assert.equal(parseCommand('/stop now!')!.kind, 'invalid');
+  assert.deepEqual(parseCommand('/flush'), { kind: 'flush' });
+  assert.deepEqual(parseCommand('/memory'), { kind: 'memory-show' });
+  assert.deepEqual(parseCommand('/forget ab12cd34'), { kind: 'forget', hash: 'ab12cd34', tier: 'public', promoteToRule: false });
+  assert.deepEqual(parseCommand('/forget AB12CD34 --private --rule'), { kind: 'forget', hash: 'ab12cd34', tier: 'private', promoteToRule: true });
+  assert.equal(parseCommand('/forget')!.kind, 'invalid');
+  assert.equal(parseCommand('/forget nothex!!')!.kind, 'invalid');
+  assert.equal(parseCommand('/forget ab12cd34 extra')!.kind, 'invalid');
+  assert.equal(parseCommand('/flush now'), null);
+  assert.equal(parseCommand('/memory leak in my app'), null, 'ordinary text that starts with a command word');
 });
 
 test('a leading @mention placeholder does not hide the command', () => {
@@ -240,7 +249,7 @@ test('handoff: the user is told at once, the session is busy meanwhile, and /sto
   }));
   await kit.runner.runChatTurn(turn());
   const notes: string[] = [];
-  const ctx = { chatId: 'oc_1', senderId: 'ou_user', notify: async (text: string) => { notes.push(text); } };
+  const ctx = { chatId: 'oc_1', senderId: 'ou_user', chatType: 'p2p', notify: async (text: string) => { notes.push(text); } };
   const switching = handler.handle(parseCommand('/agent b')!, ctx);
   await tick(20);
   assert.equal(notes.length, 1);
@@ -251,4 +260,46 @@ test('handoff: the user is told at once, the session is busy meanwhile, and /sto
   assert.match((await switching).reply, /已取消/);
   const rec = await session(kit);
   assert.deepEqual([rec?.agent ?? null, rec?.sessionId, rec?.pendingHandoff], [null, 'sid-a', undefined]);
+});
+
+test('in a group, or without a known chat type, /agent never asks the old agent session for a summary', async () => {
+  const { kit, handler } = await setup(async () => okRun('sid-a', 'x'));
+  for (const [chatId, chatType] of [['oc_g1', 'group'], ['oc_g2', undefined]] as const) {
+    await kit.runner.runChatTurn(turn(chatId));
+    const calls = kit.calls.length;
+    await handler.handle(parseCommand('/agent b')!, { chatId, senderId: 'ou_user', ...(chatType ? { chatType } : {}) });
+    assert.equal(kit.calls.length, calls, chatId);
+    const rec = await kit.sessions.get(`chat:${chatId}`);
+    assert.deepEqual([rec?.agent, rec?.sessionId, rec?.pendingHandoff], ['b', null, undefined]);
+  }
+});
+
+test('/new holds the session: a message sent while the old conversation is being archived runs in the new one', async () => {
+  const { kit, handler } = await setup(async () => okRun('sid-new', 'x'));
+  const gate = deferred();
+  const order: string[] = [];
+  const memory = {
+    hasBuffered: () => true,
+    flush: async () => { order.push('archive-start'); await gate.promise; order.push('archive-end'); return { status: 'flushed' as const, summary: 'Earlier: plan B was chosen.', messageCount: 2 }; },
+    resetInjection: () => {}, listOwnMemory: async () => [], forget: async () => ({ removed: false, ruleAdded: false }),
+  };
+  const withMemory = new CommandHandler({
+    runner: kit.runner, registry: kit.registry, sessions: kit.sessions, chatDefaults: kit.chatDefaults, config: kit.config, memory,
+    access: { snapshot: () => ({ allowed_user_ids: [], allowed_chat_ids: [], group_no_mention_chat_ids: [] }), mutate: async () => ({ changed: false, snapshot: { allowed_user_ids: [], allowed_chat_ids: [], group_no_mention_chat_ids: [] } }) },
+  });
+  void handler;
+  await kit.sessions.update('chat:oc_1', 'oc_1', undefined, (r) => ({ ...r, sessionId: 'sid-old', sessionAgent: 'a', cwd: `${kit.config.agentCwd}/oc_1` }));
+  const starting = withMemory.handle(parseCommand('/new')!, { chatId: 'oc_1', senderId: 'ou_user', chatType: 'p2p', messageId: 'om_new' });
+  await tick(20);
+  const seenHandoff: Array<string | undefined> = [];
+  const during = kit.runner.runChatTurn(turn('oc_1', { buildPrompt: (ctx) => { seenHandoff.push(ctx.handoff?.summary); return 'p'; } }));
+  await tick(20);
+  assert.equal(kit.calls.length, 0, 'the message waits for /new');
+  gate.resolve();
+  assert.match((await starting).reply, /摘要/);
+  await during;
+  assert.equal(kit.adapters.a.requests[0].resumeSessionId, null, 'it did not resume the old session');
+  assert.deepEqual(seenHandoff, ['Earlier: plan B was chosen.']);
+  const rec = await kit.sessions.get('chat:oc_1');
+  assert.deepEqual([rec?.sessionId, rec?.pendingHandoff, rec?.boundary?.generation], ['sid-new', undefined, 1]);
 });

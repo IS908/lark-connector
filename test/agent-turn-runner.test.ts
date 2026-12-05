@@ -319,9 +319,11 @@ test('a busy agent does not hold up another agent (per-agent slot is taken befor
   const gate = deferred();
   const kit = await makeKit({ spawn: async () => { await gate.promise; return okRun('s', 'ok'); } });   // defaults: global 4, per agent 2
   const onA = [1, 2, 3, 4].map((i) => kit.runner.runChatTurn(turn(`oc_a${i}`)));
-  await tick(30);
+  // Wait for the state itself rather than a fixed delay: a loaded machine takes longer to get here.
+  for (let i = 0; i < 1000 && kit.adapters.a.requests.length < 2; i++) await tick(5);
   await kit.sessions.update('chat:oc_b', 'oc_b', undefined, (r) => ({ ...r, agent: 'b' }));
   const onB = kit.runner.runChatTurn(turn('oc_b'));
+  for (let i = 0; i < 1000 && kit.adapters.b.requests.length < 1; i++) await tick(5);
   await tick(30);
   assert.equal(kit.adapters.a.requests.length, 2, 'two turns on agent a run, two wait');
   assert.equal(kit.adapters.b.requests.length, 1, 'agent b starts although agent a has a backlog');
@@ -393,4 +395,75 @@ test('a queued turn already makes the session busy', async () => {
   gate.resolve();
   await pending;
   assert.equal(kit.runner.isRunning('chat:oc_1'), false);
+});
+
+test('a turn bound to one member never resumes a session bound to another, and the session it uses is bound to it', async () => {
+  let n = 0;
+  const kit = await makeKit({ spawn: async () => okRun(`sid-${++n}`, 'ok') });
+  const alice = { policy: 'group-sender-private-v2', senderId: 'ou_alice' };
+  const bob = { policy: 'group-sender-private-v2', senderId: 'ou_bob' };
+  await kit.runner.runChatTurn(turn('oc_g', { visibility: alice }));
+  await kit.runner.runChatTurn(turn('oc_g', { visibility: alice }));
+  await kit.runner.runChatTurn(turn('oc_g', { visibility: bob }));
+  await kit.runner.runChatTurn(turn('oc_g', { visibility: { policy: 'group-public-v2', senderId: 'ou_bob' } }));
+  assert.deepEqual(kit.adapters.a.requests.map((r) => r.resumeSessionId), [null, 'sid-1', null, null]);
+  assert.deepEqual((await kit.sessions.get('chat:oc_g'))?.memoryVisibility, { policy: 'group-public-v2', senderId: 'ou_bob' });
+});
+
+test('the binding is checked in the session queue: a turn queued behind another member\'s running turn still starts fresh', async () => {
+  const gate = deferred();
+  let n = 0;
+  const kit = await makeKit({ spawn: async () => { const id = ++n; if (id === 1) await gate.promise; return okRun(`sid-${id}`, 'ok'); } });
+  const first = kit.runner.runChatTurn(turn('oc_g', { visibility: { policy: 'p', senderId: 'ou_alice' } }));
+  const second = kit.runner.runChatTurn(turn('oc_g', { visibility: { policy: 'p', senderId: 'ou_bob' } }));
+  await tick(20);
+  gate.resolve();
+  await Promise.all([first, second]);
+  assert.deepEqual(kit.adapters.a.requests.map((r) => r.resumeSessionId), [null, null]);
+  assert.equal((await kit.sessions.get('chat:oc_g'))?.memoryVisibility?.senderId, 'ou_bob');
+});
+
+test('a turn without a binding (direct chat) resumes as before and leaves any stored binding alone', async () => {
+  const kit = await makeKit({ spawn: async () => okRun('sid-1', 'ok') });
+  await kit.runner.runChatTurn(turn());
+  await kit.runner.runChatTurn(turn());
+  assert.deepEqual(kit.adapters.a.requests.map((r) => r.resumeSessionId), [null, 'sid-1']);
+  assert.equal((await kit.sessions.get('chat:oc_1'))?.memoryVisibility, undefined);
+});
+
+test('withSessionLock: waits for the running turn, holds later turns, and counts as busy', async () => {
+  const gate = deferred();
+  const order: string[] = [];
+  const kit = await makeKit({ spawn: async () => { order.push('turn'); return okRun('s', 'ok'); } });
+  const locked = kit.runner.withSessionLock('chat:oc_1', async () => { order.push('lock-start'); await gate.promise; order.push('lock-end'); return 42; });
+  const queued = kit.runner.runChatTurn(turn());
+  await tick(20);
+  assert.equal(kit.runner.isRunning('chat:oc_1'), true);
+  assert.deepEqual(order, ['lock-start']);
+  gate.resolve();
+  assert.equal(await locked, 42);
+  await queued;
+  assert.deepEqual(order, ['lock-start', 'lock-end', 'turn']);
+  assert.equal(kit.runner.isRunning('chat:oc_1'), false);
+  await assert.rejects(kit.runner.withSessionLock('chat:oc_1', async () => { throw new Error('boom'); }), /boom/);
+  assert.equal(kit.runner.isRunning('chat:oc_1'), false);
+});
+
+test('every run — chat turn and one-off — carries the connector\'s protected paths as denied reads', async () => {
+  const kit = await makeKit({ spawn: async () => okRun('s', 'ok') });
+  await kit.runner.runChatTurn(turn());
+  await kit.runner.runOnce({ agentId: 'a', prompt: 'p', sandbox: 'read-only', cwd: kit.home });
+  for (const request of kit.adapters.a.requests) {
+    assert.ok(request.deniedReadPaths.includes(kit.config.envPath));
+    assert.ok(request.deniedReadPaths.includes(kit.config.sessionsDir));
+    assert.ok(request.deniedReadPaths.includes(kit.config.memoriesDir));
+    assert.ok(!request.deniedReadPaths.some((p) => p === kit.config.home || p.startsWith(kit.config.agentCwd)), 'the work directory itself stays readable');
+  }
+});
+
+test('at the full-access tier no agent is reported as kept from reading connector files', async () => {
+  const guarded = await makeKit({ spawn: async () => okRun('s', 'ok') });
+  assert.equal(guarded.registry.status('a')?.readDeny, 'enforced');
+  const open = await makeKit({ env: { LARK_AGENT_SANDBOX: 'full-access' }, spawn: async () => okRun('s', 'ok') });
+  assert.equal(open.registry.status('a')?.readDeny, 'none');
 });

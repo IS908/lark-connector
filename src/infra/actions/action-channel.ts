@@ -44,11 +44,16 @@ export interface ActionContext {
   cwd: string;
   /** Images that arrived with the inbound message. */
   currentImagePaths: string[];
+  /** 'p2p' for a direct chat, 'group' otherwise. Absent when not known; treated as a group. */
+  chatType?: string;
 }
 
 export interface ActionResult {
   ok: boolean;
+  /** For the log when it worked; shown to the user when it did not. */
   message: string;
+  /** Text the connector posts to the chat when the action worked: a confirmation, or what the action was asked to show. */
+  notice?: string;
 }
 
 export interface ActionHandler extends ActionType {

@@ -260,7 +260,7 @@ test('actions written by the agent run after the reply, with identity from the m
   assert.equal(sent[0].text, 'file is on its way');
   assert.deepEqual(handled, [{
     action: { type: 'send_message', message: { kind: 'file' } },
-    ctx: { chatId: 'oc_1', threadId: 'omt_t2', replyTo: m.messageId, senderId: 'ou_user', cwd: path.join(kit.config.agentCwd, 'oc_1'), currentImagePaths: ['/inbox/pic.png'] },
+    ctx: { chatId: 'oc_1', chatType: m.chatType, threadId: 'omt_t2', replyTo: m.messageId, senderId: 'ou_user', cwd: path.join(kit.config.agentCwd, 'oc_1'), currentImagePaths: ['/inbox/pic.png'] },
   }]);
   assert.equal(sent.length, 1, 'a successful action adds no extra notice');
 });

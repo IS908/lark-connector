@@ -16,6 +16,8 @@ export interface AgentStatus {
   sandboxEnforcement: 'os' | 'rules';
   /** True when the agent runs without the user's global configuration. */
   isolated: boolean;
+  /** Whether the agent is kept from reading the connector's own files. */
+  readDeny: 'enforced' | 'none';
 }
 
 const DEFAULT_SETTINGS: AgentSettings = {
@@ -118,6 +120,9 @@ export class AgentRegistry {
       sandbox: this.effectiveSandbox(adapter.id),
       sandboxEnforcement: adapter.capabilities.sandboxEnforcement,
       isolated: adapter.capabilities.isolation && !this.settings(adapter.id).inheritUserConfig,
+      // Measured: without a sandbox around shell commands a helper script reads the denied files, so at
+      // the full-access tier nothing is claimed, whatever the adapter can do at the other tiers.
+      readDeny: this.effectiveSandbox(adapter.id) === 'full-access' ? 'none' : adapter.capabilities.readDeny,
     };
   }
 }

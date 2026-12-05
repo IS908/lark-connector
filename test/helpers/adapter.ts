@@ -6,7 +6,7 @@ export function req(over: Partial<AgentTurnRequest> = {}): AgentTurnRequest {
   return {
     prompt: 'hello', cwd: '/work', resumeSessionId: null, model: null, sandbox: 'workspace-write',
     imagePaths: [], extraWritableDirs: [], extraReadableDirs: [], inheritUserConfig: false,
-    scratchDir: '/scratch', command: null, env: { PATH: '/bin' }, ...over,
+    scratchDir: '/scratch', command: null, env: { PATH: '/bin' }, deniedReadPaths: [], ...over,
   };
 }
 

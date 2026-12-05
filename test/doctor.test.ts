@@ -10,6 +10,7 @@ import { fakeAdapter, type FakeAdapterOptions } from './helpers/fake-adapter.js'
 
 async function doctor(opts: {
   agents?: Record<string, FakeAdapterOptions>; env?: Record<string, string>; lists?: { users?: string[]; chats?: string[] }; nodeVersion?: string;
+  jobs?: Array<{ id: string; name: string; type: 'prompt' | 'message'; agent: string; status: 'active' | 'paused' }>;
 } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-test-'));
   const specs = opts.agents ?? { a: {} };
@@ -18,7 +19,7 @@ async function doctor(opts: {
   const registry = new AgentRegistry(ids.map((id) => fakeAdapter(id, specs[id])), config);
   await registry.init();
   const access = { snapshot: () => ({ allowed_user_ids: opts.lists?.users ?? [], allowed_chat_ids: opts.lists?.chats ?? [], group_no_mention_chat_ids: [] }) };
-  return runDoctor({ config, registry, access, nodeVersion: opts.nodeVersion ?? '22.3.0' });
+  return runDoctor({ config, registry, access, nodeVersion: opts.nodeVersion ?? '22.3.0', ...(opts.jobs ? { listJobs: async () => opts.jobs! } : {}) });
 }
 const has = (lines: string[], pattern: RegExp): boolean => lines.some((l) => pattern.test(l));
 
@@ -86,4 +87,32 @@ test('a configured rules file that does not exist is flagged; a missing owner is
   const { lines } = await doctor({ lists: { users: ['ou_1'] }, env: { LARK_AGENT_RULES_FILE: '/nonexistent/rules.md' } });
   assert.ok(has(lines, /WARN.*规则文件.*\/nonexistent\/rules\.md/));
   assert.ok(has(lines, /WARN.*LARK_OWNER_OPEN_ID/));
+});
+
+test('the memory agent is checked: unknown or unavailable is a warning, memory off says so', async () => {
+  assert.ok(has((await doctor({ lists: { users: ['ou_1'] }, env: { LARK_MEMORY_AGENT: 'ghost' } })).lines, /WARN.*LARK_MEMORY_AGENT.*ghost/));
+  assert.ok(has((await doctor({ lists: { users: ['ou_1'] }, env: { LARK_MEMORY_ENABLED: 'false' } })).lines, /OK.*记忆：已关闭/));
+  assert.ok(has((await doctor({ lists: { users: ['ou_1'] } })).lines, /OK.*记忆：已开启/));
+});
+
+test('an agent that cannot be denied read access to connector files is flagged', async () => {
+  const { lines } = await doctor({ lists: { users: ['ou_1'] }, agents: { a: { capabilities: { readDeny: 'none' } } } });
+  assert.ok(has(lines, /WARN.*a.*读得到/));
+  assert.ok(!has((await doctor({ lists: { users: ['ou_1'] } })).lines, /读得到/));
+});
+
+test('scheduled jobs: the count and whether scheduling is on; a job whose agent cannot run is flagged', async () => {
+  const jobs = [
+    { id: 'j1', name: 'Digest', type: 'prompt' as const, agent: 'a', status: 'active' as const },
+    { id: 'j2', name: 'Old one', type: 'prompt' as const, agent: 'gone', status: 'active' as const },
+    { id: 'j3', name: 'Paused', type: 'prompt' as const, agent: 'gone', status: 'paused' as const },
+    { id: 'j4', name: 'Reminder', type: 'message' as const, agent: 'gone', status: 'active' as const },
+  ];
+  const on = await doctor({ lists: { users: ['ou_1'] }, jobs });
+  assert.ok(has(on.lines, /OK.*定时任务.*4 个.*3 个启用/));
+  assert.equal(on.lines.filter((l) => /WARN.*定时任务/.test(l)).length, 1, 'only the active prompt job with an unusable agent');
+  assert.ok(has(on.lines, /WARN.*Old one.*j2.*gone/));
+  const off = await doctor({ lists: { users: ['ou_1'] }, jobs, env: { LARK_CRON_ENABLED: 'false' } });
+  assert.ok(has(off.lines, /定时任务.*已关闭/));
+  assert.ok(!has(off.lines, /WARN.*Old one/));
 });

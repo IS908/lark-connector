@@ -15,6 +15,8 @@ function normalise(key: string, raw: unknown): SessionRecord | null {
   const models: Record<string, string> = {};
   for (const [k, v] of Object.entries(asRecord(obj.models) ?? {})) if (typeof v === 'string') models[k] = v;
   const handoff = asRecord(obj.pendingHandoff);
+  const boundary = asRecord(obj.boundary);
+  const visibility = asRecord(obj.memoryVisibility);
   return {
     ...base,
     agent: str(obj.agent),
@@ -26,6 +28,18 @@ function normalise(key: string, raw: unknown): SessionRecord | null {
       ? { pendingHandoff: { from: handoff.from, summary: handoff.summary, createdAt: Number(handoff.createdAt) || 0 } }
       : {}),
     rulesInjected: obj.rulesInjected === true,
+    ...(boundary && Number.isInteger(boundary.generation) && (boundary.generation as number) >= 0
+      ? {
+          boundary: {
+            generation: boundary.generation as number,
+            ...(typeof boundary.cutoffMessageId === 'string' ? { cutoffMessageId: boundary.cutoffMessageId } : {}),
+            ...(typeof boundary.cutoffTimestampMs === 'number' ? { cutoffTimestampMs: boundary.cutoffTimestampMs } : {}),
+          },
+        }
+      : {}),
+    ...(visibility && typeof visibility.policy === 'string'
+      ? { memoryVisibility: { policy: visibility.policy, ...(typeof visibility.senderId === 'string' ? { senderId: visibility.senderId } : {}) } }
+      : {}),
     updatedAt: Number(obj.updatedAt) || 0,
   };
 }

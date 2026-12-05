@@ -15,7 +15,7 @@ export function fakeAdapter(id: string, opts: FakeAdapterOptions = {}): AgentAda
     displayName: `Fake ${id}`,
     capabilities: {
       resume: true, imageInput: 'path-in-prompt', sandboxLevels: ['read-only', 'workspace-write', 'full-access'],
-      sandboxEnforcement: 'os', isolation: true, listModels: false, ...opts.capabilities,
+      sandboxEnforcement: 'os', isolation: true, listModels: false, readDeny: 'enforced', ...opts.capabilities,
     },
     defaultModelAliases: opts.defaultModelAliases,
     requests,

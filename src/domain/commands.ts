@@ -9,9 +9,14 @@ export type Command =
   | { kind: 'stop' }
   | { kind: 'help' }
   | { kind: 'access'; args: string[] }
+  | { kind: 'flush' }
+  | { kind: 'memory-show' }
+  | { kind: 'forget'; hash: string; tier: 'public' | 'private'; promoteToRule: boolean }
   | { kind: 'invalid'; message: string };
 
-const BARE: Record<string, Command> = { '/new': { kind: 'new' }, '/stop': { kind: 'stop' }, '/help': { kind: 'help' } };
+const BARE: Record<string, Command> = {
+  '/new': { kind: 'new' }, '/stop': { kind: 'stop' }, '/help': { kind: 'help' }, '/flush': { kind: 'flush' }, '/memory': { kind: 'memory-show' },
+};
 
 /**
  * Returns the command a message carries, or null when the message is ordinary text.
@@ -47,6 +52,17 @@ export function parseCommand(text: string): Command | null {
   }
 
   if (word === '/access') return { kind: 'access', args: rest ? rest.split(/\s+/) : [] };
+
+  if (word === '/forget') {
+    const usage = '用法：/forget <编号>，编号是 /memory 里每行前面的 8 位字符；加 --private 删除私密层的一行，加 --rule 同时把这句话加入隐私规则。';
+    const tokens = rest ? rest.split(/\s+/) : [];
+    const flags = tokens.filter((t) => t.startsWith('--'));
+    const ids = tokens.filter((t) => !t.startsWith('--'));
+    if (ids.length !== 1 || !/^[0-9a-f]{8}$/i.test(ids[0]) || flags.some((f) => f !== '--private' && f !== '--rule')) {
+      return { kind: 'invalid', message: usage };
+    }
+    return { kind: 'forget', hash: ids[0].toLowerCase(), tier: flags.includes('--private') ? 'private' : 'public', promoteToRule: flags.includes('--rule') };
+  }
 
   return null;
 }

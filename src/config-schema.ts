@@ -6,7 +6,7 @@ import { SANDBOX_LEVELS } from './domain/sandbox.js';
  * Single source of truth for every supported environment variable.
  * `.env.example` and the configuration docs are generated from this file.
  */
-export type ConfigKind = 'string' | 'int' | 'bool' | 'choice' | 'record';
+export type ConfigKind = 'string' | 'int' | 'float' | 'bool' | 'choice' | 'record';
 
 export interface ConfigContext {
   home: string;
@@ -30,6 +30,8 @@ export interface ConfigItem {
   nullable?: boolean;
   choices?: readonly string[];
   min?: number;
+  /** Upper bound, used by the `float` kind. */
+  max?: number;
   default?: unknown | ((ctx: ConfigContext) => unknown);
   defaultDisplay?: string;
 }
@@ -130,7 +132,46 @@ export const GLOBAL_CONFIG_ITEMS: readonly ConfigItem[] = [
     zh: '日志归档保留月数。', en: 'Months of log archives kept.' }),
   item({ env: 'LARK_CRON_TIMEZONE', field: 'cronTimezone', kind: 'string', group: 'Resource governance',
     default: () => Intl.DateTimeFormat().resolvedOptions().timeZone, defaultDisplay: 'system timezone',
-    zh: '本地日志时间戳使用的 IANA 时区。', en: 'IANA timezone used for local log timestamps.' }),
+    zh: '新建定时任务的默认 IANA 时区，也用于本地日志时间戳。', en: 'Default IANA timezone for new scheduled jobs; also used for local log timestamps.' }),
+
+  item({ env: 'LARK_MEMORY_ENABLED', field: 'memoryEnabled', kind: 'bool', group: 'Memory', default: true,
+    zh: '是否开启记忆（对话缓冲、摘要、用户画像、检索注入）。', en: 'Enable memory: conversation buffer, summaries, user profiles and retrieval.' }),
+  item({ env: 'LARK_MEMORY_AGENT', field: 'memoryAgent', kind: 'string', group: 'Memory',
+    default: (ctx: ConfigContext) => ctx.get('defaultAgent'), defaultDisplay: '(LARK_DEFAULT_AGENT)',
+    zh: '负责归档摘要和画像提炼的 agent，默认与全局默认 agent 相同。', en: 'Agent that writes summaries and distills profiles. Defaults to the default agent.' }),
+  // Keys below keep the names and defaults of codex-lark-plugin v2.22.0 because the ported memory code reads them.
+  item({ env: 'LARK_MIN_SEARCH_SCORE', field: 'minSearchScore', kind: 'float', min: 0, max: 1, group: 'Memory', default: 0.3,
+    zh: '摘要和技能检索结果的最低相关度分数（0 到 1）。', en: 'Minimum relevance score (0 to 1) for retrieved summaries and skills.' }),
+  item({ env: 'LARK_MAX_SEARCH_RESULTS', field: 'maxSearchResults', kind: 'int', min: 1, group: 'Memory', default: 2,
+    zh: '每个范围每轮最多注入几条检索结果。', en: 'Maximum search results injected per scope in one turn.' }),
+  item({ env: 'LARK_INACTIVITY_HOURS', field: 'inactivityHours', kind: 'int', min: 1, group: 'Memory', default: 3,
+    zh: '会话闲置多少小时后自动把缓冲归档成摘要。', en: 'Hours of inactivity before the conversation buffer is flushed into a summary.' }),
+  item({ env: 'LARK_MAX_EPISODE_BYTES', field: 'maxEpisodeBytes', kind: 'int', min: 0, group: 'Memory', default: 64 * 1_024,
+    zh: '单个摘要文件的最大字节数，超出截断；0 不限制。', en: 'Maximum bytes of one summary file; longer content is truncated. 0 disables the cap.' }),
+  item({ env: 'LARK_MAX_EPISODE_FILES_PER_SCOPE', field: 'maxEpisodeFilesPerScope', kind: 'int', min: 0, group: 'Memory', default: 200,
+    zh: '每个会话或话题保留的摘要文件数上限，超出删最旧的；0 不限制。', en: 'Summary files kept per chat or thread; the oldest are removed first. 0 disables the limit.' }),
+  item({ env: 'LARK_MAX_EPISODE_SCOPE_BYTES', field: 'maxEpisodeScopeBytes', kind: 'int', min: 0, group: 'Memory', default: 10 * 1_024 * 1_024,
+    zh: '每个会话或话题保留的摘要总字节数上限；0 不限制。', en: 'Total summary bytes kept per chat or thread. 0 disables the limit.' }),
+  item({ env: 'LARK_PROFILE_DISTILLATION_ENABLED', field: 'profileDistillationEnabled', kind: 'bool', group: 'Memory', default: false,
+    zh: '是否从近期摘要自动提炼用户画像。', en: 'Distill user profiles from recent summaries.' }),
+  item({ env: 'LARK_PROFILE_DISTILLATION_MIN_EPISODES', field: 'profileDistillationMinEpisodes', kind: 'int', min: 1, group: 'Memory', default: 3,
+    zh: '至少有几条摘要才开始提炼画像。', en: 'Minimum summaries required before a profile is distilled.' }),
+  item({ env: 'LARK_PROFILE_DISTILLATION_MAX_EPISODES', field: 'profileDistillationMaxEpisodes', kind: 'int', min: 1, group: 'Memory', default: 5,
+    zh: '一次提炼最多使用最近几条摘要。', en: 'Maximum recent summaries used in one distillation.' }),
+  item({ env: 'LARK_PROFILE_DISTILLATION_COOLDOWN_MS', field: 'profileDistillationCooldownMs', kind: 'int', min: 0, group: 'Memory', default: 24 * 60 * 60 * 1_000,
+    zh: '同一用户两次画像提炼之间的最短间隔（毫秒）。', en: 'Per-user cooldown between profile distillations in milliseconds.' }),
+  item({ env: 'LARK_MEMORY_DEDUP_WINDOW_MS', field: 'memoryDedupWindowMs', kind: 'int', min: 0, group: 'Memory', default: 30 * 60 * 1_000,
+    zh: '同一会话内，没有变化的记忆内容在这段时间内不重复注入（毫秒）；0 关闭去重。', en: 'Window in which unchanged memory blocks are not injected again. 0 disables deduplication.' }),
+
+  // LARK_CRON_SCAN_INTERVAL keeps the name, unit and default of codex-lark-plugin v2.22.0. LARK_CRON_TIMEZONE is listed above.
+  item({ env: 'LARK_CRON_ENABLED', field: 'cronEnabled', kind: 'bool', group: 'Scheduled jobs', default: true,
+    zh: '是否开启定时任务（按计划运行并把报告发到目标会话）。', en: 'Enable scheduled jobs: run on schedule and send the report to the target chat.' }),
+  item({ env: 'LARK_CRON_SCAN_INTERVAL', field: 'cronScanIntervalSeconds', kind: 'int', min: 5, group: 'Scheduled jobs', default: 60,
+    zh: '扫描到期任务的间隔（秒），最小 5。', en: 'Seconds between scans for due jobs. Minimum 5.' }),
+  item({ env: 'LARK_CRON_MAX_LATENESS_HOURS', field: 'cronMaxLatenessHours', kind: 'int', min: 0, group: 'Scheduled jobs', default: 6,
+    zh: '启动时补跑错过的任务：只补最近一次，且错过的时间不超过这么多小时。', en: 'On startup a missed run is made up only if it is at most this many hours late (latest slot only).' }),
+  item({ env: 'LARK_CRON_MAX_JOBS_PER_USER', field: 'cronMaxJobsPerUser', kind: 'int', min: 1, group: 'Scheduled jobs', default: 50,
+    zh: '每个用户最多能创建的定时任务数。', en: 'Maximum scheduled jobs one user may create.' }),
 ];
 
 /** Per-agent settings. `{ID}` is the agent id in upper case with `-` replaced by `_`. */

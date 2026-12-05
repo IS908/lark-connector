@@ -19,6 +19,8 @@ export interface PromptMessage {
   imagePaths?: string[];
   filePaths?: string[];
   attachmentErrors?: string[];
+  /** Stored memory selected for this turn; see LarkMessage.memory. */
+  memory?: { full: string; deduped: string; policy?: string; recentTurns?: string };
   botMentioned?: boolean;
   unmentionedGroupTrigger?: boolean;
   reaction?: { emojiType: string; operatorId: string; targetMessageId: string; targetText?: string };
@@ -158,6 +160,23 @@ export function buildChatPrompt(input: ChatPromptInput): string {
 
   if (message.parentContent?.trim()) {
     sections.push(['[Quoted message]', untrustedDataBlock('quoted-message', message.parentContent)].join('\n'));
+  }
+
+  if (message.memory) {
+    // The policy is the connector's own instruction, so it stands outside any untrusted block.
+    if (message.memory.policy?.trim()) sections.push(['[Profile context policy]', message.memory.policy.trim()].join('\n'));
+    // A session the agent has not seen gets everything; a resumed one only what is new to it.
+    const remembered = input.newSession ? message.memory.full : message.memory.deduped;
+    if (remembered.trim()) {
+      sections.push([
+        '[Memory context]',
+        'What was remembered from earlier conversations with this user and chat. It may be outdated; the current message takes precedence.',
+        untrustedDataBlock('memory-context', remembered),
+      ].join('\n'));
+    }
+    if (message.memory.recentTurns?.trim()) {
+      sections.push(['[Recent conversation]', untrustedDataBlock('recent-conversation', message.memory.recentTurns)].join('\n'));
+    }
   }
 
   sections.push(['[Message text]', untrustedDataBlock('feishu-message', message.text)].join('\n'));

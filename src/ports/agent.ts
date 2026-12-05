@@ -21,6 +21,8 @@ export interface AgentCapabilities {
   /** Whether the agent can run without loading the user's global configuration. */
   isolation: boolean;
   listModels: boolean;
+  /** Whether the agent can be kept from reading given files and directories: 'enforced' or not at all. */
+  readDeny: 'enforced' | 'none';
 }
 
 export interface AgentTurnRequest {
@@ -42,6 +44,8 @@ export interface AgentTurnRequest {
   command: string | null;
   /** Complete environment for the child. Already stripped of channel credentials. */
   env: Record<string, string>;
+  /** Files and directories the agent must not read: the connector's own credentials, lists, sessions, logs, memory. */
+  deniedReadPaths: string[];
 }
 
 export interface AgentInvocation {

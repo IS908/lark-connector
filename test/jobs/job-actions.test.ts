@@ -1,0 +1,135 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { beforeEach, test } from 'node:test';
+import { appConfig } from '../../src/config.js';
+import type { ActionContext, ActionResult } from '../../src/infra/actions/action-channel.js';
+import { jobActionHandlers } from '../../src/infra/actions/jobs.js';
+import { listAllJobs, readJob } from '../../src/infra/jobs/job-store.js';
+import { seedJob } from './kit.js';
+
+beforeEach(() => { fs.rmSync(appConfig.jobsDir, { recursive: true, force: true }); });
+
+function setup(over: { target?: { agentId: string; modelName: string | null }; running?: string[] } = {}) {
+  const started: string[] = [];
+  const handlers = jobActionHandlers({
+    currentTarget: async () => over.target ?? { agentId: 'a', modelName: null },
+    isUsableAgent: (id) => id === 'a' || id === 'b',
+    startRun: (jobId) => { if (over.running?.includes(jobId)) return 'already-running'; started.push(jobId); return 'started'; },
+  });
+  const act = (action: Record<string, unknown>, ctx: Partial<ActionContext> = {}): Promise<ActionResult> => {
+    const handler = handlers.find((h) => h.type === action.type);
+    assert.ok(handler, `handler for ${String(action.type)}`);
+    return handler.handle(action as never, { chatId: 'oc_dm_alice', chatType: 'p2p', replyTo: 'om_1', senderId: 'ou_alice', cwd: '/tmp', currentImagePaths: [], ...ctx });
+  };
+  return { handlers, act, started };
+}
+const group = (senderId: string): Partial<ActionContext> => ({ chatId: 'oc_team', chatType: 'group', senderId });
+const create = { type: 'create_job', name: 'Daily digest', job_type: 'prompt', schedule: 'daily at 09:00', prompt: 'Summarise open issues.' };
+
+test('the eight job actions exist, each with usage text for the agent', () => {
+  const { handlers } = setup();
+  assert.deepEqual(handlers.map((h) => h.type).sort(),
+    ['create_job', 'delete_job', 'disable_job', 'get_job', 'list_jobs', 'run_job', 'update_job', 'upsert_job']);
+  assert.ok(handlers.every((h) => h.usage.includes(`"type":"${h.type}"`)));
+  assert.match(handlers.find((h) => h.type === 'create_job')!.usage, /daily at 09:00/);
+});
+
+test('create_job: the sender owns it, it reports to the chat it was created in, and runs on the agent and model of that conversation', async () => {
+  const { act } = setup({ target: { agentId: 'b', modelName: 'fast' } });
+  const r = await act(create, group('ou_alice'));
+  assert.equal(r.ok, true);
+  const [job] = await listAllJobs();
+  assert.deepEqual([job.meta.created_by, job.meta.target_chat_id, job.meta.origin_chat_id, job.meta.agent, job.meta.model, job.meta.status],
+    ['ou_alice', 'oc_team', 'oc_team', 'b', 'fast', 'active']);
+  assert.match(r.notice ?? '', /Daily digest/);
+  assert.match(r.notice ?? '', new RegExp(job.meta.id));
+});
+
+test('create_job: an explicit agent or model is checked; another chat cannot be named as the target', async () => {
+  const { act } = setup();
+  assert.equal((await act({ ...create, agent: 'b', model: 'neon' })).ok, true);
+  assert.deepEqual([(await listAllJobs())[0].meta.agent, (await listAllJobs())[0].meta.model], ['b', 'neon']);
+  const unknown = await act({ ...create, name: 'Second', agent: 'zzz' });
+  assert.deepEqual([unknown.ok, /zzz/.test(unknown.message)], [false, true]);
+  assert.equal((await act({ ...create, name: 'Third', model: '--dangerous-flag' })).ok, false);
+  assert.equal((await act({ ...create, name: 'Fourth', target_chat_id: 'oc_someone_else' })).ok, false);
+  assert.equal((await act({ ...create, name: 'Fifth', schedule: 'tomorrow at 9:00' })).ok, false);
+  assert.equal((await listAllJobs()).length, 1);
+});
+
+test('list_jobs: a group sees the jobs that report to it, a direct chat sees the sender\'s own; never a prompt', async () => {
+  const mine = await seedJob({ meta: { name: 'Alice group job', created_by: 'ou_alice', target_chat_id: 'oc_team', prompt: 'SECRET-PROMPT-A' } });
+  const dm = await seedJob({ meta: { name: 'Alice private job', created_by: 'ou_alice', target_chat_id: 'oc_dm_alice', prompt: 'SECRET-PROMPT-B' } });
+  const other = await seedJob({ meta: { name: 'Bob elsewhere', created_by: 'ou_bob', target_chat_id: 'oc_other' } });
+  const { act } = setup();
+  const inGroup = await act({ type: 'list_jobs' }, group('ou_bob'));
+  assert.equal(inGroup.ok, true);
+  assert.match(inGroup.notice ?? '', new RegExp(mine.meta.id));
+  assert.doesNotMatch(inGroup.notice ?? '', new RegExp(`${dm.meta.id}|${other.meta.id}|SECRET-PROMPT`));
+  const inDm = await act({ type: 'list_jobs' });
+  assert.match(inDm.notice ?? '', new RegExp(mine.meta.id));
+  assert.match(inDm.notice ?? '', new RegExp(dm.meta.id));
+  assert.doesNotMatch(inDm.notice ?? '', new RegExp(`${other.meta.id}|SECRET-PROMPT`));
+  assert.match((await setup().act({ type: 'list_jobs' }, { senderId: 'ou_nobody', chatId: 'oc_dm_nobody' })).notice ?? '', /没有/);
+});
+
+test('get_job: the owner sees the prompt; another member of the group sees the job without it; outsiders see nothing', async () => {
+  const job = await seedJob({ meta: { name: 'Team report', created_by: 'ou_alice', target_chat_id: 'oc_team', prompt: 'SECRET-PROMPT' } });
+  const { act } = setup();
+  assert.match((await act({ type: 'get_job', job_id: job.meta.id }, group('ou_alice'))).notice ?? '', /SECRET-PROMPT/);
+  const bob = await act({ type: 'get_job', name: 'Team report' }, group('ou_bob'));
+  assert.equal(bob.ok, true);
+  assert.match(bob.notice ?? '', /Team report/);
+  assert.doesNotMatch(bob.notice ?? '', /SECRET-PROMPT/);
+  const outsider = await act({ type: 'get_job', job_id: job.meta.id }, { chatId: 'oc_dm_carol', senderId: 'ou_carol' });
+  assert.equal(outsider.ok, false);
+  assert.doesNotMatch(`${outsider.message}${outsider.notice ?? ''}`, /SECRET-PROMPT|ou_alice/);
+});
+
+test('update_job, disable_job and delete_job work for the owner only, and a refusal does not name the owner', async () => {
+  const job = await seedJob({ meta: { name: 'Team report', created_by: 'ou_alice', target_chat_id: 'oc_team', schedule: '0 9 * * *' } });
+  const { act } = setup();
+  for (const action of [{ type: 'update_job', job_id: job.meta.id, schedule: 'every 2h' }, { type: 'disable_job', job_id: job.meta.id }, { type: 'delete_job', job_id: job.meta.id }]) {
+    const refused = await act(action, group('ou_bob'));
+    assert.equal(refused.ok, false, action.type);
+    assert.doesNotMatch(refused.message, /ou_alice/);
+  }
+  assert.equal((await readJob(job.meta.id))?.meta.schedule, '0 9 * * *');
+
+  const updated = await act({ type: 'update_job', job_id: job.meta.id, schedule: 'every 2h', new_name: 'Team report v2' }, group('ou_alice'));
+  assert.equal(updated.ok, true);
+  assert.deepEqual([(await readJob(job.meta.id))?.meta.schedule, (await readJob(job.meta.id))?.meta.name], ['0 */2 * * *', 'Team report v2']);
+  assert.equal((await act({ type: 'disable_job', job_id: job.meta.id }, group('ou_alice'))).ok, true);
+  assert.equal((await readJob(job.meta.id))?.meta.status, 'paused');
+  assert.equal((await act({ type: 'update_job', job_id: job.meta.id, status: 'active' }, group('ou_alice'))).ok, true);
+  assert.equal((await readJob(job.meta.id))?.meta.status, 'active');
+  assert.equal((await act({ type: 'delete_job', job_id: job.meta.id }, group('ou_alice'))).ok, true);
+  assert.equal(await readJob(job.meta.id), null);
+});
+
+test('a job action that names no job is refused', async () => {
+  const { act } = setup();
+  for (const type of ['get_job', 'run_job', 'update_job', 'disable_job', 'delete_job']) assert.equal((await act({ type })).ok, false, type);
+});
+
+test('run_job starts the run without waiting; only the owner may; a job already running is not started again', async () => {
+  const job = await seedJob({ meta: { created_by: 'ou_alice', target_chat_id: 'oc_team' } });
+  const { act, started } = setup();
+  assert.equal((await act({ type: 'run_job', job_id: job.meta.id }, group('ou_bob'))).ok, false);
+  const r = await act({ type: 'run_job', job_id: job.meta.id }, group('ou_alice'));
+  assert.equal(r.ok, true);
+  assert.deepEqual(started, [job.meta.id]);
+  const busy = setup({ running: [job.meta.id] });
+  assert.equal((await busy.act({ type: 'run_job', job_id: job.meta.id }, group('ou_alice'))).ok, false);
+});
+
+test('upsert_job creates the job the first time and changes the same job the second time', async () => {
+  const { act } = setup();
+  const upsert = { type: 'upsert_job', name: 'Stand-up reminder', job_type: 'message', schedule: 'weekdays at 09:55', content: 'Stand-up in 5 minutes.' };
+  assert.equal((await act(upsert, group('ou_alice'))).ok, true);
+  assert.equal((await act({ ...upsert, content: 'Stand-up now.', status: 'paused' }, group('ou_alice'))).ok, true);
+  const jobs = await listAllJobs();
+  assert.equal(jobs.length, 1);
+  assert.deepEqual([jobs[0].meta.content, jobs[0].meta.status, jobs[0].meta.type], ['Stand-up now.', 'paused', 'message']);
+  assert.equal((await act({ ...upsert, content: 'hijacked' }, group('ou_bob'))).ok, false, 'another member cannot overwrite it');
+});

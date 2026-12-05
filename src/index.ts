@@ -11,6 +11,7 @@ import { startSdkChannelRuntimeWithRetry } from './infra/lark/sdk-channel-runtim
 
 const HOUSEKEEPING_INTERVAL_MS = 60 * 60 * 1000;
 const SHUTDOWN_WAIT_MS = 8_000;
+const JOB_DELIVERY_WAIT_MS = 5_000;
 const say = (line: string): void => { console.error(`[lark-connector] ${line}`); };
 
 async function main(): Promise<void> {
@@ -21,7 +22,7 @@ async function main(): Promise<void> {
   say(`data directory: ${config.home}`);
   for (const status of app.registry.statuses()) {
     say(status.available
-      ? `agent ${status.id}: available${status.version ? ` (${status.version})` : ''}, tier ${status.sandbox}, ${status.sandboxEnforcement === 'os' ? 'OS sandbox' : 'write boundary is not hard'}, ${status.isolated ? 'isolated from user config' : 'inherits user config'}`
+      ? `agent ${status.id}: available${status.version ? ` (${status.version})` : ''}, tier ${status.sandbox}, ${status.sandboxEnforcement === 'os' ? 'OS sandbox' : 'write boundary is not hard'}, ${status.isolated ? 'isolated from user config' : 'inherits user config'}, ${status.readDeny === 'enforced' ? 'cannot read connector files' : 'CAN read connector files'}`
       : `agent ${status.id}: NOT available — ${status.reason ?? 'unknown reason'}`);
   }
   if (!app.registry.statuses().some((s) => s.available)) say('WARNING: no agent is available; every message will get an error reply');
@@ -45,10 +46,16 @@ async function main(): Promise<void> {
   setInterval(() => { void app.housekeeping(); }, HOUSEKEEPING_INTERVAL_MS).unref();
 
   let sdkChannel: Pick<SdkLarkChannel, 'disconnect'> | null = null;
+  let schedulerStarted = false;
   const runtime = startSdkChannelRuntimeWithRetry(app.channel, {
     onConnected: (connected) => {
       sdkChannel = connected;
       say('connected to Feishu; waiting for messages');
+      // Scheduled jobs start once reports can be delivered, and only once: a reconnect does not start them again.
+      if (app.jobs && !schedulerStarted) {
+        schedulerStarted = true;
+        void app.jobs.scheduler.start().then(() => say('scheduled jobs: scanning'), (err) => say(`scheduled jobs failed to start: ${err instanceof Error ? err.message : String(err)}`));
+      }
     },
     onRetry: (_err, attempt, delayMs) => say(`connection attempt ${attempt} failed; retrying in ${Math.round(delayMs / 1000)}s`),
     onStopped: () => say('connection loop stopped'),
@@ -57,12 +64,18 @@ async function main(): Promise<void> {
   registerLockCleanup(homeLock, ['SIGINT', 'SIGTERM', 'SIGHUP'], async () => {
     say('shutting down');
     runtime.stop();
+    // No new job runs from here on; what was waiting stays queued for the next start.
+    app.jobs?.scheduler.stop();
+    app.jobs?.runner.stop();
+    app.memory?.service.stop();
     const stopped = app.runner.abortAll();
     if (stopped) {
       say(`stopping ${stopped} running turn(s)`);
       // Give the agent processes their grace period to end; whatever is left is killed on exit below.
       await app.runner.waitIdle(SHUTDOWN_WAIT_MS);
     }
+    // A report that is on its way out gets a moment to arrive; one that does not make it is sent again on the next start.
+    if (app.jobs) await Promise.race([app.jobs.runner.idle(), new Promise((resolve) => setTimeout(resolve, JOB_DELIVERY_WAIT_MS))]);
     try {
       await sdkChannel?.disconnect();
     } catch {

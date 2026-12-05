@@ -27,6 +27,9 @@ export interface AppConfig {
   turnsDir: string;
   debugLogPath: string;
   auditLogPath: string;
+  memoriesDir: string;
+  privacyRulesPath: string;
+  jobsDir: string;
 
   appId: string;
   appSecret: string;
@@ -74,6 +77,25 @@ export interface AppConfig {
   logMaxFiles: number;
   logArchiveRetentionMonths: number;
   cronTimezone: string;
+
+  memoryEnabled: boolean;
+  memoryAgent: string;
+  minSearchScore: number;
+  maxSearchResults: number;
+  inactivityHours: number;
+  maxEpisodeBytes: number;
+  maxEpisodeFilesPerScope: number;
+  maxEpisodeScopeBytes: number;
+  profileDistillationEnabled: boolean;
+  profileDistillationMinEpisodes: number;
+  profileDistillationMaxEpisodes: number;
+  profileDistillationCooldownMs: number;
+  memoryDedupWindowMs: number;
+
+  cronEnabled: boolean;
+  cronScanIntervalSeconds: number;
+  cronMaxLatenessHours: number;
+  cronMaxJobsPerUser: number;
 }
 
 export function resolveHome(env: NodeJS.ProcessEnv): string {
@@ -107,6 +129,19 @@ function parseItem(item: ConfigItem, envName: string, raw: string | undefined, c
       const n = Number(value);
       if (!Number.isSafeInteger(n)) fail(envName, 'must be an integer');
       if (item.min !== undefined && n < item.min) fail(envName, `must be >= ${item.min}`);
+      return n;
+    }
+    case 'float': {
+      // Plain decimals only; the rule text states the range and never repeats the value.
+      const min = item.min ?? Number.NEGATIVE_INFINITY;
+      const max = item.max ?? Number.POSITIVE_INFINITY;
+      const rule = item.min !== undefined && item.max !== undefined
+        ? `must be a number between ${item.min} and ${item.max}`
+        : item.min !== undefined ? `must be a number >= ${item.min}`
+          : item.max !== undefined ? `must be a number <= ${item.max}` : 'must be a number';
+      if (!/^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(value)) fail(envName, rule);
+      const n = Number(value);
+      if (!Number.isFinite(n) || n < min || n > max) fail(envName, rule);
       return n;
     }
     case 'bool': {
@@ -167,8 +202,11 @@ export function loadConfig(env: NodeJS.ProcessEnv, agentIds: readonly string[]):
     turnsDir: path.join(home, 'turns'),
     debugLogPath: path.join(home, 'logs', 'debug.log'),
     auditLogPath: path.join(home, 'logs', 'audit.log'),
+    memoriesDir: path.join(home, 'memories'),
+    privacyRulesPath: path.join(home, 'privacy-rules.md'),
+    jobsDir: path.join(home, 'jobs'),
     ...(values as Omit<AppConfig, 'home' | 'envPath' | 'accessControlConfigPath' | 'chatDefaultsPath' | 'sessionsDir'
-      | 'inboxDir' | 'workdir' | 'turnsDir' | 'debugLogPath' | 'auditLogPath' | 'agents'>),
+      | 'inboxDir' | 'workdir' | 'turnsDir' | 'debugLogPath' | 'auditLogPath' | 'memoriesDir' | 'privacyRulesPath' | 'jobsDir' | 'agents'>),
     agents,
   };
 }

@@ -63,6 +63,30 @@ test('agent names are forbidden in the neutral layers, except on a "Ported from"
   assert.ok(v.some((l: string) => l.includes('src/infra/lark/l.ts:2')));
 });
 
+test('architecture check treats src/infra/memory as agent-neutral', () => {
+  const v = check({
+    'src/infra/memory/buffer.ts': "// Ported from codex-lark-plugin v2.22.0: src/memory/buffer.ts\nexport const note = 'summaries are written by Claude';\n",
+    'src/infra/memory/nested/deep.ts': "export const command = 'agy';\n",
+    'src/infra/memory/ok.ts': "// Ported from codex-lark-plugin v2.22.0: src/memory/file.ts\nexport const store = 'legacy imagery';\n",
+    'src/infra/store/other.ts': "export const hint = 'codex sessions';\n",
+  });
+  assert.equal(v.length, 2);
+  assert.ok(v.some((l: string) => l.includes('src/infra/memory/buffer.ts:2') && /claude/i.test(l)));
+  assert.ok(v.some((l: string) => l.includes('src/infra/memory/nested/deep.ts:1') && l.includes('agy')));
+});
+
+test('architecture check treats src/infra/jobs as agent-neutral', () => {
+  const v = check({
+    'src/infra/jobs/job-store.ts': "// Ported from codex-lark-plugin v2.22.0: src/job-store.ts\nexport const note = 'the job runs on Codex';\n",
+    'src/infra/jobs/nested/deep.ts': "export const command = 'agy';\n",
+    'src/infra/jobs/ok.ts': "// Ported from codex-lark-plugin v2.22.0: src/job-service.ts\nexport const store = 'legacy imagery';\n",
+    'src/infra/store/other.ts': "export const hint = 'claude sessions';\n",
+  });
+  assert.equal(v.length, 2);
+  assert.ok(v.some((l: string) => l.includes('src/infra/jobs/job-store.ts:2') && /codex/i.test(l)));
+  assert.ok(v.some((l: string) => l.includes('src/infra/jobs/nested/deep.ts:1') && l.includes('agy')));
+});
+
 test('runtime import cycles are reported; type-only cycles are not', () => {
   const cyc = check({
     'src/infra/a.ts': "import { b } from './b.js';\nexport const a = b;\n",

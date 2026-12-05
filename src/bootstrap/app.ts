@@ -1,10 +1,18 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { AgentTurnRunner } from '../app/agent-turn-runner.js';
+import { AgentTurnRunner, protectedPaths, resolveTarget } from '../app/agent-turn-runner.js';
 import { CommandHandler } from '../app/command-handler.js';
+import { createJobDelivery } from '../app/job-delivery.js';
+import { JobRunner } from '../app/job-runner.js';
+import { JobScheduler } from '../app/job-scheduler.js';
+import { MemoryService } from '../app/memory-service.js';
+import { readOperatorRules } from '../app/operator-rules.js';
 import { createInboundHandlers } from '../app/handle-inbound-turn.js';
 import type { AppConfig } from '../config.js';
+import { buildSessionKey, sessionThreadId } from '../domain/session.js';
 import { sweepStaleTurns } from '../infra/actions/action-channel.js';
+import { jobActionHandlers } from '../infra/actions/jobs.js';
+import { saveMemoryHandler } from '../infra/actions/save-memory.js';
 import { sendMessageHandler } from '../infra/actions/send-message.js';
 import type { runAgentProcess } from '../infra/agents/process-runner.js';
 import { AgentRegistry } from '../infra/agents/registry.js';
@@ -15,6 +23,8 @@ import type { LarkMessage } from '../infra/lark/lark-message.js';
 import { sendFeishuReply, type ReplyRequest, type ReplySendResult } from '../infra/lark/reply-sender.js';
 import { sweepInbox } from '../infra/lark/resource-governance.js';
 import { accessControlStore, type AccessControlStore } from '../infra/lark/runtime-access-control.js';
+import { ConversationBuffer } from '../infra/memory/buffer.js';
+import { MemoryStore } from '../infra/memory/file.js';
 import { ChatDefaultsStore } from '../infra/store/chat-defaults.js';
 import { FileSessionStore } from '../infra/store/session-store.js';
 import type { AgentAdapter } from '../ports/agent.js';
@@ -35,6 +45,12 @@ export interface App {
   runner: AgentTurnRunner;
   sessions: FileSessionStore;
   access: AccessControlStore;
+  /** Null when memory is turned off. */
+  memory: { service: MemoryService; store: MemoryStore; buffer: ConversationBuffer } | null;
+  /** Null when scheduling is turned off. The scheduler is started by the entry point once Feishu is connected. */
+  jobs: { scheduler: JobScheduler; runner: JobRunner } | null;
+  /** The two entry points the channel calls; exposed for tests that feed messages in directly. */
+  handlers: ReturnType<typeof createInboundHandlers>;
   /** Removes turn directories left by crashed turns and trims the attachment inbox. */
   housekeeping(): Promise<void>;
 }
@@ -47,7 +63,8 @@ export async function createApp(opts: AppOptions): Promise<App> {
   const { config } = opts;
   const log = opts.log ?? ((line: string) => { debugLog(line); });
 
-  for (const dir of [config.home, config.sessionsDir, config.inboxDir, config.turnsDir, path.dirname(config.debugLogPath)]) {
+  for (const dir of [config.home, config.sessionsDir, config.inboxDir, config.turnsDir, config.jobsDir, path.dirname(config.debugLogPath),
+    ...(config.memoryEnabled ? [config.memoriesDir] : [])]) {
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
     await fs.chmod(dir, 0o700);
   }
@@ -62,11 +79,32 @@ export async function createApp(opts: AppOptions): Promise<App> {
   const sessions = new FileSessionStore(config.sessionsDir, log);
 
   const runner = new AgentTurnRunner({ registry, sessions, chatDefaults, config, spawn: opts.spawn, env: opts.env });
-  const commands = new CommandHandler({ runner, registry, sessions, chatDefaults, access: accessControlStore, config });
+
+  let memory: App['memory'] = null;
+  if (config.memoryEnabled) {
+    const store = new MemoryStore(config.memoriesDir);
+    const buffer = new ConversationBuffer();
+    const service = new MemoryService({ config, store, buffer, runner, registry, sessions, log });
+    service.start();
+    memory = { service, store, buffer };
+  }
+
+  const commands = new CommandHandler({
+    runner, registry, sessions, chatDefaults, access: accessControlStore, config,
+    ...(memory ? { memory: memory.service } : {}),
+  });
 
   // The channel and the handlers need each other; the hook below binds late.
   let intercept: (message: LarkMessage) => Promise<boolean> = async () => false;
-  const channel = new LarkChannel({ interceptBeforeQueue: (message) => intercept(message) });
+  const channel = new LarkChannel({
+    interceptBeforeQueue: (message) => intercept(message),
+    ...(memory
+      ? {
+          onUserMessageRecorded: (message: LarkMessage) => memory.service.recordUserMessage(message),
+          enrichMessage: (message: LarkMessage) => memory.service.enrich(message),
+        }
+      : {}),
+  });
 
   const sendReply = (request: ReplyRequest): Promise<ReplySendResult> => sendFeishuReply({
     client: channel.getClient(),
@@ -76,18 +114,49 @@ export async function createApp(opts: AppOptions): Promise<App> {
     latestMessageTracker: channel.getLatestMessageTracker(),
   }, request);
 
+  let jobs: App['jobs'] = null;
+  if (config.cronEnabled) {
+    const jobRunner = new JobRunner({
+      config, runner, registry, delivery: createJobDelivery({ sendReply }), log,
+      loadRules: () => readOperatorRules(config.agentRulesFile),
+      // The same rule that decides whether a message is accepted, applied to the job's creator and its chat at run time.
+      mayRun: (job) => accessControlStore.allowsMessage(job.meta.created_by, job.meta.target_chat_id),
+    });
+    jobs = { runner: jobRunner, scheduler: new JobScheduler({ config, jobRunner, log }) };
+  }
+  const jobActions = jobs
+    ? jobActionHandlers({
+        // The conversation's agent and model at this moment — what a job created now will keep running on.
+        currentTarget: async (ctx) => {
+          const record = await sessions.get(buildSessionKey(ctx.chatId, sessionThreadId({ threadId: ctx.threadId })));
+          const target = resolveTarget(record, chatDefaults.get(ctx.chatId), config, registry);
+          return { agentId: target.agentId, modelName: target.modelName };
+        },
+        isUsableAgent: (id) => registry.status(id)?.available === true,
+        isOwner: (senderId) => Boolean(config.ownerOpenId) && senderId === config.ownerOpenId,
+        startRun: (jobId) => {
+          if (jobs!.runner.isRunning(jobId)) return 'already-running';
+          void jobs!.runner.run(jobId, 'manual');
+          return 'started';
+        },
+      })
+    : [];
+
   const handlers = createInboundHandlers({
     runner,
     commands,
     config,
     sendReply,
     revokeAck: (messageId) => revokeAckReactionWithTransport(channel.getLarkTransport(), channel.getAckReactions(), messageId, 'no-reply'),
+    ...(memory ? { memory: memory.service } : {}),
     actionHandlers: [sendMessageHandler({
       sendReply,
       // Credentials, lists, session records and logs never leave the machine. The per-turn directory is NOT
       // protected: it is the agent's scratch space and a natural place for files it produces to send.
-      protectedPaths: [config.envPath, config.accessControlConfigPath, config.chatDefaultsPath, config.sessionsDir, path.dirname(config.debugLogPath)],
-    })],
+      // Memory holds other people's private profile lines, so it is protected too.
+      // Job files hold other people's prompts.
+      protectedPaths: protectedPaths(config),
+    }), ...(memory ? [saveMemoryHandler({ store: memory.store })] : []), ...jobActions],
     log,
   });
   intercept = handlers.intercept;
@@ -102,5 +171,5 @@ export async function createApp(opts: AppOptions): Promise<App> {
     }
   };
 
-  return { channel, registry, runner, sessions, access: accessControlStore, housekeeping };
+  return { channel, registry, runner, sessions, access: accessControlStore, memory, jobs, handlers, housekeeping };
 }

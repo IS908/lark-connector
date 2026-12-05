@@ -3,30 +3,65 @@
 把飞书 / Lark 会话接到本机的 agent 命令行工具上。同一个运行实例里，不同会话可以用不同的 agent：
 Claude Code（`claude`）、Codex（`codex`）、Antigravity（`agy`）。新增一种 agent 只需要加一个适配文件。
 
-> 当前状态：核心对话已实现并通过自动化测试。记忆和定时任务在后续计划中。
-> 设计见 [`docs/design/2026-12-04-multi-agent-design.md`](docs/design/2026-12-04-multi-agent-design.md)。
+> 当前状态：核心对话、记忆、定时任务已实现并通过自动化测试。哪些在真实飞书里验证过、哪些还没有，见 [`docs/verification.md`](docs/verification.md)。
+
+文档：[各 agent 的安装和限制](docs/agents.md) · [配置说明](docs/configuration.md) · [架构说明](docs/architecture.md) ·
+[验证记录](docs/verification.md) · [设计文档](docs/design/2026-12-04-multi-agent-design.md)
 
 ## 前提
 
 - Node 22 或更高。
-- 要用的 agent 命令行工具已安装并登录：`claude`、`codex`、`agy` 至少一个。
-- 一个飞书自建应用，已开启机器人能力和长连接事件订阅。
+- 要用的 agent 命令行工具已安装并登录：`claude`、`codex`、`agy` 至少一个。各自的检查方法见 [`docs/agents.md`](docs/agents.md)。
+- 一个飞书自建应用（见下面第 1 步）。
 
-## 安装和启动
+## 从零安装
+
+**1. 准备飞书应用。** 在[飞书开放平台](https://open.feishu.cn/app)建一个自建应用，开启机器人能力，然后：
+
+- 申请权限：`im:message.p2p_msg:readonly`（收单聊）、`im:message.group_at_msg:readonly`（收群里 @ 机器人的消息）、
+  `im:message:send_as_bot`（发消息）、`im:resource`（下载附件）、`im:message.reactions:write_only`（加表情）、
+  `im:message.reactions:read`（收表情事件）、`im:chat:readonly`（解析群成员，用于 @ 人）。
+- 事件订阅选「长连接」，订阅 `im.message.receive_v1` 和 `im.message.reaction.created_v1`。
+- 发布应用版本。
+
+这份清单沿用自参考项目 codex-lark-plugin 的文档；本项目的验证用的是一个已按此配置好的测试应用，没有从空应用逐项验证过每条权限是否必需。
+
+**2. 安装并配置。**
 
 ```bash
+git clone <本仓库> && cd lark-connector
 npm install
-mkdir -p ~/.lark-connector && cp .env.example ~/.lark-connector/.env   # 然后填 LARK_APP_ID、LARK_APP_SECRET
-npm run doctor      # 检查环境，逐项报告
-npm start           # 前台启动；常驻可用：tmux new-session -d -s lark-connector 'bash scripts/start.sh'
+mkdir -p ~/.lark-connector && chmod 700 ~/.lark-connector
+cp .env.example ~/.lark-connector/.env && chmod 600 ~/.lark-connector/.env
 ```
 
-- 数据目录默认是 `~/.lark-connector`，用环境变量 `LARK_CONNECTOR_HOME` 可以换。
-- `npm start -- --dry-run` 只检查配置和装配，不连接飞书。
-- 全部配置项及默认值见 `.env.example`（由 `src/config-schema.ts` 生成，运行 `npm run gen:env` 更新）。
+编辑 `~/.lark-connector/.env`，至少填三项：`LARK_APP_ID`、`LARK_APP_SECRET`、`LARK_OWNER_OPEN_ID`（你自己在这个应用下的 open_id）。
+全部配置项见 [`docs/configuration.md`](docs/configuration.md)。
 
-**首次启动前建议先配允许名单。** 名单为空时，任何能找到机器人的人都可以对话，而 agent 以你的身份在本机运行。
-在配置里设 `LARK_OWNER_OPEN_ID`，启动后在飞书里发 `/access add user <你的 open_id>`。
+**3. 检查。**
+
+```bash
+npm run doctor            # 逐项报告：Node、凭据、每个 agent 是否可用及其约束强度、名单、定时任务
+npm run smoke -- codex    # 可选：对真实 CLI 跑两轮，确认这个 agent 能执行并续上会话。可换成 claude、agy
+```
+
+**4. 启动。**
+
+```bash
+npm start                 # 前台启动
+tmux new-session -d -s lark-connector 'bash scripts/start.sh'   # 或者常驻
+```
+
+看到 `connected to Feishu; waiting for messages` 就可以在飞书里给机器人发消息了。
+
+**5. 配允许名单。** 名单为空时，任何能找到机器人的人都可以对话，而 agent 以你的身份在本机运行。
+启动后先在飞书里给机器人发 `/access add user <你的 open_id>`，之后只有名单里的人和群能用。
+
+其他：
+
+- 数据目录默认是 `~/.lark-connector`，用环境变量 `LARK_CONNECTOR_HOME` 可以换。一个数据目录、一个飞书应用同一时刻只能有一个实例。
+- `npm start -- --dry-run` 只检查配置和装配，不连接飞书。
+- 日志在 `<数据目录>/logs/`。
 
 ## 会话内指令
 
@@ -38,7 +73,10 @@ npm start           # 前台启动；常驻可用：tmux new-session -d -s lark-
 | `/model` | 查看当前模型和别名 |
 | `/model <名字>` | 设定当前 agent 的模型，例如 agy 下 `/model neon` |
 | `/model reset` | 恢复默认模型 |
-| `/new` | 当前 agent 开新会话 |
+| `/new` | 归档当前对话并开新会话，摘要会带给新会话 |
+| `/flush` | 把当前对话立即归档进记忆，会话不变 |
+| `/memory` | 查看机器人记住的关于你的内容，每行带编号 |
+| `/forget <编号>` | 删除一条记忆；加 `--private` 删私密层的，加 `--rule` 同时加入隐私规则 |
 | `/stop` | 终止正在运行的这一轮 |
 | `/access` | 查看或修改名单，仅 owner |
 | `/help` | 指令说明 |
@@ -53,6 +91,41 @@ npm start           # 前台启动；常驻可用：tmux new-session -d -s lark-
 { "version": 1, "chats": { "oc_xxx": { "agent": "claude", "model": "sonnet", "cwd": "/abs/path/to/project" } } }
 ```
 
+## 记忆
+
+记忆属于用户和群，不属于某个 agent：三种 agent 共用同一份，换 agent 不丢。
+
+- **存什么**：对话摘要（按群、按话题）、用户画像（每行一条事实，分公开和私密两层）、技能说明。
+- **存在哪**：数据目录下的 `memories/`，都是 Markdown 文件，可以直接看和改。隐私规则在 `privacy-rules.md`。
+- **怎么产生**：对话先进内存里的缓冲。闲置 3 小时后自动归档，或攒到 200 条时归档，或用 `/flush`、`/new`、切换 agent 时归档。归档由 `LARK_MEMORY_AGENT` 指定的 agent 写一段摘要（默认是全局默认 agent），只读运行。agent 也可以在对话中主动记住一件事。
+- **怎么使用**：每条消息会带上相关的摘要、发送者的画像和技能。单聊带公开和私密两层；群里只带公开层和发送者自己的私密层，通道不会把别人的私密内容带进 prompt。群里换了说话的人，agent 会话会重开，不会续上见过别人私密内容的那个会话。
+- **群里切换 agent**：交接摘要只根据群里实际说过的话整理，不让旧 agent 自己总结，避免把它见过的私密内容写进全群共享的记忆。
+- **隐私**：疑似凭据的内容拒绝入库。命中隐私规则的内容自动归入私密层。
+- **关闭**：`LARK_MEMORY_ENABLED=false`。
+- **重启**：还没归档的缓冲在内存里，重启会丢；已归档的内容不受影响。
+
+已知限制：
+- 检索主要看新近程度，关键词按空白切分，对不带空格的中文句子基本不起作用。
+- **记忆文件就在本机磁盘上**。claude 被禁止读取它们；codex 和 agy 读得到（包括别人的私密画像），见「权限档位」一节的对照表。
+
+## 定时任务
+
+在对话里直接说，例如「每个工作日早上 9 点总结一下这个仓库昨天的提交」。agent 会请 connector 建一个任务，connector 在会话里回一条确认，写明任务 id、时间和下一次运行。
+
+- **两种任务**：到点运行 agent 并把它的回答发出来；或者到点发一段固定文字。
+- **时间写法**：`daily at 09:00`、`weekdays at 09:00`、`weekly on mon at 09:00`、`every 5m`、`every 2h`，或 5 段 cron 表达式。不支持只跑一次的任务。时区默认取 `LARK_CRON_TIMEZONE`。
+- **结果发到哪**：任务在哪个会话里创建，结果就发到哪个会话（话题里创建的，发到所在的群）。不能指定别的会话。
+- **用哪个 agent**：创建时所在会话当时的 agent 和模型，之后会话再切换 agent 不影响已有任务。
+- **每次运行都是全新的**：不接着聊天的上下文，不带记忆，也不能往聊天里发文件。任务内容要写得能独立看懂。
+- **管理**：同样在对话里说——列出任务、查看某个任务、暂停、恢复、修改、删除、立即运行一次。只有创建者能改、删、运行自己的任务；群里的其他人能看到发到这个群的任务，但看不到任务内容。
+- **owner 可以管所有任务**：`LARK_OWNER_OPEN_ID` 指定的人在和机器人的单聊里说「列出定时任务」会看到实例上的全部任务（含创建者和目标会话），并且可以暂停、删除、运行任何一个。
+- **创建者被移出允许名单后**，他的任务到点不再运行，自动暂停。
+- **规则文件同样生效**：任务运行时和聊天会话一样，开头带上 `LARK_AGENT_RULES_FILE` 的内容。
+- **失败**：这次运行失败会发一条错误报告，任务保持启用。目标会话不可用（机器人被移出群）时任务自动暂停。
+- **重启和停机**：停机期间错过的时间点，恢复后只补最近的一次，而且只在迟到不超过 6 小时（`LARK_CRON_MAX_LATENESS_HOURS`）时补。运行到一半时进程停止或中断的那一次不重跑，下次启动时发一条「结果未知」的报告。还在排队、没开始跑的任务，下次启动后照常运行。报告发送到一半中断的，50 分钟内重启会补发（飞书按报告的编号去重，不会重复），更久的不补。
+- **只读档**的 agent 不能创建和管理任务。
+- **关闭**：`LARK_CRON_ENABLED=false`。任务文件在 `<数据目录>/jobs/`，每个任务一个 JSON。
+
 ## 权限档位
 
 全局用 `LARK_AGENT_SANDBOX` 设定，也可以按 agent 用 `LARK_AGENT_<ID>_SANDBOX` 覆盖。
@@ -63,15 +136,48 @@ npm start           # 前台启动；常驻可用：tmux new-session -d -s lark-
 | `workspace-write`（默认） | 可以跑命令，写入限于工作目录 |
 | `full-access` | 不受限制 |
 
-三种 agent 的约束强度不同：codex 和 claude 在 `workspace-write` 下有系统级沙箱；
-**agy 的沙箱可以被 agent 自己绕过，不是硬约束**。`npm run doctor` 和启动日志会标出来。
+三种 agent 的约束强度不同，`npm run doctor`、启动日志和 `/agent` 都会标出来：
+
+| | codex | claude | agy |
+|---|---|---|---|
+| `workspace-write` 下写入限于工作目录 | 系统级沙箱 | 系统级沙箱 | 有沙箱，但 agent 可以自己绕过 |
+| 不加载你的全局配置 | 是 | 是 | 否，继承你的配置 |
+| 读不到 connector 自己的文件（`.env`、名单、会话记录、日志、记忆、任务文件） | **读得到** | 读不到（`full-access` 档除外） | **读得到** |
+
+最后一行的含义：agent 以你的身份在本机运行。codex 和 agy 没有「禁止读某些文件」的手段，所以用这两种 agent 时，
+能和机器人对话的人可以让 agent 去读 `.env` 里的 App Secret 或别人的私密记忆。connector 不会主动把这些内容带进 prompt，
+也不允许 agent 把这些文件发到聊天里，但挡不住它读了以后用文字说出来。**只把机器人开放给你信任的人**；
+需要更严的隔离时，只启用 claude（`LARK_AGENT_CODEX_ENABLED=false`、`LARK_AGENT_AGY_ENABLED=false`），并且不要把它设成 `full-access`：那一档没有沙箱，读保护不成立。
+
+claude 的读保护只覆盖 connector 自己的状态。**别的会话的附件（`inbox/`）、别的会话和任务的工作目录（`workdir/` 下的其他子目录）、其他正在进行的轮次的临时目录（`turns/`）没有被禁止读取**，
+所以即使只启用 claude，一个会话里的人仍然可以让 agent 去读另一个会话里发给机器人的文件。
+
+## 常见问题
+
+**发了消息没有任何反应。** 依次看：实例是否在运行并且日志里有 `connected to Feishu`；发消息的人或群是否在允许名单里（不在名单里的消息会被直接丢弃，不回复）；
+群里是否 @ 了机器人；同一个飞书应用是否被另一个程序连着（长连接只会把事件给其中一个）。
+
+**回复说某个 agent 不可用。** 运行 `npm run doctor` 看原因，通常是命令不在 `PATH` 里或没有登录。命令不在 `PATH` 时用 `LARK_AGENT_<ID>_COMMAND` 写绝对路径。
+用 tmux 或开机自启时，`PATH` 往往和你的终端不同。
+
+**回复说需要重新登录或额度用完。** 在终端里直接运行对应的 CLI 处理，connector 不保存任何 agent 的登录信息。
+
+**`/access` 提示没有权限。** 只有 `LARK_OWNER_OPEN_ID` 指定的人能用。open_id 是按应用区分的，要用你在这个应用下的 open_id。
+
+**想换 agent 或模型。** `/agent` 看状态，`/agent <id>` 切换，`/model <名字>` 换模型。按群固定用哪个，写在 `chat-defaults.json` 里。
+
+**定时任务没有按时运行。** `npm run doctor` 会报告任务数量和调度是否开启；任务指定的 agent 不可用时也会标出。停机超过 6 小时错过的那次不会补。
+
+**想清掉某个会话的上下文。** `/new`。想让机器人忘掉关于你的某条记忆：`/memory` 看编号，`/forget <编号>`。
 
 ## 开发
 
 ```bash
 npm test                 # 类型检查 + 自动化测试 + 架构检查
 npm run smoke -- codex   # 对真实 CLI 跑两轮（首轮 + 续会话），可换成 claude / agy
+npm run gen:docs         # 改了配置项之后，重新生成 .env.example 和 docs/configuration.md
 ```
 
 新增一种 agent：在 `src/infra/agents/` 加一个实现 `AgentAdapter` 的文件，在 `registry.ts` 的 `builtin()` 和 `ids.ts` 里登记，
-录一份该 CLI 的事件流样本并加适配测试。`src/app`、`src/domain`、`src/infra/lark` 不需要改，架构检查会拦住这三处出现具体 agent 名字。
+录一份该 CLI 的事件流样本并加适配测试。`src/app`、`src/domain`、`src/infra/lark` 不需要改，架构检查会拦住这些目录里出现具体 agent 名字。
+完整步骤见 [`docs/architecture.md`](docs/architecture.md)。

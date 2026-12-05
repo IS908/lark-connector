@@ -5,14 +5,31 @@ import { asNumber, asObject, asString, clip, failureText, haystack, parseJsonObj
 
 const DEFAULT_COMMAND = 'claude';
 
-/** OS-level sandbox for shell commands: writes are confined to the working directories, no unsandboxed retry. */
-const SANDBOX_SETTINGS = JSON.stringify({ sandbox: { enabled: true, allowUnsandboxedCommands: false, failIfUnavailable: true } });
-
 const TIER_ARGS: Record<SandboxLevel, string[]> = {
   'read-only': ['--permission-mode', 'dontAsk', '--disallowedTools', 'Bash', 'Edit', 'Write', 'NotebookEdit'],
-  'workspace-write': ['--permission-mode', 'acceptEdits', '--allowedTools', 'Bash', '--settings', SANDBOX_SETTINGS],
+  'workspace-write': ['--permission-mode', 'acceptEdits', '--allowedTools', 'Bash'],
   'full-access': ['--permission-mode', 'bypassPermissions'],
 };
+
+/**
+ * Per-invocation settings. At the workspace-write tier: an OS-level sandbox for shell commands (writes
+ * confined to the working directories, no unsandboxed retry). At every tier: the paths the agent must
+ * not read, as sandbox read-denials and as deny rules for the file tool (deny rules hold in every mode).
+ */
+function settingsFor(req: AgentTurnRequest): string | null {
+  const settings: Record<string, unknown> = {};
+  if (req.sandbox === 'workspace-write') {
+    settings.sandbox = {
+      enabled: true, allowUnsandboxedCommands: false, failIfUnavailable: true,
+      ...(req.deniedReadPaths.length ? { filesystem: { denyRead: req.deniedReadPaths } } : {}),
+    };
+  }
+  if (req.deniedReadPaths.length) {
+    // "//" marks an absolute path in permission rules. Both forms: the path itself, and everything under it.
+    settings.permissions = { deny: req.deniedReadPaths.flatMap((p) => [`Read(/${p})`, `Read(/${p}/**)`]) };
+  }
+  return Object.keys(settings).length ? JSON.stringify(settings) : null;
+}
 
 function buildInvocation(req: AgentTurnRequest): AgentInvocation {
   // Every flag is passed on every turn: a resumed session does not inherit them.
@@ -21,6 +38,8 @@ function buildInvocation(req: AgentTurnRequest): AgentInvocation {
   if (req.model) args.push('--model', req.model);
   if (!req.inheritUserConfig) args.push('--setting-sources', 'project,local', '--strict-mcp-config');
   args.push(...TIER_ARGS[req.sandbox]);
+  const settings = settingsFor(req);
+  if (settings) args.push('--settings', settings);
   for (const dir of [...req.extraWritableDirs, ...req.extraReadableDirs]) args.push('--add-dir', dir);
   return { command: req.command ?? DEFAULT_COMMAND, args, env: req.env, stdin: req.prompt };
 }
@@ -119,6 +138,10 @@ export const claudeAdapter: AgentAdapter = {
     sandboxEnforcement: 'os',
     isolation: true,
     listModels: false,
+    // Measured on 2.1.330: at read-only and workspace-write the file tool and shell reads (including through a helper
+    // script) were refused. At full-access there is no sandbox around the shell and a helper script read the file;
+    // the registry therefore reports no read protection at that tier.
+    readDeny: 'enforced',
   },
   buildInvocation,
   createEventParser,

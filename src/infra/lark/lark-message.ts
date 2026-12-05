@@ -36,6 +36,12 @@ export interface LarkMessage {
   unmentionedGroupTrigger?: boolean;
   attachments?: Array<{ fileKey: string; fileName: string; fileType: string }>;
   rawContent: string;
+  /**
+   * Stored memory selected for this turn, filled in by the memory hook before the message handler runs.
+   * `full` is everything selected; `deduped` leaves out what the current agent session was already given.
+   * `policy` is the connector's own instruction on handling private profile lines in a group.
+   */
+  memory?: { full: string; deduped: string; policy?: string; recentTurns?: string };
   imagePath?: string;
   imagePaths?: string[];
   /** File keys aligned with imagePath/imagePaths for server-downloaded inbound images. */

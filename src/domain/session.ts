@@ -18,6 +18,16 @@ export interface SessionRecord {
   pendingHandoff?: { from: string; summary: string; createdAt: number };
   /** Whether the operator rules were already injected into the current agent session. */
   rulesInjected: boolean;
+  /**
+   * Where the current stretch of conversation begins. Bumped by /new; memory uses it to leave out
+   * buffered turns and quoted content from before the cut.
+   */
+  boundary?: { generation: number; cutoffMessageId?: string; cutoffTimestampMs?: number };
+  /**
+   * Whose private profile lines the current agent session has seen (group chats). A turn from a
+   * different sender, or under a different policy, must not resume that session.
+   */
+  memoryVisibility?: { policy: string; senderId?: string };
   updatedAt: number;
 }
 
@@ -30,6 +40,15 @@ export interface ChatDefault {
 
 export function buildSessionKey(chatId: string, threadId?: string): string {
   return threadId ? `chat:${chatId}:thread:${threadId}` : `chat:${chatId}`;
+}
+
+/**
+ * Thread id used for session and memory bookkeeping. Only real topic threads (`omt_…`) split a chat
+ * into separate conversations; a quote-reply carries the quoted message id (`om_…`) as its thread and
+ * stays in the chat's conversation, so the chosen agent and the context follow the user.
+ */
+export function sessionThreadId(message: { threadId?: string }): string | undefined {
+  return message.threadId?.startsWith('omt_') ? message.threadId : undefined;
 }
 
 export function emptySession(chatId: string, threadId?: string): SessionRecord {
@@ -65,7 +84,11 @@ export function resumableSessionId(record: SessionRecord, agent: string, cwd: st
   return record.sessionId;
 }
 
-/** Forgets the agent session so the next turn starts a new one. Agent choice, models and handoff stay. */
+/**
+ * Forgets the agent session so the next turn starts a new one. Agent choice, models, handoff and the
+ * conversation boundary stay; the memory visibility binding belongs to the old session and goes.
+ */
 export function withNewSession(record: SessionRecord): SessionRecord {
-  return { ...record, sessionId: null, sessionAgent: null, rulesInjected: false };
+  const { memoryVisibility: _old, ...rest } = record;
+  return { ...rest, sessionId: null, sessionAgent: null, rulesInjected: false };
 }

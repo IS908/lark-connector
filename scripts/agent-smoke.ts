@@ -32,7 +32,7 @@ function recording(parser: AgentEventParser, file: string | null): AgentEventPar
 async function turn(n: number, prompt: string, resumeSessionId: string | null): Promise<{ text: string; sessionId: string | null; ok: boolean }> {
   const req: AgentTurnRequest = {
     prompt, cwd, resumeSessionId, model: null, sandbox: 'read-only', imagePaths: [], extraWritableDirs: [], extraReadableDirs: [],
-    inheritUserConfig: false, scratchDir: cwd, command: null, env: buildChildEnv(process.env, {}),
+    inheritUserConfig: false, scratchDir: cwd, command: null, env: buildChildEnv(process.env, {}), deniedReadPaths: [],
   };
   console.error(`turn ${n}: ${adapter.buildInvocation(req).args.filter((a) => a !== prompt).join(' ')}`);
   const result = await runAgentProcess({

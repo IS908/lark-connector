@@ -10,7 +10,7 @@ test('capabilities', () => {
   assert.equal(claudeAdapter.id, 'claude');
   assert.deepEqual(claudeAdapter.capabilities, {
     resume: true, imageInput: 'path-in-prompt', sandboxLevels: ['read-only', 'workspace-write', 'full-access'],
-    sandboxEnforcement: 'os', isolation: true, listModels: false,
+    sandboxEnforcement: 'os', isolation: true, listModels: false, readDeny: 'enforced',
   });
 });
 
@@ -101,4 +101,26 @@ test('classifyFailure', () => {
   assert.equal(c('OAuth token has expired'), 'auth');
   assert.equal(c('API Error: 429 rate limit exceeded'), 'rate-limit');
   assert.equal(c('boom'), 'unknown');
+});
+
+test('denied read paths become sandbox and permission rules at every tier', () => {
+  const denied = ['/data/.env', '/data/memories'];
+  const settingsOf = (sandbox: 'read-only' | 'workspace-write' | 'full-access') => {
+    const args = claudeAdapter.buildInvocation(req({ sandbox, deniedReadPaths: denied })).args;
+    const at = args.indexOf('--settings');
+    assert.ok(at >= 0, `${sandbox}: --settings present`);
+    assert.equal(args.filter((a) => a === '--settings').length, 1);
+    return JSON.parse(args[at + 1]);
+  };
+  const ww = settingsOf('workspace-write');
+  assert.deepEqual(ww.sandbox, { enabled: true, allowUnsandboxedCommands: false, failIfUnavailable: true, filesystem: { denyRead: denied } });
+  for (const tier of ['read-only', 'workspace-write', 'full-access'] as const) {
+    assert.deepEqual(settingsOf(tier).permissions.deny, ['Read(//data/.env)', 'Read(//data/.env/**)', 'Read(//data/memories)', 'Read(//data/memories/**)']);
+  }
+  assert.equal(settingsOf('read-only').sandbox, undefined);
+});
+
+test('without denied paths the invocation is unchanged', () => {
+  assert.ok(!claudeAdapter.buildInvocation(req({ sandbox: 'read-only' })).args.includes('--settings'));
+  assert.ok(!claudeAdapter.buildInvocation(req({ sandbox: 'full-access' })).args.includes('--settings'));
 });

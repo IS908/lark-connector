@@ -5,14 +5,14 @@
 //  1. src/domain and src/ports never import src/infra or src/app.
 //  2. src/app imports nothing from src/infra/agents except the registry and the process runner
 //     (so it can never depend on a concrete agent adapter).
-//  3. src/app, src/domain, src/ports and src/infra/lark never mention a concrete agent by name
+//  3. src/app, src/domain, src/ports, src/infra/lark, src/infra/memory and src/infra/jobs never mention a concrete agent by name
 //     (lines starting with "// Ported from" are exempt).
 //  4. No runtime import cycles inside src/ (type-only imports are ignored).
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const NEUTRAL_DIRS = ['src/app/', 'src/domain/', 'src/ports/', 'src/infra/lark/'];
+const NEUTRAL_DIRS = ['src/app/', 'src/domain/', 'src/ports/', 'src/infra/lark/', 'src/infra/memory/', 'src/infra/jobs/'];
 const AGENT_NAME = /claude|codex|\bagy\b/i;
 const APP_ALLOWED_AGENT_FILES = new Set(['src/infra/agents/registry.ts', 'src/infra/agents/process-runner.ts']);
 

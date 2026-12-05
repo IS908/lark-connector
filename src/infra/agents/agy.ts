@@ -124,6 +124,8 @@ export const agyAdapter: AgentAdapter = {
     sandboxEnforcement: 'rules',
     isolation: false,
     listModels: true,
+    // Measured on 1.5.24: the file tool reads outside the work directory even with --sandbox, and deny rules for it had no effect.
+    readDeny: 'none',
   },
   defaultModelAliases: { neon: 'gemini-4-neon-high' },
   buildInvocation,

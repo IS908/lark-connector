@@ -1,11 +1,13 @@
 import fs from 'node:fs/promises';
 import type { AppConfig } from '../config.js';
 import { parseCommand } from '../domain/commands.js';
+import { sessionThreadId } from '../domain/session.js';
 import {
   createActionChannel, readActions, type ActionChannel, type ActionContext, type ActionHandler,
 } from '../infra/actions/action-channel.js';
 import type { LarkMessage } from '../infra/lark/lark-message.js';
 import type { ReplyRequest, ReplySendResult } from '../infra/lark/reply-sender.js';
+import { readOperatorRules } from './operator-rules.js';
 import type { AgentTurnRunner, TurnOutcome } from './agent-turn-runner.js';
 import type { CommandHandler } from './command-handler.js';
 import { ProgressReporter } from './progress-reporter.js';
@@ -15,6 +17,12 @@ export interface InboundDeps {
   runner: AgentTurnRunner;
   commands: CommandHandler;
   config: Pick<AppConfig, 'turnsDir' | 'inboxDir' | 'agentRulesFile' | 'progressFirstDelayMs' | 'progressMaxMessages' | 'progressMinIntervalMs'>;
+  /** Present when memory is on: lets the handler record agent answers and reset what counts as already sent. */
+  memory?: {
+    recordBotReply(chatId: string, threadId: string | undefined, text: string): void;
+    resetInjection(chatId: string, threadId?: string): void;
+    requiredVisibility(message: LarkMessage): { policy: string; senderId?: string } | null;
+  };
   sendReply: (request: ReplyRequest) => Promise<ReplySendResult>;
   /** Removes the "working on it" reaction from a message that will get no reply. */
   revokeAck: (messageId: string) => void;
@@ -22,17 +30,9 @@ export interface InboundDeps {
   log?: (line: string) => void;
 }
 
-const MAX_RULES_BYTES = 64 * 1024;
 const MAX_ERROR_CHARS = 300;
 
-/**
- * Thread id used for session bookkeeping. Only real topic threads (`omt_…`) split a chat into
- * separate sessions; a quote-reply carries the quoted message id (`om_…`) as its thread and
- * stays in the chat's session, so the chosen agent and the context follow the user.
- */
-export function sessionThreadId(message: { threadId?: string }): string | undefined {
-  return message.threadId?.startsWith('omt_') ? message.threadId : undefined;
-}
+export { sessionThreadId } from '../domain/session.js';
 
 function imagePathsOf(message: LarkMessage): string[] {
   if (message.imagePaths?.length) return message.imagePaths;
@@ -95,21 +95,15 @@ export function createInboundHandlers(deps: InboundDeps): {
     ...(message.threadId ? { thread_id: message.threadId } : {}),
   });
 
-  const readRules = async (): Promise<string | null> => {
-    if (!deps.config.agentRulesFile) return null;
-    try {
-      const text = await fs.readFile(deps.config.agentRulesFile, 'utf8');
-      return text.length > MAX_RULES_BYTES ? text.slice(0, MAX_RULES_BYTES) : text;
-    } catch {
-      return null;
-    }
-  };
+  const readRules = (): Promise<string | null> => readOperatorRules(deps.config.agentRulesFile);
 
   const runActions = async (channel: ActionChannel, message: LarkMessage, outcome: TurnOutcome): Promise<void> => {
     const { actions, rejected } = await readActions(channel);
     const problems = rejected.map((r) => r.reason);
+    const notices: string[] = [];
     const ctx: ActionContext = {
       chatId: message.chatId,
+      ...(message.chatType ? { chatType: message.chatType } : {}),
       ...(message.threadId ? { threadId: message.threadId } : {}),
       replyTo: message.messageId,
       senderId: message.senderId,
@@ -125,10 +119,13 @@ export function createInboundHandlers(deps: InboundDeps): {
       try {
         const result = await handler.handle(action, ctx);
         if (!result.ok) problems.push(result.message);
+        else if (result.notice) notices.push(result.notice);
       } catch (err) {
         problems.push(err instanceof Error ? err.message : String(err));
       }
     }
+    // What the connector did, in its own words: the agent's reply only says what it asked for.
+    if (notices.length) await safeSend({ ...routed(message, notices.join('\n\n')), routing: 'standalone' });
     if (problems.length) {
       log(`[inbound] ${problems.length} action problem(s) for message ${message.messageId}: ${problems.map((p) => clip(p)).join(' | ')}`);
       await safeSend({ ...routed(message, `有 ${problems.length} 个附加动作没有执行：\n${problems.map((p) => `- ${clip(p)}`).join('\n')}`), routing: 'standalone' });
@@ -145,6 +142,7 @@ export function createInboundHandlers(deps: InboundDeps): {
       try {
         ({ reply } = await deps.commands.handle(command, {
           chatId: message.chatId, threadId: sessionThreadId(message), senderId: message.senderId,
+          chatType: message.chatType, messageId: message.messageId, timestampMs: message.timestampMs ?? Date.now(),
           notify: async (text) => { await safeSend({ ...routed(message, text), routing: 'standalone' }); },
         }));
       } catch (err) {
@@ -191,6 +189,7 @@ export function createInboundHandlers(deps: InboundDeps): {
           imagePaths: images,
           extraWritableDirs: [actionChannel.dir],
           extraReadableDirs: hasAttachments ? [deps.config.inboxDir] : [],
+          visibility: deps.memory?.requiredVisibility(message) ?? null,
           env: actionChannel.env,
           scratchDir: actionChannel.dir,
           onEvent: (event) => progress.onEvent(event),
@@ -209,6 +208,7 @@ export function createInboundHandlers(deps: InboundDeps): {
             // The reply sender picks the form: short answers as plain text, structured ones as a card.
             // Only cards show the footer (agent · model · usage); /agent tells the user the same at any time.
             await safeSend({ ...routed(message, prefix + outcome.text), runtimeFooter: footer(outcome) });
+            deps.memory?.recordBotReply(message.chatId, message.threadId, outcome.text);
           }
         } else {
           const text = isReaction ? null : failureReply(outcome);
@@ -220,12 +220,17 @@ export function createInboundHandlers(deps: InboundDeps): {
           }
         }
 
+        // Memory blocks sent with a turn that failed or lost its session may never have reached the agent:
+        // send them in full next time.
+        if (!outcome.ok || outcome.contextReset) deps.memory?.resetInjection(message.chatId, message.threadId);
+
         // Actions only count when the agent ran to a normal end, and never at the read-only tier.
         if ((outcome.ok || outcome.failure === 'empty-output') && outcome.sandbox !== 'read-only') {
           await runActions(actionChannel, message, outcome);
         }
       } catch (err) {
         log(`[inbound] turn failed for message ${message.messageId}: ${err instanceof Error ? err.message : String(err)}`);
+        deps.memory?.resetInjection(message.chatId, message.threadId);
         if (!isReaction) await safeSend(routed(message, '处理这条消息时出错了，请稍后再试。'));
       } finally {
         progress.stop();

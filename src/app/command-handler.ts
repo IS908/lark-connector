@@ -19,8 +19,23 @@ export interface CommandContext {
   chatId: string;
   threadId?: string;
   senderId: string;
+  /** 'p2p' or 'group'; decides whether private memory may be shown. */
+  chatType?: string;
+  /** The command message itself; /new uses it as the conversation cut. */
+  messageId?: string;
+  timestampMs?: number;
   /** Sends an interim note to the chat when a command will take a while. */
   notify?: (text: string) => Promise<void>;
+}
+
+/** The memory operations the commands need. Absent when memory is turned off. */
+export interface MemoryCommands {
+  hasBuffered(chatId: string, threadId?: string): boolean;
+  flush(chatId: string, opts: { threadId?: string; reason: 'manual' | 'new_session' | 'agent_switch'; summaryOverride?: string; mainOnly?: boolean }):
+    Promise<{ status: 'flushed' | 'empty' | 'busy' | 'failed'; summary?: string; messageCount?: number; reason?: string }>;
+  resetInjection(chatId: string, threadId?: string): void;
+  listOwnMemory(userId: string, includePrivate: boolean): Promise<Array<{ tier: 'public' | 'private'; hash: string; text: string }>>;
+  forget(userId: string, tier: 'public' | 'private', hash: string, promoteToRule: boolean): Promise<{ removed: boolean; ruleAdded: boolean; warning?: string }>;
 }
 
 /** Fixed instruction given to the outgoing agent when a conversation is handed to another agent. */
@@ -33,6 +48,7 @@ export const HANDOFF_PROMPT = [
 
 const HANDOFF_MAX_CHARS = 4000;
 const BUSY = '当前有任务在运行，请先 /stop，再执行这条指令。';
+const MEMORY_OFF = '记忆功能未开启。';
 const ACCESS_LISTS: Record<string, { list: AccessListName; label: string; prefix: string }> = {
   user: { list: 'allowed_user_ids', label: '允许的用户', prefix: 'ou_' },
   chat: { list: 'allowed_chat_ids', label: '允许的群', prefix: 'oc_' },
@@ -47,7 +63,10 @@ const HELP = [
   '/agent <id> --fresh — 切换 agent，不继承上下文',
   '/model — 查看当前模型和别名',
   '/model <名字> — 设定当前 agent 的模型；/model reset 恢复默认',
-  '/new — 当前 agent 开新会话',
+  '/new — 归档当前对话并开新会话，摘要会带给新会话',
+  '/flush — 把当前对话立即归档进记忆，会话不变',
+  '/memory — 查看机器人记住的关于你的内容',
+  '/forget <编号> — 删除一条记忆；加 --private 删私密层的，加 --rule 同时加入隐私规则',
   '/stop — 终止正在运行的这一轮',
   '/access — 查看或修改名单（仅 owner）',
   '/help — 显示本说明',
@@ -63,10 +82,12 @@ export class CommandHandler {
   private readonly sessions: FileSessionStore;
   private readonly chatDefaults: ChatDefaultsStore;
   private readonly access: AccessControl;
+  private readonly memory: MemoryCommands | null;
   private readonly config: Pick<AppConfig, 'defaultAgent' | 'agentCwd' | 'agentSwitchMode' | 'handoffTimeoutMs' | 'ownerOpenId'>;
 
   constructor(deps: {
     runner: AgentTurnRunner; registry: AgentRegistry; sessions: FileSessionStore; chatDefaults: ChatDefaultsStore; access: AccessControl;
+    memory?: MemoryCommands;
     config: Pick<AppConfig, 'defaultAgent' | 'agentCwd' | 'agentSwitchMode' | 'handoffTimeoutMs' | 'ownerOpenId'>;
   }) {
     this.runner = deps.runner;
@@ -74,6 +95,7 @@ export class CommandHandler {
     this.sessions = deps.sessions;
     this.chatDefaults = deps.chatDefaults;
     this.access = deps.access;
+    this.memory = deps.memory ?? null;
     this.config = deps.config;
   }
 
@@ -87,13 +109,17 @@ export class CommandHandler {
       case 'agent-show': return { reply: await this.showAgents(ctx, key) };
       case 'model-show': return { reply: await this.showModel(ctx, key) };
       case 'access': return { reply: await this.handleAccess(cmd.args, ctx) };
+      case 'flush': return { reply: await this.flushNow(ctx) };
+      case 'memory-show': return { reply: await this.showMemory(ctx) };
+      case 'forget': return { reply: await this.forget(cmd.hash, cmd.tier, cmd.promoteToRule, ctx) };
       case 'agent-switch': return { reply: busy ? BUSY : await this.switchAgent(cmd.agentId, cmd.fresh, ctx, key) };
       case 'model-set': return { reply: busy ? BUSY : await this.setModel(cmd.name, ctx, key) };
       case 'model-reset': return { reply: busy ? BUSY : await this.setModel(null, ctx, key) };
       case 'new': {
         if (busy) return { reply: BUSY };
-        await this.update(ctx, key, (r) => clearHandoff(withNewSession(r)));
-        return { reply: '已开始新会话，之前的上下文不再带入。' };
+        // Held as a turn of this session: a message that arrives while the old conversation is being
+        // archived waits, and then runs in the new one.
+        return { reply: await this.runner.withSessionLock(key, () => this.startNewConversation(ctx, key)) };
       }
     }
   }
@@ -115,7 +141,8 @@ export class CommandHandler {
     if (!status.available) return `- ${status.id}（${status.displayName}）：不可用，${status.reason ?? '原因未知'}`;
     const enforcement = status.sandboxEnforcement === 'os' ? '系统级沙箱' : '写入范围不是硬约束';
     const isolation = status.isolated ? '不加载全局配置' : '继承全局配置';
-    return `- ${status.id}（${status.displayName}）：可用 · 档位 ${status.sandbox} · ${enforcement} · ${isolation}`;
+    const reads = status.readDeny === 'enforced' ? '读不到 connector 自己的文件' : '读得到 connector 自己的文件';
+    return `- ${status.id}（${status.displayName}）：可用 · 档位 ${status.sandbox} · ${enforcement} · ${isolation} · ${reads}`;
   }
 
   private availableIds(): string {
@@ -146,7 +173,12 @@ export class CommandHandler {
 
     const previous = target.agentId;
     const resumeId = resumableSessionId(record, previous, target.cwd);
-    const wantHandoff = !fresh && this.config.agentSwitchMode === 'handoff' && resumeId !== null;
+    const handoffWanted = !fresh && this.config.agentSwitchMode === 'handoff';
+    // In a group the old agent session may have been given one member's private profile lines. Its own
+    // summary must not become shared memory or reach the next speaker, so there the handoff is written
+    // from what was actually said in the chat.
+    const shared = ctx.chatType !== 'p2p' || Boolean(record.memoryVisibility);
+    const wantHandoff = handoffWanted && resumeId !== null && !shared;
 
     let summary: string | null = null;
     let handoffFailed = false;
@@ -164,15 +196,103 @@ export class CommandHandler {
       else handoffFailed = true;
     }
 
+    let fromChat = false;
+    if (handoffWanted && shared && this.memory?.hasBuffered(ctx.chatId, ctx.threadId)) {
+      await ctx.notify?.('正在整理这段对话的摘要，交给新的 agent，稍等。').catch(() => undefined);
+      const archived = await this.memory.flush(ctx.chatId, { threadId: ctx.threadId, reason: 'agent_switch' });
+      fromChat = true;
+      if (archived.status === 'flushed' && archived.summary) summary = archived.summary.slice(0, HANDOFF_MAX_CHARS);
+      else handoffFailed = archived.status === 'failed';
+    }
+
     await this.update(ctx, key, (r) => {
       const next = { ...clearHandoff(withNewSession(r)), agent: agentId };
-      return summary ? { ...next, pendingHandoff: { from: this.name(previous), summary, createdAt: Date.now() } } : next;
+      return summary ? { ...next, pendingHandoff: { from: fromChat ? '之前的对话' : this.name(previous), summary, createdAt: Date.now() } } : next;
     });
 
+    if (this.memory) {
+      if (summary && !fromChat) {
+        // The outgoing agent's summary doubles as the stored summary of this stretch: no second run.
+        // It covers this conversation only, so topic threads of the same chat keep their own turns.
+        await this.memory.flush(ctx.chatId, { threadId: ctx.threadId, reason: 'agent_switch', summaryOverride: summary, ...(ctx.threadId ? {} : { mainOnly: true }) });
+      } else if (!fromChat) {
+        // Nothing to hand over: archive in the background so the switch is not held up.
+        void this.memory.flush(ctx.chatId, { threadId: ctx.threadId, reason: 'agent_switch' }).catch(() => undefined);
+      }
+      this.memory.resetInjection(ctx.chatId, ctx.threadId);
+    }
+
     const to = this.name(agentId);
+    if (summary && fromChat) return `已切换到 ${to}。之前对话的摘要已整理好，下一条消息会带给 ${to}。`;
     if (summary) return `已切换到 ${to}。${this.name(previous)} 已写好交接摘要，下一条消息会带给 ${to}。`;
-    if (handoffFailed) return `已切换到 ${to}。交接失败（${this.name(previous)} 没能给出摘要），新会话不继承之前的上下文。`;
+    if (handoffFailed) return `已切换到 ${to}。交接失败（没能得到摘要），新会话不继承之前的上下文。`;
     return `已切换到 ${to}。新会话不继承之前的上下文。`;
+  }
+
+  /** /new: archive what was said, then start over; the summary travels to the new session. */
+  private async startNewConversation(ctx: CommandContext, key: string): Promise<string> {
+    let summary: string | undefined;
+    let note = '';
+    if (this.memory?.hasBuffered(ctx.chatId, ctx.threadId)) {
+      await ctx.notify?.('正在归档上一段对话，稍等。').catch(() => undefined);
+      const outcome = await this.memory.flush(ctx.chatId, { threadId: ctx.threadId, reason: 'new_session' });
+      summary = outcome.status === 'flushed' ? outcome.summary : undefined;
+      if (!summary) note = outcome.status === 'failed' ? `归档失败（${(outcome.reason ?? '原因未知').replace(/\s+/g, ' ').slice(0, 300)}），没有带上之前的摘要；对话内容已保留，稍后会再试归档。` : '没有带上之前的摘要。';
+    }
+    await this.update(ctx, key, (r) => {
+      const next = clearHandoff(withNewSession(r));
+      return {
+        ...next,
+        boundary: {
+          generation: (r.boundary?.generation ?? 0) + 1,
+          ...(ctx.messageId ? { cutoffMessageId: ctx.messageId } : {}),
+          cutoffTimestampMs: ctx.timestampMs ?? Date.now(),
+        },
+        ...(summary ? { pendingHandoff: { from: '上一段对话', summary: summary.slice(0, HANDOFF_MAX_CHARS), createdAt: Date.now() } } : {}),
+      };
+    });
+    this.memory?.resetInjection(ctx.chatId, ctx.threadId);
+    if (summary) return '已开始新会话，并带上了上一段对话的摘要。';
+    return note ? `已开始新会话。${note}` : '已开始新会话，之前的上下文不再带入。';
+  }
+
+  private async flushNow(ctx: CommandContext): Promise<string> {
+    if (!this.memory) return MEMORY_OFF;
+    const outcome = await this.memory.flush(ctx.chatId, { threadId: ctx.threadId, reason: 'manual' });
+    switch (outcome.status) {
+      case 'empty': return '没有需要归档的内容。';
+      case 'busy': return '这个会话正在归档，请稍后再试。';
+      case 'failed': return `归档失败：${(outcome.reason ?? '原因未知').replace(/\s+/g, ' ').slice(0, 300)}。对话内容已保留，稍后会再试。`;
+      default:
+        return outcome.summary
+          ? `已归档 ${outcome.messageCount ?? 0} 条消息。\n\n摘要：${outcome.summary}`
+          : `已处理 ${outcome.messageCount ?? 0} 条消息，但摘要看起来全是凭据类内容，没有保存。`;
+    }
+  }
+
+  private async showMemory(ctx: CommandContext): Promise<string> {
+    if (!this.memory) return MEMORY_OFF;
+    const isPrivateChat = ctx.chatType === 'p2p';
+    const lines = await this.memory.listOwnMemory(ctx.senderId, isPrivateChat);
+    const render = (tier: 'public' | 'private'): string[] => lines.filter((l) => l.tier === tier).map((l) => `- [${l.hash}] ${l.text}`);
+    const pub = render('public');
+    const priv = render('private');
+    const out: string[] = [];
+    if (pub.length === 0 && priv.length === 0) out.push('还没有记住关于你的内容。');
+    if (pub.length) out.push('公开（群里也可能用到）：', ...pub);
+    if (priv.length) out.push('', '私密（只在和你的单聊里使用）：', ...priv);
+    if (!isPrivateChat) out.push('', '私密的部分不在群里显示，请到和我的单聊里发 /memory 查看。');
+    if (pub.length || priv.length) out.push('', '删除某一条：/forget <编号>（私密层的加 --private）');
+    return out.join('\n');
+  }
+
+  private async forget(hash: string, tier: 'public' | 'private', promoteToRule: boolean, ctx: CommandContext): Promise<string> {
+    if (!this.memory) return MEMORY_OFF;
+    const result = await this.memory.forget(ctx.senderId, tier, hash, promoteToRule);
+    if (!result.removed) return `没有找到编号为 ${hash} 的${tier === 'private' ? '私密' : '公开'}记忆。用 /memory 查看编号${tier === 'public' ? '；私密层的要加 --private' : ''}。`;
+    if (result.ruleAdded) return '已删除这条记忆，并已加入隐私规则：以后类似的内容会被当作私密。';
+    if (promoteToRule) return `已删除这条记忆，但没能加入隐私规则（${result.warning ?? '原因未知'}）。`;
+    return '已删除这条记忆。';
   }
 
   private async showModel(ctx: CommandContext, key: string): Promise<string> {

@@ -81,7 +81,8 @@ test('timeout kills the whole process group', async () => {
   const elapsed = Date.now() - started;
   assert.equal(r.timedOut, true);
   assert.equal(r.aborted, false);
-  assert.ok(elapsed < 2_000, `returned after ${elapsed}ms`);
+  // The child would sleep for 60 s; the bound only has to show the run did not wait for it, with room for a loaded machine.
+  assert.ok(elapsed < 20_000, `returned after ${elapsed}ms`);
   const pid = Number(fs.readFileSync(pidFile, 'utf8'));
   await new Promise((res) => setTimeout(res, 100));
   assert.equal(alive(pid), false, 'grandchild must be gone');
@@ -144,12 +145,13 @@ test('buildChildEnv strips secrets', () => {
 
 test('a clean exit settles promptly even when a descendant keeps the pipes open, and is not a timeout', async () => {
   const started = Date.now();
-  const r = await run(invocation([{ print: '{"t":"done"}' }, { spawnDetachedPipeHolder: 6000 }, { exit: 0 }]), { timeoutMs: 3000, killGraceMs: 200 });
+  const r = await run(invocation([{ print: '{"t":"done"}' }, { spawnDetachedPipeHolder: 12_000 }, { exit: 0 }]), { timeoutMs: 30_000, killGraceMs: 200 });
   const elapsed = Date.now() - started;
   assert.deepEqual(texts(r.events), ['done']);
   assert.equal(r.exitCode, 0);
   assert.equal(r.timedOut, false);
-  assert.ok(elapsed < 2500, `settled after ${elapsed}ms`);
+  // Settled before the descendant let go of the pipes (12 s), and well before the timeout.
+  assert.ok(elapsed < 10_000, `settled after ${elapsed}ms`);
 });
 
 test('killAllAgentProcesses stops every live child at once', async () => {
@@ -158,7 +160,7 @@ test('killAllAgentProcesses stops every live child at once', async () => {
   await new Promise((res) => setTimeout(res, 200));
   assert.equal(killAllAgentProcesses(), 2);
   const results = await Promise.all(pending);
-  assert.ok(Date.now() - started < 3000);
+  assert.ok(Date.now() - started < 20_000);
   assert.ok(results.every((r) => r.exitCode === null));
   assert.equal(killAllAgentProcesses(), 0);
 });

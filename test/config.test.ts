@@ -80,3 +80,53 @@ test('an explicitly empty LARK_ACK_EMOJI turns the group acknowledgement off', (
   assert.equal(loadConfig({ ...base, LARK_ACK_EMOJI: '' }, []).ackEmoji, '');
   assert.equal(loadConfig({ ...base, LARK_ACK_EMOJI: 'OK' }, []).ackEmoji, 'OK');
 });
+
+test('memory defaults keep the reference values', () => {
+  const c = loadConfig({ ...base, LARK_CONNECTOR_HOME: '/tmp/h' }, []);
+  assert.equal(c.memoryEnabled, true);
+  assert.equal(c.memoryAgent, c.defaultAgent);
+  assert.equal(c.memoriesDir, '/tmp/h/memories');
+  assert.equal(c.privacyRulesPath, '/tmp/h/privacy-rules.md');
+  assert.deepEqual(
+    [c.minSearchScore, c.maxSearchResults, c.inactivityHours, c.maxEpisodeBytes, c.maxEpisodeFilesPerScope, c.maxEpisodeScopeBytes],
+    [0.3, 2, 3, 65536, 200, 10485760],
+  );
+  assert.deepEqual(
+    [c.profileDistillationEnabled, c.profileDistillationMinEpisodes, c.profileDistillationMaxEpisodes,
+      c.profileDistillationCooldownMs, c.memoryDedupWindowMs],
+    [false, 3, 5, 86400000, 1800000],
+  );
+});
+
+test('LARK_MEMORY_AGENT follows LARK_DEFAULT_AGENT unless set', () => {
+  assert.equal(loadConfig({ ...base, LARK_DEFAULT_AGENT: 'a1' }, ['a1']).memoryAgent, 'a1');
+  assert.equal(loadConfig({ ...base, LARK_DEFAULT_AGENT: 'a1', LARK_MEMORY_AGENT: 'a2' }, ['a1', 'a2']).memoryAgent, 'a2');
+  assert.equal(loadConfig({ ...base, LARK_MEMORY_ENABLED: 'false' }, []).memoryEnabled, false);
+});
+
+test('scheduled-job defaults', () => {
+  const c = loadConfig({ ...base, LARK_CONNECTOR_HOME: '/tmp/h' }, []);
+  assert.equal(c.cronEnabled, true);
+  assert.equal(c.cronScanIntervalSeconds, 60);
+  assert.equal(c.cronMaxLatenessHours, 6);
+  assert.equal(c.cronMaxJobsPerUser, 50);
+  assert.equal(c.jobsDir, '/tmp/h/jobs');
+  assert.equal(c.cronTimezone, Intl.DateTimeFormat().resolvedOptions().timeZone);
+});
+
+test('scheduled-job settings are read from the environment and bounded', () => {
+  const c = loadConfig({
+    ...base, LARK_CRON_ENABLED: 'false', LARK_CRON_SCAN_INTERVAL: '5', LARK_CRON_MAX_LATENESS_HOURS: '0',
+    LARK_CRON_MAX_JOBS_PER_USER: '1', LARK_CRON_TIMEZONE: 'Asia/Tokyo',
+  }, []);
+  assert.equal(c.cronEnabled, false);
+  assert.equal(c.cronScanIntervalSeconds, 5);
+  assert.equal(c.cronMaxLatenessHours, 0);
+  assert.equal(c.cronMaxJobsPerUser, 1);
+  assert.equal(c.cronTimezone, 'Asia/Tokyo');
+  assert.throws(() => loadConfig({ ...base, LARK_CRON_SCAN_INTERVAL: '4' }, []), /LARK_CRON_SCAN_INTERVAL must be >= 5/);
+  assert.throws(() => loadConfig({ ...base, LARK_CRON_SCAN_INTERVAL: '1.5' }, []), /LARK_CRON_SCAN_INTERVAL must be an integer/);
+  assert.throws(() => loadConfig({ ...base, LARK_CRON_MAX_LATENESS_HOURS: '-1' }, []), /LARK_CRON_MAX_LATENESS_HOURS must be >= 0/);
+  assert.throws(() => loadConfig({ ...base, LARK_CRON_MAX_JOBS_PER_USER: '0' }, []), /LARK_CRON_MAX_JOBS_PER_USER must be >= 1/);
+  assert.throws(() => loadConfig({ ...base, LARK_CRON_ENABLED: 'maybe' }, []), /LARK_CRON_ENABLED must be true or false/);
+});

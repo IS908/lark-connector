@@ -7,7 +7,7 @@ test('capabilities and default aliases', () => {
   assert.equal(agyAdapter.id, 'agy');
   assert.deepEqual(agyAdapter.capabilities, {
     resume: true, imageInput: 'path-in-prompt', sandboxLevels: ['read-only', 'workspace-write', 'full-access'],
-    sandboxEnforcement: 'rules', isolation: false, listModels: true,
+    sandboxEnforcement: 'rules', isolation: false, listModels: true, readDeny: 'none',
   });
   assert.equal(agyAdapter.defaultModelAliases?.neon, 'gemini-4-neon-high');
 });
