@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { AgentTurnRunner, protectedPaths, resolveTarget } from '../app/agent-turn-runner.js';
+import { AgentTurnRunner, chatAreas, outboxDir, protectedPaths, resolveTarget } from '../app/agent-turn-runner.js';
 import { CommandHandler } from '../app/command-handler.js';
 import { createJobDelivery } from '../app/job-delivery.js';
 import { JobRunner } from '../app/job-runner.js';
@@ -156,6 +156,10 @@ export async function createApp(opts: AppOptions): Promise<App> {
       // Memory holds other people's private profile lines, so it is protected too.
       // Job files hold other people's prompts.
       protectedPaths: protectedPaths(config),
+      // Other chats' attachments, work directories and turn directories: a turn sends only from its own.
+      chatAreas: chatAreas(config),
+      // Uploads read a copy made right after the check, so nothing an agent does to the path afterwards changes what is sent.
+      stagingDir: outboxDir(config),
     }), ...(memory ? [saveMemoryHandler({ store: memory.store })] : []), ...jobActions],
     log,
   });
@@ -165,6 +169,8 @@ export async function createApp(opts: AppOptions): Promise<App> {
   const housekeeping = async (): Promise<void> => {
     try {
       await sweepStaleTurns(config.turnsDir);
+      // Copies left behind by a send that was cut off by a crash.
+      await sweepStaleTurns(outboxDir(config), undefined, 'send-');
       await sweepInbox(config.inboxDir, { maxAgeMs: config.inboxMaxAgeHours * 3600 * 1000, maxBytes: config.inboxMaxBytes });
     } catch (err) {
       log(`[housekeeping] failed: ${err instanceof Error ? err.message : String(err)}`);

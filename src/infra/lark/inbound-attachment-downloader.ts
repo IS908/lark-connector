@@ -1,12 +1,15 @@
 // Ported from codex-lark-plugin v2.22.0: src/inbound-attachment-downloader.ts
 import path from 'node:path';
 import { appConfig } from '../../config.js';
+import { chatDirName } from '../../domain/chat-files.js';
 import { debugLog } from './debug-log.js';
 import { isFeishuTimeoutError, withTimeout } from './feishu-retry.js';
 import { writeSdkResource } from './sdk-resource.js';
 
 export interface InboundAttachmentMessage {
   messageId: string;
+  /** The chat the message came from: its attachments are stored in that chat's own directory. */
+  chatId: string;
   imagePath?: string;
   imagePaths?: string[];
   downloadedImageFileKeys?: string[];
@@ -44,6 +47,7 @@ export interface InboundAttachmentDownloadOptions {
 
 interface ResourceDownloadRequest {
   messageId: string;
+  chatId: string;
   fileKey: string;
   resourceType: 'image' | 'file';
   fileName: string;
@@ -54,8 +58,9 @@ function optionNow(options: InboundAttachmentDownloadOptions): number {
   return options.now?.() ?? Date.now();
 }
 
-function optionInboxDir(options: InboundAttachmentDownloadOptions): string {
-  return options.inboxDir ?? appConfig.inboxDir;
+/** One directory per chat, so a chat's agent can be given its own attachments and nobody else's. */
+function chatInboxDir(options: InboundAttachmentDownloadOptions, chatId: string): string {
+  return path.join(options.inboxDir ?? appConfig.inboxDir, chatDirName(chatId));
 }
 
 /** File names come from the sender: no path separators, control characters or line breaks may survive. */
@@ -97,7 +102,7 @@ export async function downloadInboundResource(
     );
     if (!data) return undefined;
 
-    const filePath = path.join(optionInboxDir(options), request.fileName);
+    const filePath = path.join(chatInboxDir(options, request.chatId), request.fileName);
     await (options.writeResource ?? writeSdkResource)(data, filePath, {
       maxBytes: options.maxBytes ?? appConfig.downloadMaxBytes,
       timeoutMs: options.timeoutMs ?? appConfig.downloadTimeoutMs,
@@ -126,6 +131,7 @@ export async function addSdkImageDownloads(
     const safeName = safeResourceName(resource.fileName ?? 'image.png', fileKey);
     const downloaded = await downloadInboundResource(transport, {
       messageId: message.messageId,
+      chatId: message.chatId,
       fileKey,
       resourceType: 'image',
       fileName: `${optionNow(options)}-${fileKey}-${safeName}`,
@@ -183,7 +189,7 @@ export async function addSdkFileDownloads(
     const displayName = resource.fileName || fileKey;
     const safeKey = safeResourceName(fileKey, 'file');
     const safeName = safeResourceName(resource.fileName ?? 'file.bin', safeKey);
-    const filePath = path.join(optionInboxDir(options), `${optionNow(options)}-${safeKey}-${safeName}`);
+    const filePath = path.join(chatInboxDir(options, message.chatId), `${optionNow(options)}-${safeKey}-${safeName}`);
     const deadline = Date.now() + timeoutMs;
     try {
       const data = await withTimeout(

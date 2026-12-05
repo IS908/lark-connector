@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { readJob } from '../../src/infra/jobs/job-store.js';
@@ -171,4 +172,21 @@ test('a job deleted while it runs is not recreated', async () => {
   await running;
   assert.equal(await readJob(job.meta.id), null);
   assert.equal(delivered.length, 0);
+});
+
+test('a run can read the work directory of the chat the task belongs to, and is told where it is', async () => {
+  const { kit, jobRunner } = await jobKit(async () => okRun('sid', 'report'));
+  const chatDir = path.join(kit.config.agentCwd, 'oc_with_files');
+  fs.mkdirSync(chatDir, { recursive: true });
+  const withFiles = await seedJob({ meta: { origin_chat_id: 'oc_with_files', target_chat_id: 'oc_with_files' } });
+  const without = await seedJob({ meta: { origin_chat_id: 'oc_no_files_yet', target_chat_id: 'oc_no_files_yet' } });
+  await jobRunner.run(withFiles.meta.id, 'manual');
+  await jobRunner.run(without.meta.id, 'manual');
+  const [first, second] = kit.adapters.a.requests;
+  assert.deepEqual(first.extraReadableDirs, [chatDir]);
+  assert.ok((first.allowedReadPaths ?? []).includes(chatDir));
+  assert.ok(first.prompt.includes(chatDir), 'the prompt names the directory');
+  assert.deepEqual(second.extraReadableDirs, []);
+  assert.doesNotMatch(second.prompt, /\[Chat files\]/);
+  assert.ok(!(second.allowedReadPaths ?? []).some((p) => p.includes('oc_with_files')), 'another chat\'s directory is never added');
 });

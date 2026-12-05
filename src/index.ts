@@ -2,6 +2,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import type { LarkChannel as SdkLarkChannel } from '@larksuite/channel';
+import { chatAreas } from './app/agent-turn-runner.js';
 import { createApp } from './bootstrap/app.js';
 import { appConfig } from './config.js';
 import { killAllAgentProcesses } from './infra/agents/process-runner.js';
@@ -22,10 +23,13 @@ async function main(): Promise<void> {
   say(`data directory: ${config.home}`);
   for (const status of app.registry.statuses()) {
     say(status.available
-      ? `agent ${status.id}: available${status.version ? ` (${status.version})` : ''}, tier ${status.sandbox}, ${status.sandboxEnforcement === 'os' ? 'OS sandbox' : 'write boundary is not hard'}, ${status.isolated ? 'isolated from user config' : 'inherits user config'}, ${status.readDeny === 'enforced' ? 'cannot read connector files' : 'CAN read connector files'}`
+      ? `agent ${status.id}: available${status.version ? ` (${status.version})` : ''}, tier ${status.sandbox}, ${status.sandboxEnforcement === 'os' ? 'OS sandbox' : 'write boundary is not hard'}, ${status.isolated ? 'isolated from user config' : 'inherits user config'}, ${status.readDeny === 'enforced' ? 'cannot read connector files or other chats\' files' : 'CAN read connector files and other chats\' files'}`
       : `agent ${status.id}: NOT available — ${status.reason ?? 'unknown reason'}`);
   }
   if (!app.registry.statuses().some((s) => s.available)) say('WARNING: no agent is available; every message will get an error reply');
+  if (!chatAreas(config).includes(config.agentCwd)) {
+    say(`WARNING: LARK_AGENT_CWD (${config.agentCwd}) contains the home or data directory, so chats' work directories are NOT kept apart from each other`);
+  }
   const access = app.access.snapshot();
   if (access.allowed_user_ids.length === 0 && access.allowed_chat_ids.length === 0) {
     say('WARNING: both allow-lists are empty — anyone who can find this bot can talk to it. Use /access add user <open_id>.');

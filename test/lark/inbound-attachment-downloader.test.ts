@@ -35,7 +35,7 @@ const makeTransport = (failKey?: string) => ({
 {
   downloads.length = 0;
   writes.length = 0;
-  const message: InboundAttachmentMessage = { messageId: 'om_sdk' };
+  const message: InboundAttachmentMessage = { messageId: 'om_sdk', chatId: 'oc_test' };
 
   await addSdkImageDownloads(
     message,
@@ -55,8 +55,8 @@ const makeTransport = (failKey?: string) => ({
   ]);
   assert.equal(message.imagePath, undefined);
   assert.deepEqual(message.imagePaths, [
-    '/tmp/codex-lark-inbox-test/123456789-img_one-one.png',
-    '/tmp/codex-lark-inbox-test/123456789-img_two-two_name.png',
+    '/tmp/codex-lark-inbox-test/oc_test/123456789-img_one-one.png',
+    '/tmp/codex-lark-inbox-test/oc_test/123456789-img_two-two_name.png',
   ]);
   assert.deepEqual(message.downloadedImageFileKeys, ['img_one', 'img_two']);
 }
@@ -64,7 +64,7 @@ const makeTransport = (failKey?: string) => ({
 {
   downloads.length = 0;
   writes.length = 0;
-  const message: InboundAttachmentMessage = { messageId: 'om_best_effort' };
+  const message: InboundAttachmentMessage = { messageId: 'om_best_effort', chatId: 'oc_test' };
 
   await addSdkImageDownloads(
     message,
@@ -76,7 +76,7 @@ const makeTransport = (failKey?: string) => ({
     makeOptions(),
   );
 
-  assert.equal(message.imagePath, '/tmp/codex-lark-inbox-test/123456789-img_ok-ok.png');
+  assert.equal(message.imagePath, '/tmp/codex-lark-inbox-test/oc_test/123456789-img_ok-ok.png');
   assert.equal(message.imagePaths, undefined);
   assert.deepEqual(message.downloadedImageFileKeys, ['img_ok']);
 }

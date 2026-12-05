@@ -142,15 +142,23 @@ tmux new-session -d -s lark-connector 'bash scripts/start.sh'   # 或者常驻
 |---|---|---|---|
 | `workspace-write` 下写入限于工作目录 | 系统级沙箱 | 系统级沙箱 | 有沙箱，但 agent 可以自己绕过 |
 | 不加载你的全局配置 | 是 | 是 | 否，继承你的配置 |
-| 读不到 connector 自己的文件（`.env`、名单、会话记录、日志、记忆、任务文件） | **读得到** | 读不到（`full-access` 档除外） | **读得到** |
+| 读不到 connector 自己的文件（`.env`、名单、会话记录、日志、记忆、任务文件） | **读得到** | 读不到（例外见下） | **读得到** |
+| 读不到别的会话的文件（附件、工作目录、临时目录） | **读得到** | 读不到（例外见下） | **读得到** |
 
-最后一行的含义：agent 以你的身份在本机运行。codex 和 agy 没有「禁止读某些文件」的手段，所以用这两种 agent 时，
+最后两行的含义：agent 以你的身份在本机运行。codex 和 agy 没有「禁止读某些文件」的手段，所以用这两种 agent 时，
 能和机器人对话的人可以让 agent 去读 `.env` 里的 App Secret 或别人的私密记忆。connector 不会主动把这些内容带进 prompt，
 也不允许 agent 把这些文件发到聊天里，但挡不住它读了以后用文字说出来。**只把机器人开放给你信任的人**；
-需要更严的隔离时，只启用 claude（`LARK_AGENT_CODEX_ENABLED=false`、`LARK_AGENT_AGY_ENABLED=false`），并且不要把它设成 `full-access`：那一档没有沙箱，读保护不成立。
+需要更严的隔离时，只启用 claude（`LARK_AGENT_CODEX_ENABLED=false`、`LARK_AGENT_AGY_ENABLED=false`）。claude 的两个例外：
+`full-access` 档没有沙箱，读保护不成立；`LARK_AGENT_CLAUDE_INHERIT_USER_CONFIG=true` 时会加载你自己的 claude 设置，里面的放行规则可能放宽读取范围，connector 看不到，所以也按「读得到」报告。
 
-claude 的读保护只覆盖 connector 自己的状态。**别的会话的附件（`inbox/`）、别的会话和任务的工作目录（`workdir/` 下的其他子目录）、其他正在进行的轮次的临时目录（`turns/`）没有被禁止读取**，
-所以即使只启用 claude，一个会话里的人仍然可以让 agent 去读另一个会话里发给机器人的文件。
+每个会话的文件是分开放的：附件在 `inbox/<会话>/`，工作目录在 `workdir/<会话>/`。用 claude 时，一个会话的 agent 只读得到自己会话的这些目录，
+读不到别的会话的附件和工作目录，也读不到 claude 自己保存的其他会话的对话记录、输入历史和临时文件。几点说明：
+
+- 「把文件发到聊天里」这个动作对三种 agent 都会拒绝别的会话的文件和 connector 自己的文件；这些目录之外的本机文件照常可以发。但 codex 和 agy 可以直接读到别的会话的文件再用文字说出来。
+- 定时任务每次运行在自己的目录里，另外读得到它所属会话的工作目录。
+- 如果你把某个会话的工作目录设成了工作目录根本身，或者包含它的目录，这个会话就读得到所有会话的工作目录。
+- `LARK_AGENT_CWD` 要指向一个只给 connector 用的目录。如果它包含你的主目录或数据目录，范围太大没法整体禁止读取，各会话的工作目录就不再互相隔离，`npm run doctor` 会提示。
+- 升级前已经收到的附件留在 `inbox/` 根下，不再交给任何会话（claude 读不到，codex 和 agy 仍然读得到），按 `LARK_INBOX_MAX_AGE_HOURS` 到期清理；设为 0 就不会清理，需要手动删。
 
 ## 常见问题
 

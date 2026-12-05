@@ -61,7 +61,7 @@ const USAGE: Record<JobActionType, string> = {
     '— creates a recurring scheduled task that reports to this chat. "job_type":"prompt" runs an agent with "prompt" on every run and posts its answer;',
     '"job_type":"message" posts the fixed text in "content" instead.',
     `Schedules: ${SUPPORTED_SCHEDULE_FORMAT_HINT.replace(/^Use a supported recurring format such as /, '')} One-off times are not supported.`,
-    'Optional: "timezone" (IANA name), "model". Write the prompt so that it makes sense on its own: a run starts without this conversation.',
+    'Optional: "timezone" (IANA name), "model". Write the prompt so that it makes sense on its own: a run starts without this conversation, in a directory of its own. It can read this chat\'s work directory; name files there by absolute path.',
   ].join(' '),
   upsert_job: '{"type":"upsert_job","name":"Daily digest","job_type":"prompt","schedule":"daily at 09:00","prompt":"…"} — like create_job, but replaces the definition if the sender already has a task with this name. Optional "status":"active"|"paused".',
   list_jobs: `{"type":"list_jobs"} — lists the scheduled tasks visible in this chat (optional "status":"active"|"paused"|"all"). ${POSTED}`,

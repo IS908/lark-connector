@@ -892,9 +892,24 @@ export async function sweepInbox(dir: string, options: InboxSweepOptions): Promi
   });
   const files: Array<{ path: string; mtimeMs: number; size: number }> = [];
 
+  // Attachments live one level down, in a directory per chat; files directly in the inbox are from the earlier
+  // flat layout. Chat directories themselves are kept: removing an empty one could race a download into it.
+  const candidates: string[] = [];
   for (const entry of entries) {
-    if (!entry.isFile()) continue;
-    const filePath = join(dir, entry.name);
+    const entryPath = join(dir, entry.name);
+    if (entry.isFile()) {
+      candidates.push(entryPath);
+    } else if (entry.isDirectory()) {
+      const inner = await readdir(entryPath, { withFileTypes: true }).catch((err) => {
+        result.errors++;
+        console.error(`[resource-governance] Failed to read inbox directory ${entryPath}:`, err?.message ?? String(err));
+        return [];
+      });
+      for (const file of inner) if (file.isFile()) candidates.push(join(entryPath, file.name));
+    }
+  }
+
+  for (const filePath of candidates) {
     try {
       const s = await stat(filePath);
       if (maxAgeMs > 0 && now - s.mtimeMs > maxAgeMs) {

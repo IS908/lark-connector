@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type {
   AgentAdapter, AgentEvent, AgentEventParser, AgentExit, AgentFailureKind, AgentInvocation, AgentTurnRequest, SandboxLevel,
 } from '../../ports/agent.js';
@@ -11,22 +12,62 @@ const TIER_ARGS: Record<SandboxLevel, string[]> = {
   'full-access': ['--permission-mode', 'bypassPermissions'],
 };
 
+const isInside = (child: string, parent: string): boolean => child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
+
 /**
- * Per-invocation settings. At the workspace-write tier: an OS-level sandbox for shell commands (writes
- * confined to the working directories, no unsandboxed retry). At every tier: the paths the agent must
- * not read, as sandbox read-denials and as deny rules for the file tool (deny rules hold in every mode).
+ * What the CLI itself keeps on disk about every conversation it has had, for all chats and for the user's own
+ * sessions: transcripts, prompt history, file backups and session state in its config directory, and each
+ * session's temporary files (background command output, scratch files) in one shared temporary directory.
+ * Shell commands are kept out of all of it. Measured with 2.1.330: shell commands, here-documents, temporary
+ * files, background commands and resuming a session keep working.
+ */
+function cliState(req: AgentTurnRequest): { denyRead: string[]; allowRead: string[] } {
+  const home = req.env.HOME || null;
+  const configDir = req.env.CLAUDE_CONFIG_DIR || (home ? path.join(home, '.claude') : null);
+  const denyRead: string[] = [];
+  const allowRead: string[] = [];
+  if (configDir) {
+    denyRead.push(configDir);
+    // The shell's own start-up snapshot holds no conversation.
+    allowRead.push(path.join(configDir, 'shell-snapshots'));
+    // A run that was pointed at a directory inside the config directory keeps its own directories.
+    const own = [req.cwd, req.scratchDir, ...req.extraWritableDirs, ...req.extraReadableDirs];
+    allowRead.push(...new Set(own.filter((dir) => isInside(dir, configDir))));
+  }
+  if (home) denyRead.push(path.join(home, '.claude.json'));
+  // Each session's temporary directory is named after its working directory and starts with "-". The pattern
+  // leaves the shared top level usable as the shell's own temporary directory. Patterns need the macOS sandbox.
+  const uid = process.getuid?.();
+  if (process.platform === 'darwin' && uid !== undefined) denyRead.push(`/private/tmp/claude-${uid}/-*`, `/tmp/claude-${uid}/-*`);
+  return { denyRead, allowRead };
+}
+
+/**
+ * Per-invocation settings.
+ * - At the workspace-write tier: an OS-level sandbox for shell commands (writes confined to the working
+ *   directories, no unsandboxed retry). Shell commands cannot read the denied paths, except the allowed
+ *   directories inside them, and cannot read the CLI's own state about other conversations.
+ * - At every tier: deny rules for the file tools (deny rules hold in every mode). A deny rule cannot be lifted
+ *   for a subdirectory, so none is written for a denied path with an allowed directory inside it; there the
+ *   file tools are held by the working directories, which never include another chat's directory.
  */
 function settingsFor(req: AgentTurnRequest): string | null {
   const settings: Record<string, unknown> = {};
+  const allowed = req.allowedReadPaths ?? [];
   if (req.sandbox === 'workspace-write') {
+    const state = cliState(req);
+    const denyRead = [...req.deniedReadPaths, ...state.denyRead];
+    const allowRead = [...allowed, ...state.allowRead];
+    const filesystem = { ...(denyRead.length ? { denyRead } : {}), ...(allowRead.length ? { allowRead } : {}) };
     settings.sandbox = {
       enabled: true, allowUnsandboxedCommands: false, failIfUnavailable: true,
-      ...(req.deniedReadPaths.length ? { filesystem: { denyRead: req.deniedReadPaths } } : {}),
+      ...(Object.keys(filesystem).length ? { filesystem } : {}),
     };
   }
-  if (req.deniedReadPaths.length) {
+  const ruled = req.deniedReadPaths.filter((p) => !allowed.some((dir) => isInside(dir, p)));
+  if (ruled.length) {
     // "//" marks an absolute path in permission rules. Both forms: the path itself, and everything under it.
-    settings.permissions = { deny: req.deniedReadPaths.flatMap((p) => [`Read(/${p})`, `Read(/${p}/**)`]) };
+    settings.permissions = { deny: ruled.flatMap((p) => [`Read(/${p})`, `Read(/${p}/**)`]) };
   }
   return Object.keys(settings).length ? JSON.stringify(settings) : null;
 }
@@ -41,7 +82,10 @@ function buildInvocation(req: AgentTurnRequest): AgentInvocation {
   const settings = settingsFor(req);
   if (settings) args.push('--settings', settings);
   for (const dir of [...req.extraWritableDirs, ...req.extraReadableDirs]) args.push('--add-dir', dir);
-  return { command: req.command ?? DEFAULT_COMMAND, args, env: req.env, stdin: req.prompt };
+  // The CLI's own temporary files (background command output, scratch files) go into this run's scratch
+  // directory instead of the directory all sessions share, so they fall under the run's own read boundary.
+  const env = { ...req.env, CLAUDE_CODE_TMPDIR: path.join(req.scratchDir, '.agent-tmp') };
+  return { command: req.command ?? DEFAULT_COMMAND, args, env, stdin: req.prompt };
 }
 
 function createEventParser(): AgentEventParser {

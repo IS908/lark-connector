@@ -112,6 +112,7 @@ export class AgentRegistry {
   }
 
   private baseStatus(adapter: AgentAdapter, available: boolean, reason?: string): AgentStatus {
+    const isolated = adapter.capabilities.isolation && !this.settings(adapter.id).inheritUserConfig;
     return {
       id: adapter.id,
       displayName: adapter.displayName,
@@ -119,10 +120,12 @@ export class AgentRegistry {
       ...(reason && !available ? { reason } : {}),
       sandbox: this.effectiveSandbox(adapter.id),
       sandboxEnforcement: adapter.capabilities.sandboxEnforcement,
-      isolated: adapter.capabilities.isolation && !this.settings(adapter.id).inheritUserConfig,
+      isolated,
       // Measured: without a sandbox around shell commands a helper script reads the denied files, so at
       // the full-access tier nothing is claimed, whatever the adapter can do at the other tiers.
-      readDeny: this.effectiveSandbox(adapter.id) === 'full-access' ? 'none' : adapter.capabilities.readDeny,
+      // Nor when the user's own configuration is loaded: an allow rule or an added directory there widens
+      // what the agent reads, and the connector cannot see it.
+      readDeny: this.effectiveSandbox(adapter.id) === 'full-access' || !isolated ? 'none' : adapter.capabilities.readDeny,
     };
   }
 }

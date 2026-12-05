@@ -44,8 +44,13 @@ export interface AgentTurnRequest {
   command: string | null;
   /** Complete environment for the child. Already stripped of channel credentials. */
   env: Record<string, string>;
-  /** Files and directories the agent must not read: the connector's own credentials, lists, sessions, logs, memory. */
+  /**
+   * Files and directories the agent must not read: the connector's own credentials, lists, sessions, logs, memory,
+   * and the areas that hold every chat's files.
+   */
   deniedReadPaths: string[];
+  /** Directories inside `deniedReadPaths` that stay readable: the turn's own. Absent means none. */
+  allowedReadPaths?: string[];
 }
 
 export interface AgentInvocation {

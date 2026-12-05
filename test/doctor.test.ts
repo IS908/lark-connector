@@ -116,3 +116,10 @@ test('scheduled jobs: the count and whether scheduling is on; a job whose agent 
   assert.ok(has(off.lines, /定时任务.*已关闭/));
   assert.ok(!has(off.lines, /WARN.*Old one/));
 });
+
+test('a work directory root too broad to wall chats off from each other is flagged', async () => {
+  const broad = await doctor({ lists: { users: ['ou_1'] }, env: { LARK_AGENT_CWD: os.homedir() } });
+  assert.ok(has(broad.lines, /WARN.*LARK_AGENT_CWD.*互相读/));
+  assert.equal(broad.ok, true);
+  assert.ok(!has((await doctor({ lists: { users: ['ou_1'] } })).lines, /LARK_AGENT_CWD.*互相读/));
+});

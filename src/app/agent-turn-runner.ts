@@ -1,6 +1,8 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import type { AppConfig } from '../config.js';
+import { chatDirName, deniedPaths, readBoundary, type ReadBoundary } from '../domain/chat-files.js';
 import {
   buildSessionKey, emptySession, resolveAgent, resolveCwd, resumableSessionId, withNewSession, type ChatDefault, type SessionRecord,
 } from '../domain/session.js';
@@ -78,6 +80,8 @@ export interface OnceInput {
   signal?: AbortSignal;
   /** When given, the run counts as that session being busy: /stop can end it and commands are held off. */
   sessionKey?: string;
+  /** Directories besides `cwd` that belong to this run and that it may read. */
+  extraReadableDirs?: string[];
 }
 
 export interface TurnTarget {
@@ -89,20 +93,44 @@ export interface TurnTarget {
 }
 
 type RunnerConfig = Pick<AppConfig, 'defaultAgent' | 'agentCwd' | 'agentTimeoutMs' | 'maxConcurrentTurns' | 'agentMaxConcurrent'
-  | 'home' | 'envPath' | 'accessControlConfigPath' | 'chatDefaultsPath' | 'sessionsDir' | 'debugLogPath' | 'memoriesDir' | 'privacyRulesPath'>;
+  | 'home' | 'envPath' | 'accessControlConfigPath' | 'chatDefaultsPath' | 'sessionsDir' | 'debugLogPath' | 'memoriesDir' | 'privacyRulesPath'
+  | 'inboxDir' | 'turnsDir'>;
 
 /**
  * The connector's own files that no agent run should read: credentials, lists, session records, logs,
- * memory. The work directory, the per-turn directory and the attachment inbox are not on this list.
+ * memory. The work directory, the per-turn directory and the attachment inbox are not on this list: they
+ * hold the chats' files and are covered by `chatAreas`.
  */
 export function protectedPaths(config: RunnerConfig): string[] {
   return [config.envPath, config.accessControlConfigPath, config.chatDefaultsPath, config.sessionsDir, path.dirname(config.debugLogPath),
-    config.memoriesDir, config.privacyRulesPath, path.join(config.home, 'jobs')];
+    config.memoriesDir, config.privacyRulesPath, path.join(config.home, 'jobs'), outboxDir(config)];
 }
 
-/** Directory name for a chat inside the work directory root. Never leaves that root. */
-function chatDirName(chatId: string): string {
-  return chatId.replace(/[^A-Za-z0-9_-]/g, '_') || '_';
+/** Where a file is copied after it was checked and before it is uploaded. Holds any chat's files for a moment, so no agent run may read it. */
+export function outboxDir(config: Pick<AppConfig, 'home'>): string {
+  return path.join(config.home, 'outbox');
+}
+
+const containsOrIs = (parent: string, child: string): boolean => {
+  const p = path.resolve(parent);
+  const c = path.resolve(child);
+  return c === p || c.startsWith(p.endsWith(path.sep) ? p : p + path.sep);
+};
+
+/**
+ * The areas that hold every chat's files: attachments, per-turn directories, work directories. A turn may
+ * read only its own directories inside them.
+ * The work directory root is left out when it contains the data directory or the user's home directory:
+ * denying a root that broad would stop an agent from reading its own tools and configuration.
+ */
+export function chatAreas(config: Pick<AppConfig, 'home' | 'inboxDir' | 'turnsDir' | 'agentCwd'>, userHome: string = os.homedir()): string[] {
+  const rootIsTooBroad = containsOrIs(config.agentCwd, config.home) || containsOrIs(config.agentCwd, userHome);
+  return [config.inboxDir, config.turnsDir, ...(rootIsTooBroad ? [] : [config.agentCwd])];
+}
+
+/** What one turn may not read, and its own directories that stay readable. */
+export function turnBoundary(config: RunnerConfig, own: string[]): ReadBoundary {
+  return readBoundary({ protectedPaths: protectedPaths(config), chatAreas: chatAreas(config), own });
 }
 
 /**
@@ -293,6 +321,10 @@ export class AgentTurnRunner {
       const resumeId = visibilityMatches ? resumableSessionId(record, target.agentId, target.cwd) : null;
       const handoff = record.pendingHandoff ? { from: record.pendingHandoff.from, summary: record.pendingHandoff.summary } : undefined;
 
+      const scratchDir = input.scratchDir ?? target.cwd;
+      const writableDirs = withActions ? input.extraWritableDirs : [];
+      const readLimits = this.readLimits([target.cwd, scratchDir, ...writableDirs, ...input.extraReadableDirs]);
+
       const attempt = (resumeSessionId: string | null): Promise<Attempt> => {
         const prompt = input.buildPrompt({
           newSession: resumeSessionId === null, agentDisplayName: adapter.displayName, handoff, injectRules: resumeSessionId === null,
@@ -301,10 +333,10 @@ export class AgentTurnRunner {
         return this.execute(adapter, {
           prompt, cwd: target.cwd, resumeSessionId, model: target.model, sandbox,
           imagePaths: adapter.capabilities.imageInput === 'flag' ? input.imagePaths : [],
-          extraWritableDirs: withActions ? input.extraWritableDirs : [], extraReadableDirs: input.extraReadableDirs,
+          extraWritableDirs: writableDirs, extraReadableDirs: input.extraReadableDirs,
           inheritUserConfig: this.registry.settings(adapter.id).inheritUserConfig,
-          scratchDir: input.scratchDir ?? target.cwd, command: this.registry.settings(adapter.id).command,
-          env: buildChildEnv(this.env, withActions ? input.env : {}), deniedReadPaths: protectedPaths(this.config),
+          scratchDir, command: this.registry.settings(adapter.id).command,
+          env: buildChildEnv(this.env, withActions ? input.env : {}), ...readLimits,
         }, { timeoutMs: this.config.agentTimeoutMs, signal: controller.signal, onEvent: input.onEvent, started });
       };
 
@@ -366,10 +398,10 @@ export class AgentTurnRunner {
     try {
       const { outcome } = await this.execute(adapter, {
         prompt: input.prompt, cwd: input.cwd, resumeSessionId: input.resumeSessionId ?? null, model, sandbox: input.sandbox,
-        imagePaths: [], extraWritableDirs: [], extraReadableDirs: [],
+        imagePaths: [], extraWritableDirs: [], extraReadableDirs: input.extraReadableDirs ?? [],
         inheritUserConfig: this.registry.settings(adapter.id).inheritUserConfig,
         scratchDir: input.cwd, command: this.registry.settings(adapter.id).command, env: buildChildEnv(this.env, {}),
-        deniedReadPaths: protectedPaths(this.config),
+        ...this.readLimits([input.cwd, ...(input.extraReadableDirs ?? [])]),
       }, { timeoutMs: input.timeoutMs ?? this.config.agentTimeoutMs, signal: controller.signal, started });
       return { ...outcome, durationMs: Date.now() - started };
     } finally {
@@ -380,6 +412,12 @@ export class AgentTurnRunner {
   }
 
   /** Directories under the work directory root are created on demand; a configured project directory must already exist. */
+  /** The read boundary of one run, in the form a request carries it. */
+  private readLimits(own: string[]): Pick<AgentTurnRequest, 'deniedReadPaths' | 'allowedReadPaths'> {
+    const boundary = turnBoundary(this.config, own);
+    return { deniedReadPaths: deniedPaths(boundary), allowedReadPaths: boundary.allowed };
+  }
+
   private async ensureCwd(cwd: string): Promise<string | null> {
     try {
       const root = this.config.agentCwd;

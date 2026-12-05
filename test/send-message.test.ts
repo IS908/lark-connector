@@ -132,3 +132,172 @@ test("the connector's own private files are never sent, not even through a symli
   const ok = await handler.handle({ type: 'send_message', message: { kind: 'file', source: 'local_path', path: file('fine.txt') } }, ctx());
   assert.equal(ok.ok, true);
 });
+
+function chatLayout() {
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'chat-layout-'));
+  const at = (...parts: string[]): string => path.join(home, ...parts);
+  const put = (...parts: string[]): string => { const p = at(...parts); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, 'data'); return p; };
+  const sent: ReplyRequest[] = [];
+  const handler = sendMessageHandler({
+    sendReply: async (request) => { sent.push(request); return { sentCount: 1, statusText: 'sent', fileSentCount: 1 }; },
+    protectedPaths: [at('.env')],
+    chatAreas: [at('inbox'), at('turns'), at('workdir')],
+  });
+  const own = ctx({ cwd: at('workdir', 'oc_1'), ownDirs: [at('workdir', 'oc_1'), at('turns', 'turn-1'), at('inbox', 'oc_1')] });
+  const send = (p: string, context: ActionContext = own) => handler.handle({ type: 'send_message', message: { kind: 'file', source: 'local_path', path: p } }, context);
+  return { at, put, sent, handler, own, send };
+}
+
+test('a file that belongs to another chat is never sent: attachments, work directories, turn directories, job directories', async () => {
+  const { put, sent, send } = chatLayout();
+  const others = [
+    put('inbox', 'oc_2', 'contract.pdf'), put('workdir', 'oc_2', 'notes.md'), put('turns', 'turn-2', 'chart.png'),
+    put('workdir', '_jobs', 'daily', 'out.txt'), put('inbox', 'left-from-the-flat-layout.pdf'), put('workdir', 'oc_12', 'prefix-neighbour.txt'),
+  ];
+  for (const p of others) {
+    const r = await send(p);
+    assert.equal(r.ok, false, p);
+    assert.match(r.message, /another conversation/, p);
+  }
+  assert.equal(sent.length, 0);
+});
+
+test('the chat\'s own attachments, work files and turn files are sent', async () => {
+  const { put, sent, send } = chatLayout();
+  for (const p of [put('inbox', 'oc_1', 'mine.pdf'), put('workdir', 'oc_1', 'sub', 'report.md'), put('turns', 'turn-1', 'chart.png')]) {
+    assert.equal((await send(p)).ok, true, p);
+  }
+  assert.equal(sent.length, 3);
+});
+
+test('a link inside the chat\'s own directory does not carry another chat\'s file out', async () => {
+  const { at, put, sent, send } = chatLayout();
+  const target = put('workdir', 'oc_2', 'notes.md');
+  put('workdir', 'oc_1', 'placeholder.txt');
+  const link = at('workdir', 'oc_1', 'innocent.md');
+  fs.symlinkSync(target, link);
+  const dirLink = at('workdir', 'oc_1', 'shortcut');
+  fs.symlinkSync(at('workdir', 'oc_2'), dirLink);
+  for (const p of [link, path.join(dirLink, 'notes.md'), 'innocent.md', '../oc_2/notes.md']) {
+    const r = await send(p);
+    assert.equal(r.ok, false, p);
+    assert.match(r.message, /another conversation/, p);
+  }
+  assert.equal(sent.length, 0);
+});
+
+test('an own directory that is itself a link into another chat does not make that chat\'s files sendable', async () => {
+  const { at, put, sent, handler } = chatLayout();
+  put('inbox', 'oc_2', 'contract.pdf');
+  fs.symlinkSync(at('inbox', 'oc_2'), at('inbox', 'oc_1'));
+  const context = ctx({ cwd: at('workdir', 'oc_1'), ownDirs: [at('workdir', 'oc_1'), at('inbox', 'oc_1')] });
+  fs.mkdirSync(at('workdir', 'oc_1'), { recursive: true });
+  const r = await handler.handle({ type: 'send_message', message: { kind: 'file', source: 'local_path', path: at('inbox', 'oc_1', 'contract.pdf') } }, context);
+  assert.equal(r.ok, false);
+  assert.match(r.message, /another conversation/);
+  assert.equal(sent.length, 0);
+});
+
+test('without a list of own directories only the work directory counts as the chat\'s own; the image of the current message follows the same rule', async () => {
+  const { at, put, sent, handler } = chatLayout();
+  const mine = put('workdir', 'oc_1', 'a.txt');
+  const attachment = put('inbox', 'oc_1', 'pic.png');
+  const bare = ctx({ cwd: at('workdir', 'oc_1'), currentImagePaths: [attachment] });
+  const fileAction = (p: string) => ({ type: 'send_message', message: { kind: 'file', source: 'local_path', path: p } });
+  assert.equal((await handler.handle(fileAction(mine), bare)).ok, true);
+  assert.equal((await handler.handle(fileAction(attachment), bare)).ok, false);
+  const image = { type: 'send_message', message: { kind: 'image', source: 'current_message:first_image' } };
+  assert.equal((await handler.handle(image, bare)).ok, false);
+  const withInbox = ctx({ cwd: at('workdir', 'oc_1'), currentImagePaths: [attachment], ownDirs: [at('workdir', 'oc_1'), at('inbox', 'oc_1')] });
+  assert.equal((await handler.handle(image, withInbox)).ok, true);
+  assert.equal(sent.length, 2);
+});
+
+test('files outside the connector\'s areas are sent as before, and protected files are still refused as the connector\'s own', async () => {
+  const { at, put, send } = chatLayout();
+  assert.equal((await send(file('elsewhere.txt'))).ok, true);
+  put('.env');
+  const r = await send(at('.env'));
+  assert.equal(r.ok, false);
+  assert.match(r.message, /belongs to the connector itself/);
+});
+
+// ---- Review fixes: the decision is made on what the file is, not on how its path is spelled, and the upload reads what was checked.
+
+const ALIAS = '/System/Volumes/Data';
+const aliasWorks = (p: string): boolean => { try { return fs.statSync(ALIAS + p).ino === fs.statSync(p).ino; } catch { return false; } };
+
+test('a second spelling of the same path does not get another chat\'s file or a protected file out', async (t) => {
+  const { at, put, sent, send } = chatLayout();
+  const foreign = put('workdir', 'oc_2', 'notes.md');
+  const secret = put('.env');
+  const mine = put('workdir', 'oc_1', 'mine.md');
+  if (!aliasWorks(mine)) { t.skip('this system has no second spelling for the same directory'); return; }
+  const other = await send(ALIAS + foreign);
+  assert.equal(other.ok, false);
+  assert.match(other.message, /another conversation/);
+  const env = await send(ALIAS + secret);
+  assert.equal(env.ok, false);
+  assert.match(env.message, /belongs to the connector itself/);
+  assert.equal(sent.length, 0);
+  assert.equal((await send(ALIAS + mine)).ok, true, 'the chat\'s own file is still its own under the other spelling');
+  assert.equal((await send(ALIAS + at('workdir', 'oc_1', 'mine.md'))).ok, true);
+});
+
+function stagedLayout() {
+  const layout = chatLayout();
+  const staging = layout.at('outbox');
+  const uploaded: string[] = [];
+  let beforeRead: () => void = () => {};
+  const handler = sendMessageHandler({
+    sendReply: async (request) => {
+      beforeRead();
+      for (const f of request.files ?? []) uploaded.push(`${path.basename(f.path)}=${fs.readFileSync(f.path, 'utf8')}`);
+      for (const p of request.richParts ?? []) if (p.type === 'image') uploaded.push(`${path.basename(p.path)}=${fs.readFileSync(p.path, 'utf8')}`);
+      return { sentCount: 1, statusText: 'sent', fileSentCount: (request.files?.length ?? 0) + (request.richParts?.filter((p) => p.type === 'image').length ?? 0) };
+    },
+    protectedPaths: [layout.at('.env'), staging],
+    chatAreas: [layout.at('inbox'), layout.at('turns'), layout.at('workdir')],
+    stagingDir: staging,
+  });
+  const send = (p: string) => handler.handle({ type: 'send_message', message: { kind: 'file', source: 'local_path', path: p } }, layout.own);
+  return { ...layout, staging, uploaded, handler, send, onUpload: (fn: () => void) => { beforeRead = fn; } };
+}
+
+test('what is uploaded is what was checked: a link switched to another chat\'s file after the check changes nothing', async () => {
+  const { at, put, uploaded, send, onUpload } = stagedLayout();
+  const mine = put('workdir', 'oc_1', 'mine.md');
+  fs.writeFileSync(mine, 'MINE');
+  const foreign = put('workdir', 'oc_2', 'notes.md');
+  fs.writeFileSync(foreign, 'FOREIGN');
+  const link = at('workdir', 'oc_1', 'report.md');
+  fs.symlinkSync(mine, link);
+  onUpload(() => { fs.rmSync(link); fs.symlinkSync(foreign, link); });
+  assert.equal((await send(link)).ok, true);
+  assert.deepEqual(uploaded, ['report.md=MINE']);
+});
+
+test('the copy made for the upload keeps the file name and is removed afterwards, also when sending fails', async () => {
+  const { put, staging, uploaded, handler, send, own } = stagedLayout();
+  const mine = put('workdir', 'oc_1', 'chart.png');
+  assert.equal((await send(mine)).ok, true);
+  assert.deepEqual(uploaded, ['chart.png=data']);
+  assert.deepEqual(fs.readdirSync(staging), []);
+  const rich = await handler.handle({ type: 'send_message', message: { kind: 'rich', parts: [{ type: 'text', text: 'see' }, { type: 'image', source: 'local_path', path: mine }] } }, own);
+  assert.equal(rich.ok, true);
+  assert.deepEqual(fs.readdirSync(staging), []);
+  const failing = sendMessageHandler({ sendReply: async () => { throw new Error('network down'); }, stagingDir: staging });
+  assert.equal((await failing.handle({ type: 'send_message', message: { kind: 'file', source: 'local_path', path: mine } }, own)).ok, false);
+  assert.deepEqual(fs.readdirSync(staging), []);
+});
+
+test('a second name for another chat\'s file inside the chat\'s own directory is refused', async () => {
+  const { at, put, sent, send } = chatLayout();
+  const foreign = put('workdir', 'oc_2', 'notes.md');
+  put('workdir', 'oc_1', 'placeholder.txt');
+  fs.linkSync(foreign, at('workdir', 'oc_1', 'mine-really.md'));
+  const r = await send(at('workdir', 'oc_1', 'mine-really.md'));
+  assert.equal(r.ok, false);
+  assert.match(r.message, /more than one name/);
+  assert.equal(sent.length, 0);
+});

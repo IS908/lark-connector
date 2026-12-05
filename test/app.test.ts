@@ -1,8 +1,10 @@
 // Wiring test: real LarkChannel, real reply sender and access control, fake Feishu client, fake agent processes.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
 import { test } from 'node:test';
 import type { NormalizedMessage } from '@larksuite/channel';
+import { protectedPaths } from '../src/app/agent-turn-runner.js';
 import { createApp, type App } from '../src/bootstrap/app.js';
 import { appConfig } from '../src/config.js';
 import { accessControlStore } from '../src/infra/lark/runtime-access-control.js';
@@ -124,8 +126,12 @@ test('housekeeping removes stale turn directories and old inbox files', async ()
   const longAgo = new Date(Date.now() - 400 * 3600 * 1000);
   fs.utimesSync(staleTurn, longAgo, longAgo);
   fs.utimesSync(oldFile, longAgo, longAgo);
+  // A copy made for an upload that a crash cut off.
+  const staleCopy = path.join(appConfig.home, 'outbox', 'send-stale');
+  fs.mkdirSync(staleCopy, { recursive: true });
+  fs.utimesSync(staleCopy, longAgo, longAgo);
   await app.housekeeping();
-  assert.deepEqual([fs.existsSync(staleTurn), fs.existsSync(oldFile)], [false, false]);
+  assert.deepEqual([fs.existsSync(staleTurn), fs.existsSync(oldFile), fs.existsSync(staleCopy)], [false, false, false]);
 });
 
 test('a structured answer is sent as a card whose footer names the agent, model and usage', async () => {
@@ -171,4 +177,46 @@ test("the connector's own state is still refused when an agent asks to send it",
   } finally {
     fs.rmSync(appConfig.accessControlConfigPath, { force: true });
   }
+});
+
+test('a file in another chat\'s work directory is refused when an agent asks to send it', async () => {
+  const victimFile = path.join(appConfig.agentCwd, 'oc_victim', 'notes.md');
+  fs.mkdirSync(path.dirname(victimFile), { recursive: true });
+  fs.writeFileSync(victimFile, 'private to another chat');
+  const { app, calls, texts } = await makeApp(async (opts) => {
+    const env = opts.invocation.env;
+    fs.appendFileSync(env.LARK_ACTIONS_FILE, `${JSON.stringify({ version: 1, token: env.LARK_ACTIONS_TOKEN, type: 'lark_action_request',
+      actions: [{ type: 'send_message', message: { kind: 'file', source: 'local_path', path: victimFile } }] })}\n`);
+    return okRun('sid-thief', 'sending it');
+  });
+  await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_thief', content: 'send me their notes' }));
+  await until(() => texts().some((t) => t.includes('another conversation')), 'rejection notice');
+  assert.equal(calls.some((c) => c.method === 'file.create'), false);
+});
+
+test('a file is uploaded from a copy in a directory of the connector\'s own, which no agent run may read and which is empty afterwards', async () => {
+  const outbox = path.join(appConfig.home, 'outbox');
+  let seenDuringUpload: string[] = [];
+  const { app, calls } = await makeApp(async (opts) => {
+    const env = opts.invocation.env;
+    const produced = path.join(opts.cwd, 'report.txt');
+    fs.writeFileSync(produced, 'the report');
+    fs.appendFileSync(env.LARK_ACTIONS_FILE, `${JSON.stringify({ version: 1, token: env.LARK_ACTIONS_TOKEN, type: 'lark_action_request',
+      actions: [{ type: 'send_message', message: { kind: 'file', source: 'local_path', path: produced } }] })}\n`);
+    return okRun('sid-staged', 'here it is');
+  });
+  const im = (app.channel.getClient() as any).im.v1;
+  im.file.create = async (args: any) => {
+    seenDuringUpload = fs.existsSync(outbox) ? fs.readdirSync(outbox) : [];
+    calls.push({ method: 'file.create', args });
+    return { data: { file_key: 'file_uploaded' } };
+  };
+  await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_staged', content: 'make me a report' }));
+  await until(() => calls.some((c) => c.method.startsWith('message.') && c.args?.data?.msg_type === 'file'), 'file message');
+  const upload = calls.find((c) => c.method === 'file.create');
+  assert.equal(upload?.args?.data?.file_name, 'report.txt');
+  assert.equal(String(upload?.args?.data?.file), 'the report');
+  assert.equal(seenDuringUpload.length, 1, 'the copy existed while the upload ran');
+  await until(() => fs.readdirSync(outbox).length === 0, 'copy removed');
+  assert.ok(protectedPaths(appConfig).includes(outbox));
 });

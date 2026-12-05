@@ -20,12 +20,16 @@ test('read-only argv', () => {
   assert.deepEqual(inv.args, [...BASE, ...ISOLATION, '--permission-mode', 'dontAsk', '--disallowedTools', 'Bash', 'Edit', 'Write', 'NotebookEdit']);
 });
 
+// Other sessions' temporary files are denied by a name pattern, which only the macOS sandbox understands.
+const otherSessionsTemp = process.platform === 'darwin' ? [`/private/tmp/claude-${process.getuid?.()}/-*`, `/tmp/claude-${process.getuid?.()}/-*`] : [];
+const tempRules = otherSessionsTemp.length ? { filesystem: { denyRead: otherSessionsTemp } } : {};
+
 test('workspace-write argv enables the OS sandbox through one --settings argument', () => {
   const args = claudeAdapter.buildInvocation(req({ sandbox: 'workspace-write' })).args;
   assert.deepEqual(args.slice(0, 7), [...BASE, ...ISOLATION]);
   assert.deepEqual(args.slice(7, 11), ['--permission-mode', 'acceptEdits', '--allowedTools', 'Bash']);
   assert.equal(args[11], '--settings');
-  assert.deepEqual(JSON.parse(args[12]), { sandbox: { enabled: true, allowUnsandboxedCommands: false, failIfUnavailable: true } });
+  assert.deepEqual(JSON.parse(args[12]), { sandbox: { enabled: true, allowUnsandboxedCommands: false, failIfUnavailable: true, ...tempRules } });
   assert.equal(args.length, 13);
 });
 
@@ -113,7 +117,7 @@ test('denied read paths become sandbox and permission rules at every tier', () =
     return JSON.parse(args[at + 1]);
   };
   const ww = settingsOf('workspace-write');
-  assert.deepEqual(ww.sandbox, { enabled: true, allowUnsandboxedCommands: false, failIfUnavailable: true, filesystem: { denyRead: denied } });
+  assert.deepEqual(ww.sandbox, { enabled: true, allowUnsandboxedCommands: false, failIfUnavailable: true, filesystem: { denyRead: [...denied, ...otherSessionsTemp] } });
   for (const tier of ['read-only', 'workspace-write', 'full-access'] as const) {
     assert.deepEqual(settingsOf(tier).permissions.deny, ['Read(//data/.env)', 'Read(//data/.env/**)', 'Read(//data/memories)', 'Read(//data/memories/**)']);
   }
@@ -123,4 +127,69 @@ test('denied read paths become sandbox and permission rules at every tier', () =
 test('without denied paths the invocation is unchanged', () => {
   assert.ok(!claudeAdapter.buildInvocation(req({ sandbox: 'read-only' })).args.includes('--settings'));
   assert.ok(!claudeAdapter.buildInvocation(req({ sandbox: 'full-access' })).args.includes('--settings'));
+});
+
+const settingsFor = (over: Parameters<typeof req>[0]) => {
+  const args = claudeAdapter.buildInvocation(req(over)).args;
+  return JSON.parse(args[args.indexOf('--settings') + 1]);
+};
+
+test('the turn\'s own directories inside a denied area stay readable for shell commands', () => {
+  const s = settingsFor({
+    sandbox: 'workspace-write', deniedReadPaths: ['/data/.env', '/data/inbox', '/data/workdir'],
+    allowedReadPaths: ['/data/inbox/oc_a', '/data/workdir/oc_a'],
+  });
+  assert.deepEqual(s.sandbox.filesystem, {
+    denyRead: ['/data/.env', '/data/inbox', '/data/workdir', ...otherSessionsTemp], allowRead: ['/data/inbox/oc_a', '/data/workdir/oc_a'],
+  });
+});
+
+test('a deny rule for the file tools is written only where no exception lies inside: such a rule cannot be lifted for a subdirectory', () => {
+  for (const sandbox of ['read-only', 'workspace-write', 'full-access'] as const) {
+    const s = settingsFor({
+      sandbox, deniedReadPaths: ['/data/.env', '/data/inbox', '/data/workdir', '/data/turns'],
+      allowedReadPaths: ['/data/inbox/oc_a', '/data/workdir/oc_a'],
+    });
+    assert.deepEqual(s.permissions.deny, ['Read(//data/.env)', 'Read(//data/.env/**)', 'Read(//data/turns)', 'Read(//data/turns/**)'], sandbox);
+  }
+});
+
+test('a directory that only shares a name prefix with a denied path does not remove its deny rule', () => {
+  const s = settingsFor({ sandbox: 'read-only', deniedReadPaths: ['/data/inbox'], allowedReadPaths: ['/data/inbox-other/x'] });
+  assert.deepEqual(s.permissions.deny, ['Read(//data/inbox)', 'Read(//data/inbox/**)']);
+});
+
+
+test('shell commands cannot read what the CLI keeps about other conversations: its config directory, its global file, other sessions\' temporary files', () => {
+  const fromHome = settingsFor({ sandbox: 'workspace-write', deniedReadPaths: ['/data/.env'], env: { PATH: '/bin', HOME: '/home/u' } });
+  assert.deepEqual(fromHome.sandbox.filesystem, {
+    denyRead: ['/data/.env', '/home/u/.claude', '/home/u/.claude.json', ...otherSessionsTemp],
+    allowRead: ['/home/u/.claude/shell-snapshots'],
+  });
+  const configured = settingsFor({
+    sandbox: 'workspace-write', deniedReadPaths: ['/data/.env'], env: { PATH: '/bin', HOME: '/home/u', CLAUDE_CONFIG_DIR: '/cfg/claude' },
+  });
+  assert.deepEqual(configured.sandbox.filesystem, {
+    denyRead: ['/data/.env', '/cfg/claude', '/home/u/.claude.json', ...otherSessionsTemp],
+    allowRead: ['/cfg/claude/shell-snapshots'],
+  });
+  // The file tools are kept out by the working directories; a deny rule here would also block the CLI's own saved tool output.
+  assert.deepEqual(fromHome.permissions.deny, ['Read(//data/.env)', 'Read(//data/.env/**)']);
+});
+
+test('a run whose own directory lies inside the CLI\'s config directory can still read it', () => {
+  const s = settingsFor({
+    sandbox: 'workspace-write', cwd: '/home/u/.claude/channels/project', scratchDir: '/data/turns/turn-1', deniedReadPaths: ['/data/turns'],
+    allowedReadPaths: ['/data/turns/turn-1'], env: { PATH: '/bin', HOME: '/home/u' },
+  });
+  assert.deepEqual(s.sandbox.filesystem.allowRead, ['/data/turns/turn-1', '/home/u/.claude/shell-snapshots', '/home/u/.claude/channels/project']);
+  const whole = settingsFor({ sandbox: 'workspace-write', cwd: '/home/u/.claude', env: { PATH: '/bin', HOME: '/home/u' } });
+  assert.deepEqual(whole.sandbox.filesystem.allowRead, ['/home/u/.claude/shell-snapshots'], 'the config directory itself is never reopened');
+});
+
+test('the CLI\'s own temporary files go into the run\'s scratch directory, not into a directory every conversation shares', () => {
+  for (const sandbox of ['read-only', 'workspace-write', 'full-access'] as const) {
+    const inv = claudeAdapter.buildInvocation(req({ sandbox, scratchDir: '/data/turns/turn-1', env: { PATH: '/bin', HOME: '/home/u' } }));
+    assert.deepEqual(inv.env, { PATH: '/bin', HOME: '/home/u', CLAUDE_CODE_TMPDIR: '/data/turns/turn-1/.agent-tmp' }, sandbox);
+  }
 });

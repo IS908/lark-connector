@@ -42,7 +42,7 @@ LARK_AGENT_<ID>_MAX_CONCURRENT=<数字>
 
 - 登录：`codex login`。隔离模式下登录态正常（实测）。
 - 默认模型由 codex 自己的配置决定；用 `LARK_AGENT_CODEX_MODEL` 或会话里 `/model <名字>` 指定。
-- 限制：没有禁止读取指定路径的手段，读得到 connector 的 `.env` 和记忆文件。
+- 限制：没有禁止读取指定路径的手段，读得到 connector 的 `.env` 和记忆文件，也读得到别的会话的附件和工作目录。
 
 ## claude
 
@@ -50,6 +50,16 @@ LARK_AGENT_<ID>_MAX_CONCURRENT=<数字>
 - 隔离模式不加载你的全局 `CLAUDE.md`、hooks、插件和 MCP。connector 会把 `LARK_AGENT_RULES_FILE` 指向的文件（默认 `~/.claude/CLAUDE.md`）在每个新会话开头注入，对三种 agent 一视同仁。
 - 续会话时参数不会从上一轮继承，connector 每轮都完整传入。
 - 不使用 `--bare`：它不读取登录凭据，也不加载 `CLAUDE.md`。
+- 读保护（实测，2.1.330）：
+  - shell 命令由系统沙箱管：connector 自己的文件、所有会话共用的 `inbox/`、`turns/`、工作目录根整体禁止读取，再单独放行本会话自己的子目录（`sandbox.filesystem.denyRead` 加 `allowRead`）。通过辅助脚本间接读取同样被拦住。
+  - 读文件、搜索这类内置工具不受沙箱的读规则约束，靠的是工作目录范围：非交互模式下，工作目录和显式加入的目录之外一律拒绝。connector 只把本会话自己的目录加进去。
+  - connector 自己的文件另外写了拒绝规则，这类规则在任何档位都生效。共用目录里有本会话要放行的子目录时不能写这种规则，因为它没法对子目录单独放行。
+  - claude 自己也在磁盘上留着所有会话的内容：配置目录（默认 `~/.claude`）里有对话记录、输入历史、文件备份和会话状态，`~/.claude.json` 是它的全局文件，
+    共用临时目录（`/tmp/claude-<uid>/`）里每个会话一个子目录，放后台命令的输出等。这些对 shell 命令都禁止读取，只放行 shell 启动要用的 `shell-snapshots`。
+    本次运行自己的临时文件通过 `CLAUDE_CODE_TMPDIR` 改放到本轮的临时目录里。实测 shell 命令、here-document、临时文件、后台命令、续会话都正常。
+  - 「别的会话的临时目录」是按名字模式禁止的，只有 macOS 的沙箱支持模式，所以这一条只在 macOS 上加。共用临时目录的顶层仍是各会话 shell 共用的。
+  - 一轮对话改不了工作目录里 claude 的项目设置文件（`.claude` 目录下的 `settings.json` 和 `settings.local.json`）。实测：写文件工具被拒绝，shell 和辅助脚本被沙箱拦住。所以不能靠改设置给下一轮放宽权限。
+  - 两种情况按「读得到」报告：`full-access` 档没有沙箱；继承用户配置时，你自己的设置里的放行规则可能放宽读取范围。
 
 ## agy
 
@@ -58,7 +68,7 @@ LARK_AGENT_<ID>_MAX_CONCURRENT=<数字>
 - 限制：
   - `--sandbox` 会拦住工作目录外的写入，但 agent 可以带上绕过参数重试并成功。写入范围不是硬约束。
   - 没有不加载全局配置的开关，你的 agy 全局设置会生效。
-  - 读得到 connector 的 `.env` 和记忆文件。
+  - 读得到 connector 的 `.env` 和记忆文件，也读得到别的会话的附件和工作目录。
   - 只读档下它倾向于先写一份计划再回答。
 
 ## 该启用哪些

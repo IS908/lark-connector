@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import type { PromptContext } from '../src/app/agent-turn-runner.js';
+import { chatAreas, type PromptContext } from '../src/app/agent-turn-runner.js';
 import { deferred, failedRun, makeKit, okRun, processResult, tick, turn } from './helpers/runner-kit.js';
 
 test('first turn stores session id and agent', async () => {
@@ -457,7 +458,7 @@ test('every run — chat turn and one-off — carries the connector\'s protected
     assert.ok(request.deniedReadPaths.includes(kit.config.envPath));
     assert.ok(request.deniedReadPaths.includes(kit.config.sessionsDir));
     assert.ok(request.deniedReadPaths.includes(kit.config.memoriesDir));
-    assert.ok(!request.deniedReadPaths.some((p) => p === kit.config.home || p.startsWith(kit.config.agentCwd)), 'the work directory itself stays readable');
+    assert.ok(!request.deniedReadPaths.includes(kit.config.home), 'never the whole data directory: the work directories live in it');
   }
 });
 
@@ -466,4 +467,50 @@ test('at the full-access tier no agent is reported as kept from reading connecto
   assert.equal(guarded.registry.status('a')?.readDeny, 'enforced');
   const open = await makeKit({ env: { LARK_AGENT_SANDBOX: 'full-access' }, spawn: async () => okRun('s', 'ok') });
   assert.equal(open.registry.status('a')?.readDeny, 'none');
+});
+
+test('a chat turn may read its own work directory, turn directory and attachments, and no other chat\'s', async () => {
+  const kit = await makeKit({ spawn: async () => okRun('s', 'ok') });
+  const turnDir = path.join(kit.config.turnsDir, 'turn-1');
+  const inbox = path.join(kit.config.inboxDir, 'oc_1');
+  await kit.runner.runChatTurn(turn('oc_1', { extraWritableDirs: [turnDir], scratchDir: turnDir, extraReadableDirs: [inbox] }));
+  const request = kit.adapters.a.requests[0];
+  for (const area of [kit.config.inboxDir, kit.config.turnsDir, kit.config.agentCwd]) assert.ok(request.deniedReadPaths.includes(area), area);
+  assert.deepEqual([...(request.allowedReadPaths ?? [])].sort(), [path.join(kit.config.agentCwd, 'oc_1'), turnDir, inbox].sort());
+});
+
+test('a one-off run may read its own work directory only', async () => {
+  const kit = await makeKit({ spawn: async () => okRun('s', 'ok') });
+  const cwd = path.join(kit.config.agentCwd, '_jobs', 'daily');
+  await kit.runner.runOnce({ agentId: 'a', prompt: 'p', sandbox: 'workspace-write', cwd });
+  const request = kit.adapters.a.requests[0];
+  for (const area of [kit.config.inboxDir, kit.config.turnsDir, kit.config.agentCwd]) assert.ok(request.deniedReadPaths.includes(area), area);
+  assert.deepEqual(request.allowedReadPaths, [cwd]);
+});
+
+test('a chat the owner pointed at the whole work directory root keeps it readable; attachments and turn directories of others stay denied', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'whole-root-'));
+  const kit = await makeKit({ spawn: async () => okRun('s', 'ok'), env: { LARK_AGENT_CWD: root }, chatDefaults: { oc_1: { cwd: root } } });
+  await kit.runner.runChatTurn(turn('oc_1'));
+  const request = kit.adapters.a.requests[0];
+  assert.equal(request.cwd, root);
+  assert.ok(request.deniedReadPaths.includes(kit.config.inboxDir));
+  assert.ok(request.deniedReadPaths.includes(kit.config.turnsDir));
+  assert.ok(!request.deniedReadPaths.includes(root));
+  assert.deepEqual(request.allowedReadPaths, []);
+});
+
+test('a work directory root that contains the home directory or the data directory is not treated as a chat area', () => {
+  const base = { home: '/data/connector', inboxDir: '/data/connector/inbox', turnsDir: '/data/connector/turns' };
+  assert.deepEqual(chatAreas({ ...base, agentCwd: '/data/connector/workdir' }, '/home/u'), ['/data/connector/inbox', '/data/connector/turns', '/data/connector/workdir']);
+  assert.deepEqual(chatAreas({ ...base, agentCwd: '/srv/work' }, '/home/u'), ['/data/connector/inbox', '/data/connector/turns', '/srv/work']);
+  for (const root of ['/home/u', '/home', '/', '/data', '/data/connector']) {
+    assert.deepEqual(chatAreas({ ...base, agentCwd: root }, '/home/u'), ['/data/connector/inbox', '/data/connector/turns'], root);
+  }
+});
+
+test('an agent that loads the user\'s own settings is not reported as kept from reading: those settings can widen what it reads', async () => {
+  const inheriting = await makeKit({ env: { LARK_AGENT_A_INHERIT_USER_CONFIG: 'true' }, spawn: async () => okRun('s', 'ok') });
+  assert.equal(inheriting.registry.status('a')?.readDeny, 'none');
+  assert.equal(inheriting.registry.status('b')?.readDeny, 'enforced');
 });

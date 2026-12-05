@@ -1,5 +1,7 @@
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import type { AppConfig } from '../config.js';
+import { chatDirName } from '../domain/chat-files.js';
 import { parseCommand } from '../domain/commands.js';
 import { sessionThreadId } from '../domain/session.js';
 import {
@@ -97,6 +99,13 @@ export function createInboundHandlers(deps: InboundDeps): {
 
   const readRules = (): Promise<string | null> => readOperatorRules(deps.config.agentRulesFile);
 
+  /** The chat's own attachment directory, once something has been stored in it. */
+  const chatInboxDirs = async (chatId: string): Promise<string[]> => {
+    const dir = path.join(deps.config.inboxDir, chatDirName(chatId));
+    const isDirectory = await fs.stat(dir).then((s) => s.isDirectory(), () => false);
+    return isDirectory ? [dir] : [];
+  };
+
   const runActions = async (channel: ActionChannel, message: LarkMessage, outcome: TurnOutcome): Promise<void> => {
     const { actions, rejected } = await readActions(channel);
     const problems = rejected.map((r) => r.reason);
@@ -109,6 +118,7 @@ export function createInboundHandlers(deps: InboundDeps): {
       senderId: message.senderId,
       cwd: outcome.cwd,
       currentImagePaths: imagePathsOf(message),
+      ownDirs: [outcome.cwd, channel.dir, ...await chatInboxDirs(message.chatId)],
     };
     for (const action of actions) {
       const handler = handlersByType.get(action.type);
@@ -172,7 +182,8 @@ export function createInboundHandlers(deps: InboundDeps): {
         channel = await createActionChannel(deps.config.turnsDir, deps.actionHandlers);
         const actionChannel = channel;
         const images = imagePathsOf(message);
-        const hasAttachments = images.length > 0 || (message.filePaths?.length ?? 0) > 0;
+        // Every turn, not only when this message has attachments: a file sent earlier stays readable.
+        const inboxDirs = await chatInboxDirs(message.chatId);
         progress.start();
         const outcome = await deps.runner.runChatTurn({
           chatId: message.chatId,
@@ -188,7 +199,7 @@ export function createInboundHandlers(deps: InboundDeps): {
           }),
           imagePaths: images,
           extraWritableDirs: [actionChannel.dir],
-          extraReadableDirs: hasAttachments ? [deps.config.inboxDir] : [],
+          extraReadableDirs: inboxDirs,
           visibility: deps.memory?.requiredVisibility(message) ?? null,
           env: actionChannel.env,
           scratchDir: actionChannel.dir,

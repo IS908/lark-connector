@@ -46,6 +46,8 @@ export interface ActionContext {
   currentImagePaths: string[];
   /** 'p2p' for a direct chat, 'group' otherwise. Absent when not known; treated as a group. */
   chatType?: string;
+  /** The turn's own directories: work directory, per-turn directory, the chat's attachments. Absent means only `cwd`. */
+  ownDirs?: string[];
 }
 
 export interface ActionResult {
@@ -182,7 +184,7 @@ export async function readActions(channel: ActionChannel): Promise<ReadActionsRe
 }
 
 /** Removes turn directories left behind by crashed or killed turns. Returns how many were removed. */
-export async function sweepStaleTurns(turnsDir: string, maxAgeMs: number = DEFAULT_STALE_TURN_MS): Promise<number> {
+export async function sweepStaleTurns(turnsDir: string, maxAgeMs: number = DEFAULT_STALE_TURN_MS, prefix: string = 'turn-'): Promise<number> {
   let names: string[];
   try {
     names = await fs.readdir(turnsDir);
@@ -191,7 +193,7 @@ export async function sweepStaleTurns(turnsDir: string, maxAgeMs: number = DEFAU
   }
   let removed = 0;
   for (const name of names) {
-    if (!name.startsWith('turn-')) continue;
+    if (!name.startsWith(prefix)) continue;
     const dir = path.join(turnsDir, name);
     try {
       const stat = await fs.stat(dir);

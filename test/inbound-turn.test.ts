@@ -4,7 +4,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { CommandHandler } from '../src/app/command-handler.js';
 import { createInboundHandlers, sessionThreadId } from '../src/app/handle-inbound-turn.js';
-import type { ActionHandler } from '../src/infra/actions/action-channel.js';
+import type { ActionContext, ActionHandler } from '../src/infra/actions/action-channel.js';
 import type { LarkMessage } from '../src/infra/lark/lark-message.js';
 import type { ReplyRequest } from '../src/infra/lark/reply-sender.js';
 import type { FakeAdapterOptions } from './helpers/fake-adapter.js';
@@ -230,7 +230,7 @@ test('the prompt carries rules on a new session only, attachments, and action in
   assert.match(first.prompt, /\/inbox\/a\.png/);
   assert.match(first.prompt, /\/inbox\/b\.pdf/);
   assert.match(first.prompt, /USAGE-LINE/);
-  assert.deepEqual(first.extraReadableDirs, [kit.config.inboxDir]);
+  assert.deepEqual(first.extraReadableDirs, [], 'this chat has no attachment directory yet');
   assert.deepEqual(second.extraReadableDirs, []);
   assert.equal(first.extraWritableDirs.length, 1);
   assert.ok(first.extraWritableDirs[0].startsWith(kit.config.turnsDir));
@@ -260,7 +260,10 @@ test('actions written by the agent run after the reply, with identity from the m
   assert.equal(sent[0].text, 'file is on its way');
   assert.deepEqual(handled, [{
     action: { type: 'send_message', message: { kind: 'file' } },
-    ctx: { chatId: 'oc_1', chatType: m.chatType, threadId: 'omt_t2', replyTo: m.messageId, senderId: 'ou_user', cwd: path.join(kit.config.agentCwd, 'oc_1'), currentImagePaths: ['/inbox/pic.png'] },
+    ctx: {
+      chatId: 'oc_1', chatType: m.chatType, threadId: 'omt_t2', replyTo: m.messageId, senderId: 'ou_user', cwd: path.join(kit.config.agentCwd, 'oc_1'),
+      currentImagePaths: ['/inbox/pic.png'], ownDirs: [path.join(kit.config.agentCwd, 'oc_1'), kit.adapters.a.requests[0].extraWritableDirs[0]],
+    },
   }]);
   assert.equal(sent.length, 1, 'a successful action adds no extra notice');
 });
@@ -356,4 +359,26 @@ test('every finished turn leaves one log line with agent, model, outcome and dur
   assert.match(line!, /new_session=true/);
   assert.match(line!, /ms=\d+/);
   assert.ok(!logs.some((l) => l.includes('secret')));
+});
+
+test('a chat reads its own attachment directory on every turn once it exists, never the whole inbox', async () => {
+  const handled: ActionContext[] = [];
+  const handler: ActionHandler = { type: 'send_message', usage: 'u', handle: async (_action, ctx) => { handled.push(ctx); return { ok: true, message: 'sent' }; } };
+  const { kit, message } = await setup(async (opts) => {
+    const env = opts.invocation.env;
+    fs.appendFileSync(env.LARK_ACTIONS_FILE, `${JSON.stringify({ version: 1, token: env.LARK_ACTIONS_TOKEN, type: 'lark_action_request', actions: [{ type: 'send_message', message: { kind: 'file' } }] })}\n`);
+    return okRun('sid', 'ok');
+  }, { actionHandlers: [handler] });
+  const own = path.join(kit.config.inboxDir, 'oc_1');
+  fs.mkdirSync(own, { recursive: true });
+  fs.mkdirSync(path.join(kit.config.inboxDir, 'oc_other'), { recursive: true });
+  await message(msg({ filePaths: [path.join(own, 'b.pdf')] }));
+  await message(msg());
+  const [first, second] = kit.adapters.a.requests;
+  assert.deepEqual(first.extraReadableDirs, [own]);
+  assert.deepEqual(second.extraReadableDirs, [own], 'a file sent earlier stays readable in a later turn');
+  assert.ok(first.deniedReadPaths.includes(kit.config.inboxDir));
+  assert.ok((first.allowedReadPaths ?? []).includes(own));
+  assert.ok(!(first.allowedReadPaths ?? []).some((p) => p.includes('oc_other')));
+  assert.deepEqual(handled[0].ownDirs, [path.join(kit.config.agentCwd, 'oc_1'), first.extraWritableDirs[0], own]);
 });

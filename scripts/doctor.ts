@@ -2,6 +2,7 @@
 // instance cannot work at all. It never prints credential values.
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { chatAreas } from '../src/app/agent-turn-runner.js';
 import type { AppConfig } from '../src/config.js';
 import type { AgentRegistry } from '../src/infra/agents/registry.js';
 
@@ -64,10 +65,13 @@ export async function runDoctor(deps: DoctorDeps): Promise<{ ok: boolean; lines:
     pass(`agent ${status.id} （${status.displayName}）${status.version ? ` ${status.version}` : ''} · 档位 ${status.sandbox}`);
     if (status.sandboxEnforcement === 'rules') warn(`agent ${status.id}：写入范围不是硬约束（该 agent 可以绕过自己的沙箱）`);
     if (!status.isolated) warn(`agent ${status.id}：继承用户全局配置（hooks、插件、MCP 会被加载）`);
-    if (status.readDeny === 'none') warn(`agent ${status.id}：读得到 connector 的凭据、名单、会话记录和记忆文件（这个 CLI 没有禁止读取的手段）`);
+    if (status.readDeny === 'none') warn(`agent ${status.id}：读得到 connector 的凭据、名单、会话记录和记忆文件，也读得到其他会话的附件和工作目录（这个 CLI 没有禁止读取的手段）`);
     if (status.sandbox === 'full-access') warn(`agent ${status.id}：档位为 full-access，可以读写本机任何文件并执行任何命令`);
   }
   if (!statuses.some((s) => s.available)) fail('没有任何可用的 agent', true);
+  if (!chatAreas(config).includes(config.agentCwd)) {
+    warn(`LARK_AGENT_CWD（${config.agentCwd}）包含用户主目录或数据目录，范围太大，无法整体禁止读取：各会话的工作目录可以互相读。请改成一个只给 connector 用的目录`);
+  }
 
   const defaultStatus = registry.status(config.defaultAgent);
   if (!defaultStatus) warn(`LARK_DEFAULT_AGENT 指向未知的 agent：${config.defaultAgent}`);

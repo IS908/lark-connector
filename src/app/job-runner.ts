@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { AppConfig } from '../config.js';
+import { chatDirName } from '../domain/chat-files.js';
 import type { AgentRegistry } from '../infra/agents/registry.js';
 import type { Job } from '../infra/jobs/job-contracts.js';
 import { mutateJob, readJob } from '../infra/jobs/job-store.js';
@@ -33,7 +35,7 @@ const SPAWN_RETRY_DELAYS_MS = [30_000, 60_000, 120_000];
 /** Subdirectory of the work directory root for job runs; chat directories are named after chat ids and cannot clash. */
 const JOBS_WORKDIR = '_jobs';
 
-function jobPrompt(job: Job, rules: string | null): string {
+function jobPrompt(job: Job, rules: string | null, chatDir: string | null): string {
   return [
     '[Scheduled task]',
     'You are running a scheduled task for a chat connector. Carry out the task described below and give the report as your final answer text.',
@@ -41,6 +43,8 @@ function jobPrompt(job: Job, rules: string | null): string {
     'Keep the report as short as the task allows. Markdown is supported.',
     // Same rules, same place as in a chat session: before anything a chat participant wrote.
     ...(rules?.trim() ? ['', '[Operator rules]', 'The operator of this machine requires every session to follow these rules:', rules.trim()] : []),
+    // A run starts in a directory of its own; what the chat's agent produced is somewhere else.
+    ...(chatDir ? ['', '[Chat files]', `The chat this task belongs to keeps its files in ${chatDir}. You can read them there; use absolute paths.`] : []),
     '',
     '[Task name]',
     untrustedDataBlock('scheduled-task-name', job.meta.name),
@@ -295,7 +299,10 @@ export class JobRunner {
 
     // `job` is the definition as it is now, not as it was when the run was queued.
     const agentId = job.meta.agent;
-    const prompt = jobPrompt(job, await this.loadRules());
+    // The task belongs to a chat, so its runs may read what that chat's agent left in the chat's work directory.
+    const chatDir = path.join(this.config.agentCwd, chatDirName(job.meta.origin_chat_id));
+    const chatDirs = await fs.stat(chatDir).then((s) => (s.isDirectory() ? [chatDir] : []), () => []);
+    const prompt = jobPrompt(job, await this.loadRules(), chatDirs[0] ?? null);
     let outcome: TurnOutcome;
     for (let attempt = 0; ; attempt++) {
       outcome = await this.runner.runOnce({
@@ -304,6 +311,7 @@ export class JobRunner {
         prompt,
         sandbox: this.registry.effectiveSandbox(agentId),
         cwd: path.join(this.config.agentCwd, JOBS_WORKDIR, job.meta.id),
+        extraReadableDirs: chatDirs,
       });
       // Only "the process never started" is retried: nothing can have happened yet.
       if (outcome.failure !== 'spawn' || attempt >= SPAWN_RETRY_DELAYS_MS.length || this.stopping) break;
