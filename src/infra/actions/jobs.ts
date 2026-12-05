@@ -18,6 +18,11 @@ export interface JobActionDeps {
   startRun(jobId: string): 'started' | 'already-running';
   /** True for the person who operates this instance: they can see and manage every job, so a job never outlives everyone who could stop it. */
   isOwner?(senderId: string): boolean;
+  /**
+   * Removes what the runs of a task left in its work directory. A task's id comes from its name, so without this
+   * a new task with the name of a deleted one would start among the old one's files.
+   */
+  clearWorkDir?(jobId: string): Promise<void>;
 }
 
 const reference = { job_id: z.string().min(1).optional(), name: z.string().min(1).optional() };
@@ -148,7 +153,9 @@ export function jobActionHandlers(deps: JobActionDeps): ActionHandler[] {
       ? await createJob(input)
       : await upsertJob({ ...input, ...(action.status ? { status: action.status } : {}) });
     if (!result.ok) return refusal(result);
-    const verb = 'created' in result && !result.created ? '已更新' : '已创建';
+    const replaced = 'created' in result && !result.created;
+    if (!replaced) await deps.clearWorkDir?.(result.job.meta.id);
+    const verb = replaced ? '已更新' : '已创建';
     const by = result.job.meta.type === 'prompt' ? `由 ${result.job.meta.agent}${result.job.meta.model ? ` · ${result.job.meta.model}` : ''} 执行，` : '';
     return done(`${action.type} ${result.job.meta.id}`, `${verb}定时任务 ${line(result.job)}\n${by}结果发到本会话。`);
   }
@@ -213,6 +220,7 @@ export function jobActionHandlers(deps: JobActionDeps): ActionHandler[] {
       if ('refused' in target) return target.refused;
       const result = await deleteJob({ caller: target.job.meta.created_by, reference: { jobId: target.job.meta.id } });
       if (!result.ok) return refusal(result);
+      await deps.clearWorkDir?.(result.jobId);
       return done(`delete_job ${result.jobId}`, `已删除定时任务「${target.job.meta.name}」（${result.jobId}）。`);
     },
   };

@@ -1,11 +1,12 @@
 // Jobs through the real channel: an agent's action creates a job, the scheduler runs it, the report reaches the chat.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
 import { beforeEach, test } from 'node:test';
 import type { NormalizedMessage } from '@larksuite/channel';
 import { createApp, type App } from '../../src/bootstrap/app.js';
 import { appConfig } from '../../src/config.js';
-import { listAllJobs, mutateJob, readJob } from '../../src/infra/jobs/job-store.js';
+import { jobIdForName, listAllJobs, mutateJob, readJob } from '../../src/infra/jobs/job-store.js';
 import { fakeAdapter } from '../helpers/fake-adapter.js';
 import { okRun, type SpawnFn } from '../helpers/runner-kit.js';
 import { until } from './kit.js';
@@ -90,4 +91,26 @@ test('with scheduling turned off there are no job actions and no scheduler', asy
   await until(() => sent.some((s) => s.content.includes('附加动作没有执行')), 'the action is refused');
   assert.doesNotMatch(a.requests[0].prompt, /create_job/);
   assert.equal((await listAllJobs()).length, 0);
+});
+
+test('a task created with the name of a deleted one does not find the old one\'s files, and deleting a task removes its directory', async () => {
+  const id = jobIdForName('Reused name');
+  const dir = path.join(appConfig.agentCwd, '_jobs', id);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'left-by-the-old-task.txt'), 'private');
+  let n = 0;
+  const { app, sent } = await makeApp(async (opts) => {
+    n++;
+    if (n === 1) writeActions(opts.invocation.env, [{ type: 'create_job', name: 'Reused name', job_type: 'prompt', schedule: 'daily at 09:00', prompt: 'Report.' }]);
+    if (n === 2) writeActions(opts.invocation.env, [{ type: 'delete_job', job_id: id }]);
+    return okRun('sid-chat', 'done');
+  });
+  await app.channel.handleSdkMessageEvent(dm('create it'));
+  await until(() => sent.some((s) => s.content.includes('已创建定时任务')), 'created');
+  assert.equal(fs.existsSync(path.join(dir, 'left-by-the-old-task.txt')), false);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'state.txt'), 'from a run');
+  await app.channel.handleSdkMessageEvent(dm('delete it'));
+  await until(() => sent.some((s) => s.content.includes('已删除定时任务')), 'deleted');
+  assert.equal(fs.existsSync(dir), false);
 });

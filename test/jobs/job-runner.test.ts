@@ -190,3 +190,22 @@ test('a run can read the work directory of the chat the task belongs to, and is 
   assert.doesNotMatch(second.prompt, /\[Chat files\]/);
   assert.ok(!(second.allowedReadPaths ?? []).some((p) => p.includes('oc_with_files')), 'another chat\'s directory is never added');
 });
+
+test('clearing a task\'s work directory removes what its runs left there and nothing else', async () => {
+  const { kit, jobRunner } = await jobKit(async (opts) => { fs.writeFileSync(path.join(opts.cwd, 'state.txt'), 'from an earlier run'); return okRun('sid', 'report'); });
+  const job = await seedJob();
+  const other = await seedJob();
+  await jobRunner.run(job.meta.id, 'manual');
+  await jobRunner.run(other.meta.id, 'manual');
+  const dir = (id: string): string => path.join(kit.config.agentCwd, '_jobs', id);
+  const chatDir = path.join(kit.config.agentCwd, 'oc_some_chat');
+  fs.mkdirSync(chatDir, { recursive: true });
+  assert.equal(fs.existsSync(path.join(dir(job.meta.id), 'state.txt')), true);
+  await jobRunner.clearWorkDir(job.meta.id);
+  assert.equal(fs.existsSync(dir(job.meta.id)), false);
+  assert.equal(fs.existsSync(path.join(dir(other.meta.id), 'state.txt')), true, 'another task is untouched');
+  for (const bad of ['../oc_some_chat', '..', '', 'a/b', '.']) await jobRunner.clearWorkDir(bad);
+  assert.equal(fs.existsSync(chatDir), true, 'an id that is not a task id removes nothing');
+  assert.equal(fs.existsSync(dir(other.meta.id)), true);
+  await jobRunner.clearWorkDir('never-ran');
+});

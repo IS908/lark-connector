@@ -5,7 +5,7 @@ import type { AppConfig } from '../config.js';
 import { chatDirName } from '../domain/chat-files.js';
 import type { AgentRegistry } from '../infra/agents/registry.js';
 import type { Job } from '../infra/jobs/job-contracts.js';
-import { mutateJob, readJob } from '../infra/jobs/job-store.js';
+import { isValidJobId, mutateJob, readJob } from '../infra/jobs/job-store.js';
 import type { AgentTurnRunner, TurnOutcome } from './agent-turn-runner.js';
 import { untrustedDataBlock } from './prompt-builder.js';
 
@@ -123,6 +123,17 @@ export class JobRunner {
 
   isRunning(jobId: string): boolean {
     return this.running.has(jobId);
+  }
+
+  /**
+   * Removes what a task's runs left in its work directory. Called when a task is created and when it is deleted:
+   * a task's id comes from its name, so a new task must not start among the files of an earlier one.
+   * Anything that is not a task id is ignored.
+   */
+  async clearWorkDir(jobId: string): Promise<void> {
+    if (!isValidJobId(jobId)) return;
+    const dir = path.join(this.config.agentCwd, JOBS_WORKDIR, jobId);
+    await fs.rm(dir, { recursive: true, force: true }).catch((err) => this.log(`[jobs] could not clear the work directory of ${jobId}: ${err instanceof Error ? err.message : String(err)}`));
   }
 
   /** The process is shutting down: start nothing new. What is waiting stays `queued` for the next start. */

@@ -134,6 +134,7 @@ export async function createApp(opts: AppOptions): Promise<App> {
         },
         isUsableAgent: (id) => registry.status(id)?.available === true,
         isOwner: (senderId) => Boolean(config.ownerOpenId) && senderId === config.ownerOpenId,
+        clearWorkDir: (jobId) => jobs!.runner.clearWorkDir(jobId),
         startRun: (jobId) => {
           if (jobs!.runner.isRunning(jobId)) return 'already-running';
           void jobs!.runner.run(jobId, 'manual');

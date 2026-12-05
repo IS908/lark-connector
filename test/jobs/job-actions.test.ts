@@ -11,7 +11,9 @@ beforeEach(() => { fs.rmSync(appConfig.jobsDir, { recursive: true, force: true }
 
 function setup(over: { target?: { agentId: string; modelName: string | null }; running?: string[] } = {}) {
   const started: string[] = [];
+  const cleared: string[] = [];
   const handlers = jobActionHandlers({
+    clearWorkDir: async (jobId) => { cleared.push(jobId); },
     currentTarget: async () => over.target ?? { agentId: 'a', modelName: null },
     isUsableAgent: (id) => id === 'a' || id === 'b',
     startRun: (jobId) => { if (over.running?.includes(jobId)) return 'already-running'; started.push(jobId); return 'started'; },
@@ -21,7 +23,7 @@ function setup(over: { target?: { agentId: string; modelName: string | null }; r
     assert.ok(handler, `handler for ${String(action.type)}`);
     return handler.handle(action as never, { chatId: 'oc_dm_alice', chatType: 'p2p', replyTo: 'om_1', senderId: 'ou_alice', cwd: '/tmp', currentImagePaths: [], ...ctx });
   };
-  return { handlers, act, started };
+  return { handlers, act, started, cleared };
 }
 const group = (senderId: string): Partial<ActionContext> => ({ chatId: 'oc_team', chatType: 'group', senderId });
 const create = { type: 'create_job', name: 'Daily digest', job_type: 'prompt', schedule: 'daily at 09:00', prompt: 'Summarise open issues.' };
@@ -132,4 +134,19 @@ test('upsert_job creates the job the first time and changes the same job the sec
   assert.equal(jobs.length, 1);
   assert.deepEqual([jobs[0].meta.content, jobs[0].meta.status, jobs[0].meta.type], ['Stand-up now.', 'paused', 'message']);
   assert.equal((await act({ ...upsert, content: 'hijacked' }, group('ou_bob'))).ok, false, 'another member cannot overwrite it');
+});
+
+test('a new task starts with an empty work directory and a deleted task leaves none behind; replacing one\'s own task keeps its files', async () => {
+  const { act, cleared } = setup();
+  assert.equal((await act(create)).ok, true);
+  const [job] = await listAllJobs();
+  assert.deepEqual(cleared, [job.meta.id], 'cleared when created: files of an earlier task with the same name are gone');
+  assert.equal((await act({ ...create, type: 'upsert_job', schedule: 'every 2h' })).ok, true);
+  assert.deepEqual(cleared, [job.meta.id], 'not cleared when the sender replaces their own task');
+  assert.equal((await act({ ...create, type: 'upsert_job', name: 'Another one' })).ok, true);
+  assert.equal(cleared.length, 2, 'cleared when upsert creates a new task');
+  assert.equal((await act({ type: 'delete_job', job_id: job.meta.id }, { senderId: 'ou_mallory' })).ok, false);
+  assert.equal(cleared.length, 2, 'a refused deletion clears nothing');
+  assert.equal((await act({ type: 'delete_job', job_id: job.meta.id })).ok, true);
+  assert.deepEqual(cleared.slice(2), [job.meta.id]);
 });
