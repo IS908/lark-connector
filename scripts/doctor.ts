@@ -58,6 +58,10 @@ export async function runDoctor(deps: DoctorDeps): Promise<{ ok: boolean; lines:
 
   const statuses = registry.statuses();
   for (const status of statuses) {
+    if (!registry.settings(status.id).enabled) {
+      lines.push(`OFF   agent ${status.id}（${status.displayName}）：已在配置里关闭`);
+      continue;
+    }
     if (!status.available) {
       fail(`agent ${status.id}（${status.displayName}）不可用：${status.reason ?? '原因未知'}`, false);
       continue;

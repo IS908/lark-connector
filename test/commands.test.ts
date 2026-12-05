@@ -220,7 +220,11 @@ test('/access rejects malformed input and an unset owner', async () => {
   }
   assert.equal(access.calls.length, 0);
   const noOwner = await setup(async () => okRun('s', 'x'), { LARK_OWNER_OPEN_ID: '' });
-  assert.match((await noOwner.run('/access', 'ou_anyone')).reply, /LARK_OWNER_OPEN_ID/);
+  const unconfigured = (await noOwner.run('/access', 'ou_anyone')).reply;
+  assert.match(unconfigured, /LARK_OWNER_OPEN_ID/);
+  assert.match(unconfigured, /你的 open_id 是 ou_anyone/, 'tells the sender their own open_id, which is what the setting needs');
+  // An id of another kind is not an open_id and would not work as the setting: it is not offered as one.
+  assert.doesNotMatch((await noOwner.run('/access', 'on_union_id_1')).reply, /open_id 是/);
 });
 
 test('/help lists every command; invalid input explains itself', async () => {

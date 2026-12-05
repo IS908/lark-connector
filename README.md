@@ -30,13 +30,36 @@ Claude Code（`claude`）、Codex（`codex`）、Antigravity（`agy`）。新增
 
 ```bash
 git clone <本仓库> && cd lark-connector
-npm install
-mkdir -p ~/.lark-connector && chmod 700 ~/.lark-connector
-cp .env.example ~/.lark-connector/.env && chmod 600 ~/.lark-connector/.env
+bash install.sh
 ```
 
-编辑 `~/.lark-connector/.env`，至少填三项：`LARK_APP_ID`、`LARK_APP_SECRET`、`LARK_OWNER_OPEN_ID`（你自己在这个应用下的 open_id）。
-全部配置项见 [`docs/configuration.md`](docs/configuration.md)。
+`install.sh` 会装依赖（只装在项目目录里），然后逐项问你并写好配置：
+
+- 数据目录（默认 `~/.lark-connector`）
+- 飞书应用的 App ID 和 App Secret（Secret 输入时不显示，也不会打印出来）
+- owner 的 open_id（可以先留空，见下）
+- 启用哪些 agent：本机没装的自动关闭，装了的逐个问；多于一个时再问默认用哪个
+- 权限档位
+- 是否把你自己加入允许名单（填了 owner、并且还没有名单文件时才问）
+
+它先问完再写：新配置先在临时文件里备好，最后一步才替换，中途 Ctrl-C 或出错都保持原样。已有配置时在原文件上改、改前备份，没问到的配置项原样保留，所以可以反复运行。
+最后自动跑一次 `npm run doctor`。**connector 正在运行时改了配置，要重启才生效。**
+
+不知道自己的 open_id 时先留空：启动后给机器人发 `/access`，它会回复你的 open_id；再运行一次 `bash install.sh` 填上并加入允许名单，然后重启 connector。
+在这之前名单是空的，任何能找到机器人的人都可以对话，所以这一步尽快做完。
+
+不想交互时用 `--yes`，值从环境变量取（没给的沿用已有配置）。Secret 不要直接写在命令行里，那样会留在 shell 历史里：
+
+```bash
+read -rs LARK_APP_SECRET && export LARK_APP_SECRET     # 输入不显示
+LARK_APP_ID=cli_xxx LARK_OWNER_OPEN_ID=ou_xxx bash install.sh --yes
+unset LARK_APP_SECRET
+```
+
+其他参数见 `bash install.sh --help`。
+
+也可以手动配置：`npm install`，建好数据目录（权限 700），把 `.env.example` 复制成 `<数据目录>/.env`（权限 600），
+至少填 `LARK_APP_ID`、`LARK_APP_SECRET`、`LARK_OWNER_OPEN_ID`。全部配置项见 [`docs/configuration.md`](docs/configuration.md)。
 
 **3. 检查。**
 
@@ -55,7 +78,7 @@ tmux new-session -d -s lark-connector 'bash scripts/start.sh'   # 或者常驻
 看到 `connected to Feishu; waiting for messages` 就可以在飞书里给机器人发消息了。
 
 **5. 配允许名单。** 名单为空时，任何能找到机器人的人都可以对话，而 agent 以你的身份在本机运行。
-启动后先在飞书里给机器人发 `/access add user <你的 open_id>`，之后只有名单里的人和群能用。
+`install.sh` 里选了「把自己加入允许名单」的话这一步已经做完。否则启动后先在飞书里给机器人发 `/access add user <你的 open_id>`，之后只有名单里的人和群能用。
 
 其他：
 

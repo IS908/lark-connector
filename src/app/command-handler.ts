@@ -335,7 +335,11 @@ export class CommandHandler {
   }
 
   private async handleAccess(args: string[], ctx: CommandContext): Promise<string> {
-    if (!this.config.ownerOpenId) return '还没有配置 owner。请先在配置里设置 LARK_OWNER_OPEN_ID，/access 才能使用。';
+    // The sender's own id is what the setting needs, and nothing else tells them what it is.
+    if (!this.config.ownerOpenId) {
+      const own = ctx.senderId.startsWith('ou_') ? `你的 open_id 是 ${ctx.senderId}。` : '';
+      return `还没有配置 owner。请先在配置里设置 LARK_OWNER_OPEN_ID，/access 才能使用。${own}`;
+    }
     if (ctx.senderId !== this.config.ownerOpenId) return '只有 owner 可以使用 /access。';
 
     if (args.length === 0 || (args.length === 1 && args[0] === 'list')) return this.renderAccess(this.access.snapshot());

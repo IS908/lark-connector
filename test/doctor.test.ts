@@ -123,3 +123,10 @@ test('a work directory root too broad to wall chats off from each other is flagg
   assert.equal(broad.ok, true);
   assert.ok(!has((await doctor({ lists: { users: ['ou_1'] } })).lines, /LARK_AGENT_CWD.*互相读/));
 });
+
+test('an agent switched off in the configuration is listed as off, not as a failure', async () => {
+  const { ok, lines } = await doctor({ lists: { users: ['ou_1'] }, agents: { a: {}, b: {} }, env: { LARK_AGENT_B_ENABLED: 'false' } });
+  assert.equal(ok, true);
+  assert.ok(has(lines, /^OFF\s+agent b/));
+  assert.ok(!has(lines, /FAIL.*agent b/));
+});
