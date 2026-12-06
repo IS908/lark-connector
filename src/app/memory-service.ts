@@ -148,10 +148,11 @@ export class MemoryService {
     }
   }
 
+  /** `threadId` is the conversation's thread as `sessionThreadId` gives it, not the raw thread of a message. */
   recordBotReply(chatId: string, threadId: string | undefined, text: string): void {
     if (!this.enabled || !text.trim()) return;
     const now = Date.now();
-    const scoped = sessionThreadId({ threadId });
+    const scoped = threadId;
     this.buffer.record(chatId, {
       role: 'assistant',
       senderId: 'bot',
@@ -240,7 +241,7 @@ export class MemoryService {
   /** Whether anything is waiting to be archived for this conversation. */
   hasBuffered(chatId: string, threadId?: string): boolean {
     if (!this.enabled) return false;
-    const scoped = sessionThreadId({ threadId });
+    const scoped = threadId;
     return this.buffer.getMessages(chatId).some((m) => !scoped || m.threadId === scoped);
   }
 
@@ -272,7 +273,7 @@ export class MemoryService {
 
   /** Forgets what was already sent to the agent for this conversation, so the next turn gets memory in full. */
   resetInjection(chatId: string, threadId?: string): void {
-    this.deduper.invalidate(createMemoryDedupScopeKey(chatId, sessionThreadId({ threadId })));
+    this.deduper.invalidate(createMemoryDedupScopeKey(chatId, threadId));
   }
 
   /**

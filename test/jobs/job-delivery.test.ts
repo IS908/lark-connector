@@ -86,3 +86,9 @@ test('a report carries its run id as the idempotency key, so a repeated send of 
   await delivery.deliver(job, { type: 'job_result', text: 'x' });
   assert.equal(sent[0].idempotencyKey, `job:${job.meta.id}:run-123`);
 });
+
+test('a sent report says which messages it became', async () => {
+  const { delivery } = setup([{ sentCount: 2, messageIds: ['om_a', 'om_b'] }]);
+  const job = await seedJob();
+  assert.deepEqual(await delivery.deliver(job, { type: 'job_result', text: 'long report' }), { status: 'sent', messageIds: ['om_a', 'om_b'] });
+});

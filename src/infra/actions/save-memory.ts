@@ -37,7 +37,7 @@ export function saveMemoryHandler(deps: { store: MemoryStore }): ActionHandler {
           await deps.store.saveProfile(ctx.senderId, action.content, action.tier ?? 'private', action.mode ?? 'append');
           return { ok: true, message: `Saved to the ${action.tier ?? 'private'} profile.` };
         }
-        const threadId = sessionThreadId({ threadId: ctx.threadId });
+        const threadId = sessionThreadId(ctx);
         if (action.memory_type === 'thread') {
           if (!threadId) return fail('This conversation is not in a topic thread; use "memory_type":"chat" instead.');
           await deps.store.saveEpisode('thread', action.content, { chatId: ctx.chatId, threadId, userId: ctx.senderId });

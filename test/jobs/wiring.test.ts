@@ -114,3 +114,107 @@ test('a task created with the name of a deleted one does not find the old one\'s
   await until(() => sent.some((s) => s.content.includes('已删除定时任务')), 'deleted');
   assert.equal(fs.existsSync(dir), false);
 });
+
+test('replying under a report continues that run with the task\'s agent; other messages and other runs are not affected', async () => {
+  let run = 0;
+  const { app, a, b, sent } = await makeApp(async (opts) => {
+    if (opts.invocation.command === 'fake-a') {
+      if (a.requests.length === 1) writeActions(opts.invocation.env, [{ type: 'create_job', name: 'Morning digest', job_type: 'prompt', schedule: 'daily at 09:00', prompt: 'Summarise what changed.', agent: 'b' }]);
+      return okRun('sid-chat', 'chat answer');
+    }
+    const resumed = b.requests.at(-1)?.resumeSessionId;
+    return resumed ? okRun(resumed, `follow-up answer in ${resumed}`) : okRun(`sid-run-${++run}`, `Report of run ${run}.`);
+  });
+  await app.channel.handleSdkMessageEvent(dm('every morning at 9, tell me what changed'));
+  await until(async () => (await listAllJobs()).length === 1, 'job file written');
+  const [job] = await listAllJobs();
+  const runNow = async () => {
+    await mutateJob(job.meta.id, (j) => { j.runtime.next_run_at = new Date(Date.now() - 60_000).toISOString(); });
+    await app.jobs!.scheduler.tick();
+    await app.jobs!.scheduler.settled();
+  };
+  const reportId = (text: string) => `om_c_${sent.findIndex((s) => s.content.includes(text)) + 1}`;
+
+  await runNow();
+  await runNow();
+  const first = reportId('Report of run 1.');
+  const second = reportId('Report of run 2.');
+
+  const reply = (content: string, to: string, parent = to) => ({ ...dm(content), replyToMessageId: parent, rootId: to }) as unknown as NormalizedMessage;
+  await app.channel.handleSdkMessageEvent(reply('why?', first));
+  await until(() => sent.some((s) => s.content.includes('follow-up answer in sid-run-1')), 'answer under the first report');
+  const firstReply = b.requests.at(-1)!;
+  assert.deepEqual([firstReply.resumeSessionId, firstReply.cwd], ['sid-run-1', path.join(appConfig.agentCwd, '_jobs', job.meta.id)]);
+  assert.match(firstReply.prompt, /\[Scheduled task follow-up\]/);
+
+  // Deeper in the same chain: a reply to the answer, whose root is still the report.
+  await app.channel.handleSdkMessageEvent(reply('and then?', first, 'om_r_some_answer'));
+  await until(() => b.requests.filter((r) => r.resumeSessionId === 'sid-run-1').length === 2, 'second reply in the same conversation');
+  assert.doesNotMatch(b.requests.at(-1)!.prompt, /\[Scheduled task follow-up\]/, 'said once');
+
+  await app.channel.handleSdkMessageEvent(reply('what about this one?', second));
+  await until(() => b.requests.at(-1)?.resumeSessionId === 'sid-run-2', 'the other run has its own conversation');
+
+  const before = a.requests.length;
+  await app.channel.handleSdkMessageEvent(dm('an ordinary message'));
+  await until(() => a.requests.length === before + 1, 'the chat\'s own agent answers');
+  assert.equal(a.requests.at(-1)!.resumeSessionId, 'sid-chat');
+
+  await runNow();
+  assert.equal(b.requests.at(-1)!.resumeSessionId, null, 'the next run starts from nothing');
+  assert.match(b.requests.at(-1)!.prompt, /\[Scheduled task\]/);
+});
+
+/** One task created by the agent in the chat, already run once; returns what a test needs to reply under its report. */
+async function appWithReport(over: { chatId?: string; chatType?: 'p2p' | 'group' } = {}) {
+  const chatId = over.chatId ?? 'oc_jobs_dm';
+  const kit = await makeApp(async (opts) => {
+    const prompt = String(opts.invocation.stdin ?? '');
+    if (opts.invocation.command === 'fake-a') {
+      if (/please create/.test(prompt)) writeActions(opts.invocation.env, [{ type: 'create_job', name: 'Morning digest', job_type: 'prompt', schedule: 'daily at 09:00', prompt: 'Summarise what changed.', agent: 'b' }]);
+      if (/please delete/.test(prompt)) writeActions(opts.invocation.env, [{ type: 'delete_job', name: 'Morning digest' }]);
+      return okRun('sid-chat', 'chat answer');
+    }
+    return /\[Scheduled task\]/.test(prompt) ? okRun('sid-run', 'The report.') : okRun('sid-run', 'follow-up answer');
+  });
+  const { app, sent } = kit;
+  await app.channel.handleSdkMessageEvent(dm('please create', chatId));
+  await until(async () => (await listAllJobs()).length === 1, 'job file written');
+  const [job] = await listAllJobs();
+  await mutateJob(job.meta.id, (j) => { j.runtime.next_run_at = new Date(Date.now() - 60_000).toISOString(); });
+  await app.jobs!.scheduler.tick();
+  await app.jobs!.scheduler.settled();
+  const reportId = `om_c_${sent.findIndex((s) => s.content.includes('The report.')) + 1}`;
+  const reply = (content: string) => ({ ...dm(content, chatId), replyToMessageId: reportId, rootId: reportId }) as unknown as NormalizedMessage;
+  return { ...kit, job, reportId, reply, chatId };
+}
+
+test('deleting a task ends the conversations under its reports: a later task of the same name is not reachable through them', async () => {
+  const { app, a, b, sent, job, reportId, reply } = await appWithReport();
+  assert.ok(await app.sessions.get(`chat:oc_jobs_dm:thread:${reportId}`));
+  await app.channel.handleSdkMessageEvent(dm('please delete'));
+  await until(async () => (await listAllJobs()).length === 0, 'job deleted');
+  await until(async () => (await app.sessions.get(`chat:oc_jobs_dm:thread:${reportId}`)) === null, 'the report conversation is gone with the task');
+
+  const [beforeA, beforeB] = [a.requests.length, b.requests.length];
+  await app.channel.handleSdkMessageEvent(reply('why?'));
+  await until(() => a.requests.length === beforeA + 1, 'an ordinary reply, answered by the chat\'s own agent');
+  assert.equal(b.requests.length, beforeB);
+  assert.notEqual(a.requests.at(-1)!.cwd, path.join(appConfig.agentCwd, '_jobs', job.meta.id));
+  assert.equal(fs.existsSync(path.join(appConfig.agentCwd, '_jobs', job.meta.id)), false, 'the task directory is not brought back');
+  assert.ok(sent.length > 0);
+});
+
+test('an emoji on a report, or on an answer under it, belongs to that report\'s conversation', async () => {
+  const { app, a, b, sent, reportId, reply } = await appWithReport();
+  await app.channel.handleSdkMessageEvent(reply('why?'));
+  await until(() => sent.some((s) => s.content.includes('follow-up answer')), 'follow-up answered');
+  const answerId = `om_r_${sent.findIndex((s) => s.content.includes('follow-up answer')) + 1}`;
+  for (const messageId of [answerId, reportId]) {
+    const [beforeA, beforeB] = [a.requests.length, b.requests.length];
+    await app.channel.handleSdkReactionEvent({ action: 'added', messageId, emojiType: 'THUMBSUP', operator: { openId: 'ou_jobs_user' } } as any);
+    await until(() => a.requests.length + b.requests.length === beforeA + beforeB + 1, 'reaction turn ran');
+    assert.equal(a.requests.length, beforeA, `reaction on ${messageId === reportId ? 'the report' : 'the answer'} must not go to the chat's own agent`);
+    assert.equal(b.requests.at(-1)!.resumeSessionId, 'sid-run');
+  }
+});

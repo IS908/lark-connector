@@ -38,6 +38,8 @@ export interface TurnOutcome {
   /** Permission tier the turn ran at. */
   sandbox: SandboxLevel;
   durationMs: number;
+  /** The agent's own session id for this run, when it reported one. Only `runOnce` fills this in. */
+  sessionId?: string | null;
 }
 
 /** What the prompt builder needs to know about the turn it is building for. */
@@ -49,6 +51,12 @@ export interface PromptContext {
   injectRules: boolean;
   imageInput: AgentCapabilities['imageInput'];
   sandbox: SandboxLevel;
+  /**
+   * Present when the agent has to be told that this conversation hangs under a scheduled task's report:
+   * on the first reply that continues the run's own session (`continuesRun`), and whenever such a
+   * conversation has to start a new session instead.
+   */
+  job?: { name: string; continuesRun: boolean };
 }
 
 export interface ChatTurnInput {
@@ -142,10 +150,11 @@ export function resolveTarget(
   record: SessionRecord | null, chatDefault: ChatDefault | undefined, config: Pick<AppConfig, 'defaultAgent' | 'agentCwd'>, registry: AgentRegistry,
 ): TurnTarget {
   const agentId = resolveAgent(record, chatDefault, config.defaultAgent);
-  const chatModel = (chatDefault?.agent ?? config.defaultAgent) === agentId ? chatDefault?.model : undefined;
+  // A conversation under a task report keeps the task's model; the chat's default model is not the task's.
+  const chatModel = !record?.job && (chatDefault?.agent ?? config.defaultAgent) === agentId ? chatDefault?.model : undefined;
   const modelName = record?.models[agentId] ?? chatModel ?? null;
   const defaultCwd = record ? path.join(config.agentCwd, chatDirName(record.chatId)) : config.agentCwd;
-  return { agentId, cwd: resolveCwd(chatDefault, defaultCwd), modelName, model: registry.resolveModel(agentId, modelName) };
+  return { agentId, cwd: resolveCwd(chatDefault, defaultCwd, record), modelName, model: registry.resolveModel(agentId, modelName) };
 }
 
 class AbortedWhileWaiting extends Error {}
@@ -317,28 +326,48 @@ export class AgentTurnRunner {
       const bound = record.memoryVisibility;
       // Decided here, in the session's own queue: a turn never resumes a session that was given
       // someone else's private lines, however the two messages were interleaved on the way in.
-      const visibilityMatches = !required || (bound?.policy === required.policy && bound?.senderId === required.senderId);
+      // The session a scheduled run left behind was given nobody's private lines, so the first person
+      // to reply under its report may continue it; from then on it is bound like any other.
+      const untouchedRun = !bound && Boolean(record.job) && !record.job?.continued;
+      const firstReplyUnderReport = untouchedRun && required !== null;
+      const visibilityMatches = !required || untouchedRun || (bound?.policy === required.policy && bound?.senderId === required.senderId);
       const resumeId = visibilityMatches ? resumableSessionId(record, target.agentId, target.cwd) : null;
       const handoff = record.pendingHandoff ? { from: record.pendingHandoff.from, summary: record.pendingHandoff.summary } : undefined;
 
       const scratchDir = input.scratchDir ?? target.cwd;
       const writableDirs = withActions ? input.extraWritableDirs : [];
-      const readLimits = this.readLimits([target.cwd, scratchDir, ...writableDirs, ...input.extraReadableDirs]);
+      // A conversation under a task report works in the task's directory; like the run, it may read the chat's files.
+      const readableDirs = [...input.extraReadableDirs, ...(record.workdir ? await this.existingChatDir(input.chatId, target.cwd) : [])];
+      const readLimits = this.readLimits([target.cwd, scratchDir, ...writableDirs, ...readableDirs]);
+      const jobNote = (resumeSessionId: string | null): PromptContext['job'] => {
+        if (!record.job) return undefined;
+        if (resumeSessionId === null) return { name: record.job.name, continuesRun: false };
+        return record.job.continued ? undefined : { name: record.job.name, continuesRun: true };
+      };
 
       const attempt = (resumeSessionId: string | null): Promise<Attempt> => {
         const prompt = input.buildPrompt({
           newSession: resumeSessionId === null, agentDisplayName: adapter.displayName, handoff, injectRules: resumeSessionId === null,
           imageInput: adapter.capabilities.imageInput, sandbox,
+          ...(jobNote(resumeSessionId) ? { job: jobNote(resumeSessionId) } : {}),
         });
         return this.execute(adapter, {
           prompt, cwd: target.cwd, resumeSessionId, model: target.model, sandbox,
           imagePaths: adapter.capabilities.imageInput === 'flag' ? input.imagePaths : [],
-          extraWritableDirs: writableDirs, extraReadableDirs: input.extraReadableDirs,
+          extraWritableDirs: writableDirs, extraReadableDirs: readableDirs,
           inheritUserConfig: this.registry.settings(adapter.id).inheritUserConfig,
           scratchDir, command: this.registry.settings(adapter.id).command,
           env: buildChildEnv(this.env, withActions ? input.env : {}), ...readLimits,
         }, { timeoutMs: this.config.agentTimeoutMs, signal: controller.signal, onEvent: input.onEvent, started });
       };
+
+      if (firstReplyUnderReport && resumeId !== null) {
+        // Recorded before the agent starts: even a reply that is cut short may leave this person's
+        // private lines in the run's session, and nobody else may continue it after that.
+        // Whether the agent was told that the task is over is tracked apart from this (`job.continued`):
+        // a reply that never reached the agent has told it nothing.
+        await this.sessions.update(key, input.chatId, input.threadId, (current) => ({ ...current, memoryVisibility: required }));
+      }
 
       let result = await attempt(resumeId);
       let contextReset = false;
@@ -364,6 +393,7 @@ export class AgentTurnRunner {
             cwd: target.cwd,
             rulesInjected: finished ? true : current.rulesInjected,
             ...(required ? { memoryVisibility: required } : {}),
+            ...(current.job ? { job: { ...current.job, continued: true } } : {}),
           };
         });
       }
@@ -396,14 +426,14 @@ export class AgentTurnRunner {
     this.active.add(controller);
     if (input.sessionKey) this.running.set(input.sessionKey, controller);
     try {
-      const { outcome } = await this.execute(adapter, {
+      const { outcome, sessionId } = await this.execute(adapter, {
         prompt: input.prompt, cwd: input.cwd, resumeSessionId: input.resumeSessionId ?? null, model, sandbox: input.sandbox,
         imagePaths: [], extraWritableDirs: [], extraReadableDirs: input.extraReadableDirs ?? [],
         inheritUserConfig: this.registry.settings(adapter.id).inheritUserConfig,
         scratchDir: input.cwd, command: this.registry.settings(adapter.id).command, env: buildChildEnv(this.env, {}),
         ...this.readLimits([input.cwd, ...(input.extraReadableDirs ?? [])]),
       }, { timeoutMs: input.timeoutMs ?? this.config.agentTimeoutMs, signal: controller.signal, started });
-      return { ...outcome, durationMs: Date.now() - started };
+      return { ...outcome, sessionId, durationMs: Date.now() - started };
     } finally {
       input.signal?.removeEventListener('abort', forwardAbort);
       this.active.delete(controller);
@@ -416,6 +446,13 @@ export class AgentTurnRunner {
   private readLimits(own: string[]): Pick<AgentTurnRequest, 'deniedReadPaths' | 'allowedReadPaths'> {
     const boundary = turnBoundary(this.config, own);
     return { deniedReadPaths: deniedPaths(boundary), allowedReadPaths: boundary.allowed };
+  }
+
+  /** The chat's directory under the work root — what a task's run may read — if it exists and is not where the turn already runs. */
+  private async existingChatDir(chatId: string, cwd: string): Promise<string[]> {
+    const dir = path.join(this.config.agentCwd, chatDirName(chatId));
+    if (dir === cwd) return [];
+    return fs.stat(dir).then((s) => (s.isDirectory() ? [dir] : []), () => []);
   }
 
   private async ensureCwd(cwd: string): Promise<string | null> {

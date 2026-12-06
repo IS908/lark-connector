@@ -3,6 +3,7 @@ import path from 'node:path';
 import { AgentTurnRunner, chatAreas, outboxDir, protectedPaths, resolveTarget } from '../app/agent-turn-runner.js';
 import { CommandHandler } from '../app/command-handler.js';
 import { createJobDelivery } from '../app/job-delivery.js';
+import { followUpThread, JOB_FOLLOW_UP_MAX_AGE_MS, registerJobFollowUp, removeJobFollowUps, sweepJobFollowUps } from '../app/job-follow-up.js';
 import { JobRunner } from '../app/job-runner.js';
 import { JobScheduler } from '../app/job-scheduler.js';
 import { MemoryService } from '../app/memory-service.js';
@@ -98,6 +99,7 @@ export async function createApp(opts: AppOptions): Promise<App> {
   let intercept: (message: LarkMessage) => Promise<boolean> = async () => false;
   const channel = new LarkChannel({
     interceptBeforeQueue: (message) => intercept(message),
+    resolveSessionThread: (message) => followUpThread(sessions, message),
     ...(memory
       ? {
           onUserMessageRecorded: (message: LarkMessage) => memory.service.recordUserMessage(message),
@@ -121,6 +123,7 @@ export async function createApp(opts: AppOptions): Promise<App> {
       loadRules: () => readOperatorRules(config.agentRulesFile),
       // The same rule that decides whether a message is accepted, applied to the job's creator and its chat at run time.
       mayRun: (job) => accessControlStore.allowsMessage(job.meta.created_by, job.meta.target_chat_id),
+      followUp: (input) => registerJobFollowUp(sessions, input),
     });
     jobs = { runner: jobRunner, scheduler: new JobScheduler({ config, jobRunner, log }) };
   }
@@ -128,13 +131,18 @@ export async function createApp(opts: AppOptions): Promise<App> {
     ? jobActionHandlers({
         // The conversation's agent and model at this moment — what a job created now will keep running on.
         currentTarget: async (ctx) => {
-          const record = await sessions.get(buildSessionKey(ctx.chatId, sessionThreadId({ threadId: ctx.threadId })));
+          const record = await sessions.get(buildSessionKey(ctx.chatId, sessionThreadId(ctx)));
           const target = resolveTarget(record, chatDefaults.get(ctx.chatId), config, registry);
           return { agentId: target.agentId, modelName: target.modelName };
         },
         isUsableAgent: (id) => registry.status(id)?.available === true,
+        usableAgents: () => registry.statuses().filter((s) => s.available).map((s) => s.id),
         isOwner: (senderId) => Boolean(config.ownerOpenId) && senderId === config.ownerOpenId,
-        clearWorkDir: (jobId) => jobs!.runner.clearWorkDir(jobId),
+        // The conversations under the task's reports go first: they run in the directory that is about to be removed.
+        clearWorkDir: async (jobId) => {
+          await removeJobFollowUps(config.sessionsDir, jobId);
+          await jobs!.runner.clearWorkDir(jobId);
+        },
         startRun: (jobId) => {
           if (jobs!.runner.isRunning(jobId)) return 'already-running';
           void jobs!.runner.run(jobId, 'manual');
@@ -174,6 +182,7 @@ export async function createApp(opts: AppOptions): Promise<App> {
       // Copies left behind by a send that was cut off by a crash.
       await sweepStaleTurns(outboxDir(config), undefined, 'send-');
       await sweepInbox(config.inboxDir, { maxAgeMs: config.inboxMaxAgeHours * 3600 * 1000, maxBytes: config.inboxMaxBytes });
+      await sweepJobFollowUps(config.sessionsDir, JOB_FOLLOW_UP_MAX_AGE_MS);
     } catch (err) {
       log(`[housekeeping] failed: ${err instanceof Error ? err.message : String(err)}`);
     }

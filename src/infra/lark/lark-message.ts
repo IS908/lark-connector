@@ -27,6 +27,11 @@ export interface LarkMessage {
   parentContent?: string;
   threadId?: string;
   rootMessageId?: string;
+  /**
+   * Set when this message is a reply under a scheduled task's report: the conversation it belongs to,
+   * which is not the chat's own. See `sessionThreadId`.
+   */
+  sessionThread?: string;
   timestampMs?: number;
   messagePosition?: string;
   mentions?: Array<{ id: string; name: string }>;

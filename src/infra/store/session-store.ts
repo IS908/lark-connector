@@ -17,6 +17,7 @@ function normalise(key: string, raw: unknown): SessionRecord | null {
   const handoff = asRecord(obj.pendingHandoff);
   const boundary = asRecord(obj.boundary);
   const visibility = asRecord(obj.memoryVisibility);
+  const job = asRecord(obj.job);
   return {
     ...base,
     agent: str(obj.agent),
@@ -40,6 +41,9 @@ function normalise(key: string, raw: unknown): SessionRecord | null {
     ...(visibility && typeof visibility.policy === 'string'
       ? { memoryVisibility: { policy: visibility.policy, ...(typeof visibility.senderId === 'string' ? { senderId: visibility.senderId } : {}) } }
       : {}),
+    ...(job && typeof job.id === 'string' && typeof job.name === 'string' ? { job: { id: job.id, name: job.name, continued: job.continued === true } } : {}),
+    ...(str(obj.workdir) ? { workdir: str(obj.workdir)! } : {}),
+    ...(str(obj.aliasOf) ? { aliasOf: str(obj.aliasOf)! } : {}),
     updatedAt: Number(obj.updatedAt) || 0,
   };
 }

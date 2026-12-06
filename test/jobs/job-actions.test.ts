@@ -16,6 +16,7 @@ function setup(over: { target?: { agentId: string; modelName: string | null }; r
     clearWorkDir: async (jobId) => { cleared.push(jobId); },
     currentTarget: async () => over.target ?? { agentId: 'a', modelName: null },
     isUsableAgent: (id) => id === 'a' || id === 'b',
+    usableAgents: () => ['a', 'b'],
     startRun: (jobId) => { if (over.running?.includes(jobId)) return 'already-running'; started.push(jobId); return 'started'; },
   });
   const act = (action: Record<string, unknown>, ctx: Partial<ActionContext> = {}): Promise<ActionResult> => {
@@ -149,4 +150,16 @@ test('a new task starts with an empty work directory and a deleted task leaves n
   assert.equal(cleared.length, 2, 'a refused deletion clears nothing');
   assert.equal((await act({ type: 'delete_job', job_id: job.meta.id })).ok, true);
   assert.deepEqual(cleared.slice(2), [job.meta.id]);
+});
+
+test('the agent is told that a task can be given to another agent, which ones, and that replies under a report continue the run', () => {
+  const { handlers } = setup();
+  for (const type of ['create_job', 'upsert_job']) {
+    const usage = handlers.find((h) => h.type === type)!.usage;
+    assert.match(usage, /"agent"/, type);
+    assert.match(usage, /\ba, b\b/, 'the ids that can be named');
+  }
+  assert.match(handlers.find((h) => h.type === 'create_job')!.usage, /repl(y|ies) .* report/i);
+  const bare = jobActionHandlers({ currentTarget: async () => ({ agentId: 'a', modelName: null }), isUsableAgent: () => true, startRun: () => 'started' });
+  assert.doesNotMatch(bare.find((h) => h.type === 'create_job')!.usage, /"agent"/, 'nothing to choose from: not offered');
 });

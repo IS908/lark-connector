@@ -14,6 +14,8 @@ export interface JobActionDeps {
   currentTarget(ctx: ActionContext): Promise<{ agentId: string; modelName: string | null }>;
   /** True when a job may be given to this agent: it exists, is enabled and available. */
   isUsableAgent(agentId: string): boolean;
+  /** The ids a task can be given to. With none, the option is not offered. */
+  usableAgents?(): string[];
   /** Starts a run in the background. */
   startRun(jobId: string): 'started' | 'already-running';
   /** True for the person who operates this instance: they can see and manage every job, so a job never outlives everyone who could stop it. */
@@ -67,6 +69,7 @@ const USAGE: Record<JobActionType, string> = {
     '"job_type":"message" posts the fixed text in "content" instead.',
     `Schedules: ${SUPPORTED_SCHEDULE_FORMAT_HINT.replace(/^Use a supported recurring format such as /, '')} One-off times are not supported.`,
     'Optional: "timezone" (IANA name), "model". Write the prompt so that it makes sense on its own: a run starts without this conversation, in a directory of its own. It can read this chat\'s work directory; name files there by absolute path.',
+    'Each run is separate from the others. Someone who replies to a report in the chat continues that one run with the agent that wrote it.',
   ].join(' '),
   upsert_job: '{"type":"upsert_job","name":"Daily digest","job_type":"prompt","schedule":"daily at 09:00","prompt":"…"} — like create_job, but replaces the definition if the sender already has a task with this name. Optional "status":"active"|"paused".',
   list_jobs: `{"type":"list_jobs"} — lists the scheduled tasks visible in this chat (optional "status":"active"|"paused"|"all"). ${POSTED}`,
@@ -115,6 +118,11 @@ function details(job: Job, bodyReadable: boolean): string {
 
 /** Lets an agent manage scheduled jobs on behalf of the sender of the turn. */
 export function jobActionHandlers(deps: JobActionDeps): ActionHandler[] {
+  const agentIds = deps.usableAgents?.() ?? [];
+  // Offered only when there is a choice to make; the ids are this connector's own, never a participant's text.
+  const agentOption = agentIds.length > 1
+    ? ` Optional "agent": which agent runs the task, one of ${agentIds.join(', ')}. Leave it out unless the user asks for a particular one; the default is the agent of this conversation.`
+    : '';
   const scope = (ctx: ActionContext) => ({ caller: ctx.senderId, chatId: ctx.chatId, isPrivateChat: ctx.chatType === 'p2p' });
   const isOwner = (ctx: ActionContext): boolean => deps.isOwner?.(ctx.senderId) === true;
 
@@ -227,7 +235,7 @@ export function jobActionHandlers(deps: JobActionDeps): ActionHandler[] {
 
   return (Object.keys(Schemas) as JobActionType[]).map((type): ActionHandler => ({
     type,
-    usage: USAGE[type],
+    usage: USAGE[type] + (type === 'create_job' || type === 'upsert_job' ? agentOption : ''),
     async handle(raw: ParsedAction, ctx: ActionContext): Promise<ActionResult> {
       const parsed = Schemas[type].safeParse(raw);
       if (!parsed.success) return fail(`Invalid ${type} action: ${parsed.error.issues.map((i) => `${i.path.join('.') || 'action'}: ${i.message}`).join('; ')}`);

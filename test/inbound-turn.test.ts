@@ -224,6 +224,28 @@ test('a reaction turn sends no progress messages and its text is never read as a
   assert.deepEqual(sent, []);
 });
 
+test('a reply under a task report runs in that report\'s conversation, commands included, and is recorded there', async () => {
+  const { kit, sent, intercept, message } = await setup(echoAgent);
+  const { registerJobFollowUp } = await import('../src/app/job-follow-up.js');
+  await registerJobFollowUp(kit.sessions, {
+    chatId: 'oc_1', messageIds: ['om_report'], jobId: 'weekly', jobName: 'Weekly report', agentId: 'b', model: null, sessionId: 'sid-of-the-run',
+    cwd: path.join(kit.config.agentCwd, '_jobs', 'weekly'),
+  });
+  const reply = (text: string) => msg({ text, threadId: 'om_report', rootMessageId: 'om_report', parentId: 'om_report', sessionThread: 'om_report' });
+
+  await message(reply('why is item 2 red?'));
+  assert.equal(kit.adapters.b.requests[0].resumeSessionId, 'sid-of-the-run');
+  assert.match(kit.adapters.b.requests[0].prompt, /\[Scheduled task follow-up\]/);
+  assert.equal(sent.at(-1)?.text, 'reply from fake-b');
+  assert.deepEqual([sent.at(-1)?.thread_id, typeof sent.at(-1)?.reply_to], ['om_report', 'string'], 'answered as a reply, in the same chain');
+
+  await message(msg({ text: 'unrelated question' }));
+  assert.equal(kit.adapters.a.requests.length, 1, 'a message that is not a reply goes to the chat\'s own agent');
+
+  assert.equal(await intercept(reply('/agent')), true);
+  assert.match(sent.at(-1)!.text, /Fake b/, '/agent under the report describes that conversation');
+});
+
 const fastProgress = { LARK_PROGRESS_FIRST_DELAY_MS: '0', LARK_PROGRESS_MIN_INTERVAL_MS: '0' };
 const step = (name: string) => ({ kind: 'tool', phase: 'start', name } as const);
 

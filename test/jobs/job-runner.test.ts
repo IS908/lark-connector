@@ -209,3 +209,67 @@ test('clearing a task\'s work directory removes what its runs left there and not
   assert.equal(fs.existsSync(dir(other.meta.id)), true);
   await jobRunner.clearWorkDir('never-ran');
 });
+
+test('the report of a run becomes the start of a conversation with the agent that wrote it', async () => {
+  const { kit, jobRunner } = await jobKit(async () => okRun('sid-run-1', '3 issues are open.'), {
+    deliver: async () => ({ status: 'sent', messageIds: ['om_report_1'] }),
+  });
+  const job = await seedJob({ meta: { agent: 'b', model: 'model-x', name: 'Open issues' } });
+  await jobRunner.run(job.meta.id, 'schedule');
+  const record = await kit.sessions.get('chat:oc_target_chat:thread:om_report_1');
+  assert.deepEqual(
+    [record?.agent, record?.sessionId, record?.sessionAgent, record?.workdir, record?.models, record?.job],
+    ['b', 'sid-run-1', 'b', path.join(kit.config.agentCwd, '_jobs', job.meta.id), { b: 'model-x' }, { id: job.meta.id, name: 'Open issues', continued: false }],
+  );
+  assert.equal(await kit.sessions.get('chat:oc_target_chat'), null, 'the chat\'s own conversation is not involved');
+});
+
+test('every run has its own conversation; a reply under one report does not reach the next run', async () => {
+  let n = 0;
+  const { kit, jobRunner } = await jobKit(async () => { n++; return okRun(`sid-run-${n}`, `report ${n}`); }, {
+    deliver: async (_job, report) => ({ status: 'sent', messageIds: [`om_${report.text.replace(' ', '_')}`] }),
+  });
+  const job = await seedJob({ meta: { agent: 'b' } });
+  await jobRunner.run(job.meta.id, 'schedule');
+  await kit.runner.runChatTurn({ chatId: 'oc_target_chat', threadId: 'om_report_1', buildPrompt: () => 'why?', imagePaths: [], extraWritableDirs: [], extraReadableDirs: [], env: {} });
+  await jobRunner.run(job.meta.id, 'schedule');
+  const requests = kit.adapters.b.requests.map((r) => r.resumeSessionId);
+  assert.deepEqual(requests, [null, 'sid-run-1', null], 'run, reply under its report, next run from scratch');
+  // The reply in between was the second agent process, so the second run is the third.
+  assert.equal((await kit.sessions.get('chat:oc_target_chat:thread:om_report_3'))?.sessionId, 'sid-run-3');
+});
+
+test('a fixed message, a report that was not sent, and a run that left no session start no conversation', async () => {
+  const fixed = await jobKit(async () => okRun('s', 'x'), { deliver: async () => ({ status: 'sent', messageIds: ['om_fixed'] }) });
+  const message = await seedJob({ meta: { type: 'message', content: 'Stand-up in 5 minutes.' } });
+  await fixed.jobRunner.run(message.meta.id, 'schedule');
+  assert.equal(await fixed.kit.sessions.get('chat:oc_target_chat:thread:om_fixed'), null);
+
+  const unsent = await jobKit(async () => okRun('sid', 'report'), { deliver: async () => ({ status: 'failed', error: 'down' }) });
+  const job = await seedJob();
+  await unsent.jobRunner.run(job.meta.id, 'schedule');
+  assert.equal(fs.existsSync(unsent.kit.config.sessionsDir) ? fs.readdirSync(unsent.kit.config.sessionsDir).length : 0, 0);
+
+  const noSession = await jobKit(async () => processResult({ events: [{ kind: 'result', ok: true, text: 'report' }] }), { deliver: async () => ({ status: 'sent', messageIds: ['om_r'] }) });
+  const other = await seedJob();
+  await noSession.jobRunner.run(other.meta.id, 'schedule');
+  assert.equal(await noSession.kit.sessions.get('chat:oc_target_chat:thread:om_r'), null);
+});
+
+test('an error report of a run that got as far as a session can be asked about too', async () => {
+  const { kit, jobRunner } = await jobKit(async () => processResult({ timedOut: true, exitCode: null, events: [{ kind: 'session', sessionId: 'sid-slow' }] }), {
+    deliver: async () => ({ status: 'sent', messageIds: ['om_err'] }),
+  });
+  const job = await seedJob();
+  await jobRunner.run(job.meta.id, 'schedule');
+  assert.equal((await kit.sessions.get('chat:oc_target_chat:thread:om_err'))?.sessionId, 'sid-slow');
+});
+
+test('a failure to register the conversation does not fail the run or the delivery', async () => {
+  const { jobRunner, logs } = await jobKit(async () => okRun('sid', 'report'), { deliver: async () => ({ status: 'sent', messageIds: ['om_r'] }) });
+  (jobRunner as unknown as { followUp: unknown }).followUp = async () => { throw new Error('disk full'); };
+  const job = await seedJob();
+  assert.equal((await jobRunner.run(job.meta.id, 'schedule')).status, 'success');
+  assert.equal((await readJob(job.meta.id))?.runtime.delivery_status, 'sent');
+  assert.ok(logs.some((l) => /disk full/.test(l)));
+});

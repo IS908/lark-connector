@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { appConfig } from '../../src/config.js';
+import { registerJobFollowUp } from '../../src/app/job-follow-up.js';
 import { JobRunner, type JobDelivery, type JobReport } from '../../src/app/job-runner.js';
 import type { Job } from '../../src/infra/jobs/job-contracts.js';
 import { createInitialJobRuntime, writeJob } from '../../src/infra/jobs/job-store.js';
@@ -35,7 +36,7 @@ export interface Delivered { jobId: string; report: JobReport }
 
 export async function jobKit(spawn: SpawnFn, opts: {
   agents?: Record<string, FakeAdapterOptions>; env?: Record<string, string>;
-  deliver?: (job: Job, report: JobReport) => Promise<{ status: 'sent' | 'failed' | 'target-gone'; error?: string }>;
+  deliver?: (job: Job, report: JobReport) => Promise<{ status: 'sent' | 'failed' | 'target-gone'; error?: string; messageIds?: string[] }>;
   /** Keep the job files of the previous kit: a second runner over the same files stands for a restarted process. */
   keepJobs?: boolean; loadRules?: () => Promise<string | null>; mayRun?: (job: Job) => boolean; now?: () => number;
 } = {}) {
@@ -50,6 +51,7 @@ export async function jobKit(spawn: SpawnFn, opts: {
   const logs: string[] = [];
   const jobRunner = new JobRunner({
     config: kit.config, runner: kit.runner, registry: kit.registry, delivery, log: (l) => logs.push(l),
+    followUp: (input) => registerJobFollowUp(kit.sessions, input),
     sleep: async (ms) => { sleeps.push(ms); },
     ...(opts.loadRules ? { loadRules: opts.loadRules } : {}), ...(opts.mayRun ? { mayRun: opts.mayRun } : {}), ...(opts.now ? { now: opts.now } : {}),
   });

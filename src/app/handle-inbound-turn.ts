@@ -118,6 +118,7 @@ export function createInboundHandlers(deps: InboundDeps): {
       chatId: message.chatId,
       ...(message.chatType ? { chatType: message.chatType } : {}),
       ...(message.threadId ? { threadId: message.threadId } : {}),
+      ...(message.sessionThread ? { sessionThread: message.sessionThread } : {}),
       replyTo: message.messageId,
       senderId: message.senderId,
       cwd: outcome.cwd,
@@ -210,6 +211,7 @@ export function createInboundHandlers(deps: InboundDeps): {
             newSession: ctx.newSession,
             rulesText: ctx.injectRules ? rules : null,
             handoff: ctx.handoff,
+            ...(ctx.job ? { job: ctx.job } : {}),
             actionInstructions: ctx.sandbox === 'read-only' || deps.actionHandlers.length === 0 ? null : actionChannel.promptInstructions,
             imageInput: ctx.imageInput,
           }),
@@ -236,7 +238,7 @@ export function createInboundHandlers(deps: InboundDeps): {
             // The reply sender picks the form: short answers as plain text, structured ones as a card.
             // Only cards show the footer (agent · model · usage); /agent tells the user the same at any time.
             await safeSend({ ...routed(message, prefix + outcome.text), runtimeFooter: footer(outcome) });
-            deps.memory?.recordBotReply(message.chatId, message.threadId, outcome.text);
+            deps.memory?.recordBotReply(message.chatId, sessionThreadId(message), outcome.text);
           }
         } else {
           const text = isReaction ? null : failureReply(outcome);
@@ -250,7 +252,7 @@ export function createInboundHandlers(deps: InboundDeps): {
 
         // Memory blocks sent with a turn that failed or lost its session may never have reached the agent:
         // send them in full next time.
-        if (!outcome.ok || outcome.contextReset) deps.memory?.resetInjection(message.chatId, message.threadId);
+        if (!outcome.ok || outcome.contextReset) deps.memory?.resetInjection(message.chatId, sessionThreadId(message));
 
         // Actions only count when the agent ran to a normal end, and never at the read-only tier.
         if ((outcome.ok || outcome.failure === 'empty-output') && outcome.sandbox !== 'read-only') {
@@ -259,7 +261,7 @@ export function createInboundHandlers(deps: InboundDeps): {
       } catch (err) {
         log(`[inbound] turn failed for message ${message.messageId}: ${err instanceof Error ? err.message : String(err)}`);
         await progress.finish('failed');
-        deps.memory?.resetInjection(message.chatId, message.threadId);
+        deps.memory?.resetInjection(message.chatId, sessionThreadId(message));
         if (!isReaction) await safeSend(routed(message, '处理这条消息时出错了，请稍后再试。'));
       } finally {
         progress.stop();

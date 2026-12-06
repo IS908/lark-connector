@@ -48,7 +48,7 @@ export function createJobDelivery(deps: {
         let error: string;
         try {
           const result = await deps.sendReply(request);
-          if (!result.isError && result.sentCount > 0) return { status: 'sent' };
+          if (!result.isError && result.sentCount > 0) return { status: 'sent', ...(result.messageIds?.length ? { messageIds: result.messageIds } : {}) };
           // A reported (not thrown) failure can follow a partial send: never repeat it.
           return { status: 'failed', error: (result.errorText ?? result.statusText ?? 'nothing was sent').slice(0, 300) };
         } catch (err) {

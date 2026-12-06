@@ -98,6 +98,11 @@ export interface LarkChannelHooks {
    * handled at once instead of waiting behind the turn they are meant to control.
    */
   interceptBeforeQueue?: (message: LarkMessage) => Promise<boolean>;
+  /**
+   * Called first for every accepted message. Returns the conversation the message belongs to when that
+   * is not the chat's own or its topic's: a reply under a scheduled task's report.
+   */
+  resolveSessionThread?: (message: LarkMessage) => Promise<string | undefined>;
 }
 
 export class LarkChannel {
@@ -228,6 +233,8 @@ export class LarkChannel {
       accessControl: accessControlStore,
       botOpenId: this.botOpenId,
       handleMessage: async (message) => {
+        const sessionThread = await this.hooks.resolveSessionThread?.(message).catch(() => undefined);
+        if (sessionThread) message.sessionThread = sessionThread;
         if (this.hooks.interceptBeforeQueue && await this.hooks.interceptBeforeQueue(message)) {
           debugLog(`[channel] Message ${message.messageId} handled before the queue`);
           return;
@@ -388,6 +395,9 @@ export class LarkChannel {
       },
     };
 
+    // An emoji on a task report, or on an answer under it, belongs to that report's conversation.
+    const sessionThread = await this.hooks.resolveSessionThread?.(reactionMessage).catch(() => undefined);
+    if (sessionThread) reactionMessage.sessionThread = sessionThread;
     this.enqueueMessage(reactionMessage);
   }
 

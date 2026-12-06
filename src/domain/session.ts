@@ -28,6 +28,16 @@ export interface SessionRecord {
    * different sender, or under a different policy, must not resume that session.
    */
   memoryVisibility?: { policy: string; senderId?: string };
+  /**
+   * Set on a conversation that hangs under the report of a scheduled task: replies to that report.
+   * It starts from the agent session of the run that wrote the report. `continued` turns true once a
+   * reply has been answered in that session.
+   */
+  job?: { id: string; name: string; continued: boolean };
+  /** A fixed working directory for this conversation, instead of the chat's. */
+  workdir?: string;
+  /** This record only points at another thread of the same chat: a further message of the same report. */
+  aliasOf?: string;
   updatedAt: number;
 }
 
@@ -43,11 +53,13 @@ export function buildSessionKey(chatId: string, threadId?: string): string {
 }
 
 /**
- * Thread id used for session and memory bookkeeping. Only real topic threads (`omt_…`) split a chat
- * into separate conversations; a quote-reply carries the quoted message id (`om_…`) as its thread and
- * stays in the chat's conversation, so the chosen agent and the context follow the user.
+ * Thread id used for session and memory bookkeeping. Two things split a chat into separate
+ * conversations: a reply under a scheduled task's report (`sessionThread`, set when the message comes
+ * in) and a real topic thread (`omt_…`). Any other quote-reply carries the quoted message id (`om_…`)
+ * as its thread and stays in the chat's conversation, so the chosen agent and the context follow the user.
  */
-export function sessionThreadId(message: { threadId?: string }): string | undefined {
+export function sessionThreadId(message: { threadId?: string; sessionThread?: string }): string | undefined {
+  if (message.sessionThread) return message.sessionThread;
   return message.threadId?.startsWith('omt_') ? message.threadId : undefined;
 }
 
@@ -71,8 +83,8 @@ export function resolveAgent(record: SessionRecord | null, chatDefault: ChatDefa
   return record?.agent ?? chatDefault?.agent ?? globalDefault;
 }
 
-export function resolveCwd(chatDefault: ChatDefault | undefined, globalCwd: string): string {
-  return chatDefault?.cwd ?? globalCwd;
+export function resolveCwd(chatDefault: ChatDefault | undefined, globalCwd: string, record?: SessionRecord | null): string {
+  return record?.workdir ?? chatDefault?.cwd ?? globalCwd;
 }
 
 /**

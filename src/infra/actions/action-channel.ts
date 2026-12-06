@@ -37,6 +37,8 @@ export interface ReadActionsResult {
 export interface ActionContext {
   chatId: string;
   threadId?: string;
+  /** The conversation the turn belongs to when that is not the chat's own; see `sessionThreadId`. */
+  sessionThread?: string;
   /** The inbound message this turn answers. */
   replyTo: string;
   senderId: string;

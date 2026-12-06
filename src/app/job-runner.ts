@@ -1,3 +1,4 @@
+import type { JobFollowUp } from './job-follow-up.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -17,6 +18,8 @@ export interface JobReport {
 export interface JobDeliveryResult {
   status: 'sent' | 'failed' | 'target-gone';
   error?: string;
+  /** The messages the report became, when it was sent. */
+  messageIds?: string[];
 }
 
 /** Sends a job's report to its target chat. */
@@ -76,7 +79,9 @@ function errorReport(job: Job, reason: string): JobReport {
 /** A report whose send was interrupted is sent again only this long after its run began: inside Feishu's one-hour de-duplication of the report's key. */
 const RESEND_WINDOW_MS = 50 * 60_000;
 
-type Executed = { report: JobReport; ok: boolean };
+/** What a reply under the report needs to continue the run that wrote it. */
+type RunSession = Pick<JobFollowUp, 'agentId' | 'model' | 'sessionId' | 'cwd'>;
+type Executed = { report: JobReport; ok: boolean; session?: RunSession };
 
 /**
  * Runs one job: the agent run (or the fixed message), then the report — written to the job file
@@ -94,6 +99,7 @@ export class JobRunner {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly loadRules: () => Promise<string | null>;
   private readonly mayRun: (job: Job) => boolean;
+  private readonly followUp: ((input: JobFollowUp) => Promise<void>) | null;
   private readonly now: () => number;
   private readonly running = new Set<string>();
   private readonly inFlight = new Set<Promise<unknown>>();
@@ -108,6 +114,8 @@ export class JobRunner {
     loadRules?: () => Promise<string | null>;
     /** False when the job's creator may no longer use the bot; the job is then paused instead of run. */
     mayRun?: (job: Job) => boolean;
+    /** Makes a sent report the start of a conversation with the agent that wrote it. */
+    followUp?: (input: JobFollowUp) => Promise<void>;
     now?: () => number;
   }) {
     this.config = deps.config;
@@ -118,6 +126,7 @@ export class JobRunner {
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.loadRules = deps.loadRules ?? (async () => null);
     this.mayRun = deps.mayRun ?? (() => true);
+    this.followUp = deps.followUp ?? null;
     this.now = deps.now ?? Date.now;
   }
 
@@ -196,6 +205,7 @@ export class JobRunner {
       : { report: { type: 'job_message' as const, text: claimed.meta.content ?? '' }, ok: true };
     if ('skipped' in executed) return { status: 'skipped', error: executed.skipped };
     const { report, ok } = executed;
+    const session = 'session' in executed ? executed.session : undefined;
 
     let ours = false;
     const recorded = await mutateJob(jobId, (j) => {
@@ -212,7 +222,7 @@ export class JobRunner {
     });
     if (!recorded || !ours) return { status: 'skipped', error: 'job was deleted or run again' }; // nothing to report to
 
-    await this.deliver(jobId, recorded, report);
+    await this.deliver(jobId, recorded, report, session);
     return ok ? { status: 'success', report: report.text } : { status: 'failed', error: report.text };
   }
 
@@ -314,6 +324,7 @@ export class JobRunner {
     const chatDir = path.join(this.config.agentCwd, chatDirName(job.meta.origin_chat_id));
     const chatDirs = await fs.stat(chatDir).then((s) => (s.isDirectory() ? [chatDir] : []), () => []);
     const prompt = jobPrompt(job, await this.loadRules(), chatDirs[0] ?? null);
+    const cwd = path.join(this.config.agentCwd, JOBS_WORKDIR, job.meta.id);
     let outcome: TurnOutcome;
     for (let attempt = 0; ; attempt++) {
       outcome = await this.runner.runOnce({
@@ -321,7 +332,7 @@ export class JobRunner {
         model: job.meta.model ?? null,
         prompt,
         sandbox: this.registry.effectiveSandbox(agentId),
-        cwd: path.join(this.config.agentCwd, JOBS_WORKDIR, job.meta.id),
+        cwd,
         extraReadableDirs: chatDirs,
       });
       // Only "the process never started" is retried: nothing can have happened yet.
@@ -330,12 +341,13 @@ export class JobRunner {
     }
     // Cut short by our own shutdown: leave it `started`, so the next start tells the chat that its outcome is unknown.
     if (this.stopping && outcome.failure === 'aborted') return { skipped: 'interrupted by shutdown' };
-    if (outcome.ok) return { report: { type: 'job_result', text: outcome.text }, ok: true };
+    const session: RunSession = { agentId, model: job.meta.model ?? null, sessionId: outcome.sessionId ?? null, cwd };
+    if (outcome.ok) return { report: { type: 'job_result', text: outcome.text }, ok: true, session };
     this.log(`[jobs] ${job.meta.id} failed: ${outcome.failure ?? 'unknown'}`);
-    return { report: errorReport(job, failureReason(outcome)), ok: false };
+    return { report: errorReport(job, failureReason(outcome)), ok: false, session };
   }
 
-  private async deliver(jobId: string, job: Job, report: JobReport): Promise<void> {
+  private async deliver(jobId: string, job: Job, report: JobReport, session?: RunSession): Promise<void> {
     // Marked before the network call: if the process dies mid-send, the next start knows not to repeat it.
     const claimed = await mutateJob(jobId, (j) => {
       if (j.runtime.delivery_status !== 'pending') return false;
@@ -360,5 +372,10 @@ export class JobRunner {
       }
     });
     if (result.status !== 'sent') this.log(`[jobs] delivery for ${jobId}: ${result.status}${result.error ? ` (${result.error.slice(0, 200)})` : ''}`);
+    // Only a report that was just sent by the run that wrote it: one recovered after a restart has no session to offer.
+    if (result.status === 'sent' && session?.sessionId && result.messageIds?.length && this.followUp) {
+      await this.followUp({ chatId: job.meta.target_chat_id, messageIds: result.messageIds, jobId: job.meta.id, jobName: job.meta.name, ...session })
+        .catch((err) => this.log(`[jobs] replies under the report of ${jobId} will not continue its run: ${err instanceof Error ? err.message : String(err)}`));
+    }
   }
 }
