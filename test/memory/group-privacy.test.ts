@@ -12,7 +12,7 @@ import { deferred, okRun, tick, type SpawnFn } from '../helpers/runner-kit.js';
 async function makeApp(spawn: SpawnFn) {
   const a = fakeAdapter('a');
   const b = fakeAdapter('b');
-  const config = { ...appConfig, defaultAgent: 'a', memoryAgent: 'a', agentRulesFile: null, progressMaxMessages: 0 };
+  const config = { ...appConfig, defaultAgent: 'a', memoryAgent: 'a', agentRulesFile: null, progressMaxUpdates: 0 };
   const app: App = await createApp({ config, adapters: [a, b], spawn, log: () => {} });
   const sent: string[] = [];
   const im = (app.channel.getClient() as any).im.v1;

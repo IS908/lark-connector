@@ -92,7 +92,14 @@ test('a configured rules file that does not exist is flagged; a missing owner is
 test('the memory agent is checked: unknown or unavailable is a warning, memory off says so', async () => {
   assert.ok(has((await doctor({ lists: { users: ['ou_1'] }, env: { LARK_MEMORY_AGENT: 'ghost' } })).lines, /WARN.*LARK_MEMORY_AGENT.*ghost/));
   assert.ok(has((await doctor({ lists: { users: ['ou_1'] }, env: { LARK_MEMORY_ENABLED: 'false' } })).lines, /OK.*记忆：已关闭/));
-  assert.ok(has((await doctor({ lists: { users: ['ou_1'] } })).lines, /OK.*记忆：已开启/));
+  assert.ok(has((await doctor({ lists: { users: ['ou_1'] } })).lines, /OK.*记忆：已开启，由 a 归档，摘要用它的默认模型/));
+});
+
+test('doctor names the model that writes memory summaries', async () => {
+  const configured = await doctor({ lists: { users: ['ou_1'] }, env: { LARK_AGENT_A_SUMMARY_MODEL: 'cheap', LARK_AGENT_A_MODEL_ALIASES: '{"cheap":"vendor-small-1"}' } });
+  assert.ok(has(configured.lines, /OK.*记忆：已开启，由 a 归档，摘要用模型 vendor-small-1/));
+  const builtin = await doctor({ lists: { users: ['ou_1'] }, agents: { a: { defaultSummaryModel: 'lite' } } });
+  assert.ok(has(builtin.lines, /OK.*摘要用模型 lite/));
 });
 
 test('an agent that cannot be denied read access to connector files is flagged', async () => {

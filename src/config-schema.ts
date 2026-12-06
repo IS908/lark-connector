@@ -69,11 +69,12 @@ export const GLOBAL_CONFIG_ITEMS: readonly ConfigItem[] = [
     zh: '规则文件：内容在每个新会话开头注入给所有 agent。留空关闭。', en: 'Rules file injected at the start of every new session. Empty disables it.' }),
 
   item({ env: 'LARK_PROGRESS_FIRST_DELAY_MS', field: 'progressFirstDelayMs', kind: 'int', min: 0, group: 'Messaging', default: 30_000,
-    zh: '一轮运行多久后才发第一条进度消息（毫秒）。', en: 'Delay before the first progress message.' }),
-  item({ env: 'LARK_PROGRESS_MAX_MESSAGES', field: 'progressMaxMessages', kind: 'int', min: 0, group: 'Messaging', default: 3,
-    zh: '每轮最多几条进度消息。0 关闭。', en: 'Maximum progress messages per turn. 0 disables.' }),
+    zh: '一轮运行多久后才发进度消息（毫秒）。', en: 'Delay before the progress message is sent.' }),
+  item({ env: 'LARK_PROGRESS_MAX_UPDATES', field: 'progressMaxUpdates', kind: 'int', min: 0, max: 20, group: 'Messaging', default: 15,
+    zh: '每轮的进度只占一条消息，原地更新。这里是它最多写几次（含第一次发送）。0 关闭进度。上限 20：飞书一条消息最多编辑 20 次，留一次给结束时的收尾。',
+    en: 'Progress takes one message per turn, rewritten in place. Maximum writes of that message, the first send included. 0 disables.' }),
   item({ env: 'LARK_PROGRESS_MIN_INTERVAL_MS', field: 'progressMinIntervalMs', kind: 'int', min: 0, group: 'Messaging', default: 15_000,
-    zh: '两条进度消息的最小间隔（毫秒）。', en: 'Minimum gap between progress messages.' }),
+    zh: '进度消息头两次写入的间隔（毫秒）。之后每次间隔比上一次长三成。', en: 'Gap between the first two progress writes; each later gap is 30% longer.' }),
 
   // Keys below keep the names and defaults of codex-lark-plugin v2.22.0 because the ported channel code reads them.
   item({ env: 'LARK_ACK_EMOJI', field: 'ackEmoji', kind: 'string', group: 'Messaging', default: 'MeMeMe', emptyAllowed: true,
@@ -183,6 +184,9 @@ export const AGENT_CONFIG_ITEMS: readonly ConfigItem[] = [
     zh: '该 agent 的命令名或路径。', en: 'Command name or path for this agent.' }),
   item({ env: 'LARK_AGENT_{ID}_MODEL', field: 'model', kind: 'string', group: 'Per agent', nullable: true, default: null, defaultDisplay: '(CLI default)',
     zh: '该 agent 的默认模型。', en: 'Default model for this agent.' }),
+  item({ env: 'LARK_AGENT_{ID}_SUMMARY_MODEL', field: 'summaryModel', kind: 'string', group: 'Per agent', nullable: true, default: null, defaultDisplay: '(adapter default, else the default model)',
+    zh: '该 agent 写记忆摘要、提炼画像时用的模型，一般填便宜的那个。可以写别名。不设时用适配自带的（没有就用默认模型）。对话和切换 agent 的交接总结不受影响。',
+    en: 'Model this agent uses for memory summaries and profile distillation, usually its cheap one. Aliases work. Chat turns and handoff summaries are not affected.' }),
   item({ env: 'LARK_AGENT_{ID}_MODEL_ALIASES', field: 'modelAliases', kind: 'record', group: 'Per agent', default: () => ({}), defaultDisplay: '{}',
     zh: '模型别名表，JSON 对象，例如 {"neon":"gemini-4-neon-high"}。', en: 'Model alias map as a JSON object.' }),
   item({ env: 'LARK_AGENT_{ID}_SANDBOX', field: 'sandbox', kind: 'choice', choices: SANDBOX_LEVELS, group: 'Per agent', nullable: true, default: null, defaultDisplay: '(LARK_AGENT_SANDBOX)',

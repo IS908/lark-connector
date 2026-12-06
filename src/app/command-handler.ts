@@ -31,7 +31,7 @@ export interface CommandContext {
 /** The memory operations the commands need. Absent when memory is turned off. */
 export interface MemoryCommands {
   hasBuffered(chatId: string, threadId?: string): boolean;
-  flush(chatId: string, opts: { threadId?: string; reason: 'manual' | 'new_session' | 'agent_switch'; summaryOverride?: string; mainOnly?: boolean }):
+  flush(chatId: string, opts: { threadId?: string; reason: 'manual' | 'new_session' | 'agent_switch'; summaryOverride?: string; mainOnly?: boolean; forHandoff?: boolean }):
     Promise<{ status: 'flushed' | 'empty' | 'busy' | 'failed'; summary?: string; messageCount?: number; reason?: string }>;
   resetInjection(chatId: string, threadId?: string): void;
   listOwnMemory(userId: string, includePrivate: boolean): Promise<Array<{ tier: 'public' | 'private'; hash: string; text: string }>>;
@@ -199,7 +199,8 @@ export class CommandHandler {
     let fromChat = false;
     if (handoffWanted && shared && this.memory?.hasBuffered(ctx.chatId, ctx.threadId)) {
       await ctx.notify?.('正在整理这段对话的摘要，交给新的 agent，稍等。').catch(() => undefined);
-      const archived = await this.memory.flush(ctx.chatId, { threadId: ctx.threadId, reason: 'agent_switch' });
+      // This summary is what the next agent starts from, so it is written like any other handoff: on the default model.
+      const archived = await this.memory.flush(ctx.chatId, { threadId: ctx.threadId, reason: 'agent_switch', forHandoff: true });
       fromChat = true;
       if (archived.status === 'flushed' && archived.summary) summary = archived.summary.slice(0, HANDOFF_MAX_CHARS);
       else handoffFailed = archived.status === 'failed';

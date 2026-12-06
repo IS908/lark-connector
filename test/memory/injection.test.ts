@@ -11,7 +11,7 @@ import { failedRun, okRun, tick, type SpawnFn } from '../helpers/runner-kit.js';
 
 async function makeApp(spawn: SpawnFn, over: Partial<typeof appConfig> = {}) {
   const adapter = fakeAdapter('a');
-  const config = { ...appConfig, defaultAgent: 'a', memoryAgent: 'a', agentRulesFile: null, progressMaxMessages: 0, ...over };
+  const config = { ...appConfig, defaultAgent: 'a', memoryAgent: 'a', agentRulesFile: null, progressMaxUpdates: 0, ...over };
   const app: App = await createApp({ config, adapters: [adapter], spawn, log: () => {} });
   const sent: string[] = [];
   const im = (app.channel.getClient() as any).im.v1;
@@ -86,7 +86,7 @@ test('skills reach the agent as text; neither a skill hit nor typing "[Skill" gr
 test('when a resume fails and the turn starts over, the retried prompt carries memory in full', async () => {
   let n = 0;
   const flaky = fakeAdapter('a', { classify: (exit) => (/gone/.test(exit.stderrTail) ? 'resume-invalid' : 'unknown') });
-  const config = { ...appConfig, defaultAgent: 'a', memoryAgent: 'a', agentRulesFile: null, progressMaxMessages: 0 };
+  const config = { ...appConfig, defaultAgent: 'a', memoryAgent: 'a', agentRulesFile: null, progressMaxUpdates: 0 };
   const app = await createApp({ config, adapters: [flaky], spawn: async () => (++n === 2 ? failedRun('session gone') : okRun(`sid-r${n}`, `ok ${n}`)), log: () => {} });
   const sent: string[] = [];
   const im = (app.channel.getClient() as any).im.v1;

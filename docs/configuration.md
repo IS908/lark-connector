@@ -31,9 +31,9 @@
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `LARK_PROGRESS_FIRST_DELAY_MS` | `30000` | 一轮运行多久后才发第一条进度消息（毫秒）。 |
-| `LARK_PROGRESS_MAX_MESSAGES` | `3` | 每轮最多几条进度消息。0 关闭。 |
-| `LARK_PROGRESS_MIN_INTERVAL_MS` | `15000` | 两条进度消息的最小间隔（毫秒）。 |
+| `LARK_PROGRESS_FIRST_DELAY_MS` | `30000` | 一轮运行多久后才发进度消息（毫秒）。 |
+| `LARK_PROGRESS_MAX_UPDATES` | `15` | 每轮的进度只占一条消息，原地更新。这里是它最多写几次（含第一次发送）。0 关闭进度。上限 20：飞书一条消息最多编辑 20 次，留一次给结束时的收尾。 |
+| `LARK_PROGRESS_MIN_INTERVAL_MS` | `15000` | 进度消息头两次写入的间隔（毫秒）。之后每次间隔比上一次长三成。 |
 | `LARK_ACK_EMOJI` | `MeMeMe` | 群里收到消息时加的确认表情。留空关闭。 |
 | `LARK_TEXT_CHUNK_LIMIT` | `4000` | 单条文本消息的最大字符数，超出自动分段。 |
 
@@ -113,6 +113,7 @@
 | `LARK_AGENT_<ID>_ENABLED` | `true` | 是否启用该 agent。 |
 | `LARK_AGENT_<ID>_COMMAND` | (adapter default) | 该 agent 的命令名或路径。 |
 | `LARK_AGENT_<ID>_MODEL` | (CLI default) | 该 agent 的默认模型。 |
+| `LARK_AGENT_<ID>_SUMMARY_MODEL` | (adapter default, else the default model) | 该 agent 写记忆摘要、提炼画像时用的模型，一般填便宜的那个。可以写别名。不设时用适配自带的（没有就用默认模型）。对话和切换 agent 的交接总结不受影响。 |
 | `LARK_AGENT_<ID>_MODEL_ALIASES` | {} | 模型别名表，JSON 对象，例如 {"neon":"gemini-4-neon-high"}。 |
 | `LARK_AGENT_<ID>_SANDBOX` | (LARK_AGENT_SANDBOX) | 该 agent 的权限档位，覆盖全局默认。 可选值：`read-only`、`workspace-write`、`full-access`。 |
 | `LARK_AGENT_<ID>_INHERIT_USER_CONFIG` | `false` | 是否让该 agent 加载你的全局配置、hooks、插件和 MCP。 |

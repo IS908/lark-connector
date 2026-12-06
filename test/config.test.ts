@@ -17,7 +17,7 @@ test('defaults', () => {
   assert.equal(c.agentSwitchMode, 'handoff');
   assert.equal(c.handoffTimeoutMs, 120000);
   assert.equal(c.agentRulesFile, path.join(os.homedir(), '.claude', 'CLAUDE.md'));
-  assert.deepEqual([c.progressFirstDelayMs, c.progressMaxMessages, c.progressMinIntervalMs], [30000, 3, 15000]);
+  assert.deepEqual([c.progressFirstDelayMs, c.progressMaxUpdates, c.progressMinIntervalMs], [30000, 15, 15000]);
   assert.equal(c.workdir, path.join(c.home, 'workdir'));
   assert.equal(c.agentCwd, c.workdir);
   assert.equal(c.ackEmoji, 'MeMeMe');
@@ -41,13 +41,14 @@ test('LARK_CONNECTOR_HOME moves every path', () => {
 
 test('per-agent settings', () => {
   const c = loadConfig(
-    { ...base, LARK_AGENT_A1_MODEL: 'm', LARK_AGENT_A1_MODEL_ALIASES: '{"n":"m-high"}', LARK_AGENT_A1_SANDBOX: 'read-only' },
-    ['a1'],
+    { ...base, LARK_AGENT_A1_MODEL: 'm', LARK_AGENT_A1_SUMMARY_MODEL: 'm-small', LARK_AGENT_A1_MODEL_ALIASES: '{"n":"m-high"}', LARK_AGENT_A1_SANDBOX: 'read-only' },
+    ['a1', 'a2'],
   );
   assert.deepEqual(c.agents.a1, {
-    enabled: true, command: null, model: 'm', modelAliases: { n: 'm-high' },
+    enabled: true, command: null, model: 'm', summaryModel: 'm-small', modelAliases: { n: 'm-high' },
     sandbox: 'read-only', inheritUserConfig: false, maxConcurrent: null,
   });
+  assert.equal(c.agents.a2.summaryModel, null);
 });
 
 test('agent ids with dashes map to underscores in env names', () => {
@@ -125,6 +126,8 @@ test('scheduled-job settings are read from the environment and bounded', () => {
   assert.equal(c.cronMaxJobsPerUser, 1);
   assert.equal(c.cronTimezone, 'Asia/Tokyo');
   assert.throws(() => loadConfig({ ...base, LARK_CRON_SCAN_INTERVAL: '4' }, []), /LARK_CRON_SCAN_INTERVAL must be >= 5/);
+  assert.throws(() => loadConfig({ ...base, LARK_PROGRESS_MAX_UPDATES: '21' }, []), /LARK_PROGRESS_MAX_UPDATES must be <= 20/);
+  assert.equal(loadConfig({ ...base, LARK_PROGRESS_MAX_UPDATES: '20' }, []).progressMaxUpdates, 20);
   assert.throws(() => loadConfig({ ...base, LARK_CRON_SCAN_INTERVAL: '1.5' }, []), /LARK_CRON_SCAN_INTERVAL must be an integer/);
   assert.throws(() => loadConfig({ ...base, LARK_CRON_MAX_LATENESS_HOURS: '-1' }, []), /LARK_CRON_MAX_LATENESS_HOURS must be >= 0/);
   assert.throws(() => loadConfig({ ...base, LARK_CRON_MAX_JOBS_PER_USER: '0' }, []), /LARK_CRON_MAX_JOBS_PER_USER must be >= 1/);

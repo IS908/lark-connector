@@ -14,7 +14,7 @@ import { okRun, processResult, tick, type SpawnFn } from './helpers/runner-kit.j
 interface ApiCall { method: string; args: any }
 
 async function makeApp(spawn: SpawnFn): Promise<{ app: App; calls: ApiCall[]; texts: () => string[] }> {
-  const config = { ...appConfig, defaultAgent: 'a', agentRulesFile: null, progressMaxMessages: 0 };
+  const config = { ...appConfig, defaultAgent: 'a', agentRulesFile: null, progressMaxUpdates: 0 };
   const app = await createApp({ config, adapters: [fakeAdapter('a'), fakeAdapter('b')], spawn, log: () => {} });
   const calls: ApiCall[] = [];
   const im = (app.channel.getClient() as any).im.v1;

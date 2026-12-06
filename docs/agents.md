@@ -25,6 +25,7 @@ npm run smoke -- codex  # 对真实 CLI 跑两轮：首轮 + 续会话。可换�
 | `workspace-write` 档 | `--sandbox workspace-write`，系统级 | 开启沙箱设置，系统级 | `--sandbox`，agent 可自行绕过 |
 | `full-access` 档 | `--sandbox danger-full-access` | 跳过权限检查 | 跳过权限检查 |
 | 禁止读 connector 自己的文件 | 做不到 | 可以（`read-only` 和 `workspace-write` 档；`full-access` 档做不到） | 做不到 |
+| 写记忆摘要用的模型（不配置时） | 默认模型 | `haiku` | 默认模型 |
 
 每个 agent 都可以用环境变量单独配置（`<ID>` 为大写的 agent id）：
 
@@ -32,11 +33,26 @@ npm run smoke -- codex  # 对真实 CLI 跑两轮：首轮 + 续会话。可换�
 LARK_AGENT_<ID>_ENABLED=true|false
 LARK_AGENT_<ID>_COMMAND=/path/to/cli        # 命令不在 PATH 里时
 LARK_AGENT_<ID>_MODEL=<默认模型>
+LARK_AGENT_<ID>_SUMMARY_MODEL=<写记忆摘要用的模型>
 LARK_AGENT_<ID>_MODEL_ALIASES={"别名":"模型id"}
 LARK_AGENT_<ID>_SANDBOX=read-only|workspace-write|full-access
 LARK_AGENT_<ID>_INHERIT_USER_CONFIG=true|false
 LARK_AGENT_<ID>_MAX_CONCURRENT=<数字>
 ```
+
+## 写记忆摘要用的模型
+
+记忆摘要和画像提炼在后台跑、次数多、输入只是一段对话文本，不需要对话用的那个模型。`LARK_AGENT_<ID>_SUMMARY_MODEL` 指定负责归档的那个 agent（`LARK_MEMORY_AGENT`，默认是全局默认 agent）做这两件事时用哪个模型，可以写别名。
+
+- claude 不配置时用 `haiku`：这是 CLI 自带的别名，一直指向当前的小模型。想让摘要也用对话的模型，把这一项写成那个模型的名字（留空不行，留空仍是 `haiku`）。
+- codex 和 agy 没有这样稳定的名字，便宜模型的 id 随版本和账号变化，所以不配置时仍用默认模型。可用的名字：codex 看它自己的模型列表，agy 运行 `agy models`。
+- 便宜模型那一次运行失败时（比如名字已经失效），会用默认模型再跑一次，并在日志里记一行，记忆不会因此停掉。
+- 只影响记忆摘要和画像提炼：闲置或攒满后的自动归档、`/flush`、`/new`（`/new` 带给新会话的那段摘要就是这份归档摘要）、切换 agent 时不交接只归档的情况。
+- 对话、定时任务、切换 agent 时的交接总结都不受影响；群里切换 agent 时交给新 agent 的那份摘要也仍用默认模型。
+- 账号没登录或被限流造成的失败不会换模型重跑，换了也一样。
+- `npm run doctor` 会在「记忆」一行写出摘要实际用的模型。
+
+实测（2026-12-06，本机）：三种 agent 用各自的便宜模型跑真实的摘要和画像提炼提示，结果见 [`verification.md`](verification.md) 的「进度消息和摘要模型」一节。
 
 ## codex
 

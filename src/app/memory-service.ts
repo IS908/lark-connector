@@ -13,7 +13,7 @@ import { collectMemoryEnrichment } from '../infra/memory/memory-enricher.js';
 import { addL2Rule, filterCredentialMaterial, loadL2Rules } from '../infra/memory/privacy-rules.js';
 import { profileSessionBinding } from '../infra/memory/profile-context-policy.js';
 import type { FileSessionStore } from '../infra/store/session-store.js';
-import type { AgentTurnRunner } from './agent-turn-runner.js';
+import type { AgentTurnRunner, TurnOutcome } from './agent-turn-runner.js';
 
 export interface FlushOutcome {
   status: 'flushed' | 'empty' | 'busy' | 'failed';
@@ -63,6 +63,8 @@ export class MemoryService {
   private readonly sessions: FileSessionStore;
   private readonly log: (line: string) => void;
   private readonly deduper: MemoryContextDeduper;
+  /** Chats whose flush in progress writes a summary for another agent to start from. */
+  private readonly handoffFlushes = new Set<string>();
   /** Summary supplied by the caller for the flush in progress, per chat. */
   private readonly overrides = new Map<string, string>();
   /** Last known type of each chat ('p2p' or 'group'), for profile distillation. */
@@ -90,7 +92,7 @@ export class MemoryService {
     if (!this.enabled) return;
     this.buffer.setFlushHandler(async ({ chatId, threadId, messages }) => {
       const override = this.overrides.get(chatId);
-      const raw = override ?? await this.summarise(chatId, threadId, messages);
+      const raw = override ?? await this.summarise(chatId, threadId, messages, !this.handoffFlushes.has(chatId));
       const { content, blockedClasses } = filterCredentialMaterial(raw);
       if (!content.trim()) {
         // Nothing safe to keep. Dropping the turns is better than retrying the same summary forever.
@@ -162,9 +164,14 @@ export class MemoryService {
   }
 
   /** Archives the buffered conversation (one thread, or the whole chat) into a stored summary. */
-  async flush(chatId: string, opts: { threadId?: string; reason: ConversationFlushReason; summaryOverride?: string; mainOnly?: boolean }): Promise<FlushOutcome> {
+  async flush(chatId: string, opts: {
+    threadId?: string; reason: ConversationFlushReason; summaryOverride?: string; mainOnly?: boolean;
+    /** The summary is what another agent will start from: write it on the default model, not the summary model. */
+    forHandoff?: boolean;
+  }): Promise<FlushOutcome> {
     if (!this.enabled) return { status: 'empty' };
     if (opts.summaryOverride !== undefined) this.overrides.set(chatId, opts.summaryOverride);
+    if (opts.forHandoff) this.handoffFlushes.add(chatId);
     try {
       const result = await this.buffer.flushNow(chatId, {
         ...(opts.threadId ? { threadId: opts.threadId } : {}), ...(opts.mainOnly ? { mainOnly: true } : {}), reason: opts.reason,
@@ -177,6 +184,7 @@ export class MemoryService {
       return { status: 'failed', reason };
     } finally {
       this.overrides.delete(chatId);
+      this.handoffFlushes.delete(chatId);
     }
   }
 
@@ -206,20 +214,13 @@ export class MemoryService {
 
     // Counted from the attempt, as in the reference: a failing run is not retried on every flush.
     this.lastDistilledAt.set(userId, now);
-    const agentId = this.config.memoryAgent;
-    const tiers = this.registry.get(agentId)?.capabilities.sandboxLevels ?? [];
-    const outcome = await this.runner.runOnce({
-      agentId,
-      prompt: buildProfileDistillationPrompt({
-        userId,
-        currentProfile: await this.store.getProfile(userId, userId),
-        episodeSummaries: recent.map((episode) => episode.content),
-        chatType: this.chatTypes.get(chatId) === 'p2p' ? 'p2p' : 'group',
-        l2Rules: await loadL2Rules(this.config.privacyRulesPath),
-      }),
-      sandbox: tiers.includes('read-only') ? 'read-only' : this.registry.effectiveSandbox(agentId),
-      cwd: path.join(this.config.agentCwd, MEMORY_WORKDIR),
-    });
+    const outcome = await this.runMemoryPrompt(buildProfileDistillationPrompt({
+      userId,
+      currentProfile: await this.store.getProfile(userId, userId),
+      episodeSummaries: recent.map((episode) => episode.content),
+      chatType: this.chatTypes.get(chatId) === 'p2p' ? 'p2p' : 'group',
+      l2Rules: await loadL2Rules(this.config.privacyRulesPath),
+    }));
     if (!outcome.ok) {
       this.log(`[memory] profile distillation failed: ${outcome.failure ?? 'unknown'}`);
       return { status: 'error', reason: outcome.failure ?? 'agent run failed' };
@@ -353,15 +354,34 @@ export class MemoryService {
     return record?.boundary ?? null;
   };
 
-  private async summarise(chatId: string, threadId: string | undefined, messages: Parameters<typeof buildFlushPrompt>[1]): Promise<string> {
+  /**
+   * One run of the memory agent with no session, on its summary model. A summary model that fails
+   * (a name the CLI no longer knows, say) must not stop memory from working, so that run is repeated
+   * once on the agent's default model.
+   */
+  private async runMemoryPrompt(prompt: string, useSummaryModel = true): Promise<TurnOutcome> {
     const agentId = this.config.memoryAgent;
     const tiers = this.registry.get(agentId)?.capabilities.sandboxLevels ?? [];
-    const outcome = await this.runner.runOnce({
+    const run = (model: string | null): Promise<TurnOutcome> => this.runner.runOnce({
       agentId,
-      prompt: buildFlushPrompt(chatId, messages, threadId),
+      prompt,
+      model,
       sandbox: tiers.includes('read-only') ? 'read-only' : this.registry.effectiveSandbox(agentId),
       cwd: path.join(this.config.agentCwd, MEMORY_WORKDIR),
     });
+    const summaryModel = useSummaryModel ? this.registry.summaryModel(agentId) : null;
+    const outcome = await run(summaryModel);
+    const sameModel = this.registry.resolveModel(agentId, summaryModel) === this.registry.resolveModel(agentId, null);
+    // Only failures another model could cure: not a missing CLI, a cancelled run, one that ran out of time,
+    // or an account that is not signed in or is being throttled.
+    const notTheModel: Array<TurnOutcome['failure']> = ['agent-unavailable', 'aborted', 'timeout', 'spawn', 'auth', 'rate-limit'];
+    if (outcome.ok || sameModel || notTheModel.includes(outcome.failure)) return outcome;
+    this.log(`[memory] the summary model of ${agentId} failed (${outcome.failure ?? 'unknown'}); running once more on its default model`);
+    return run(null);
+  }
+
+  private async summarise(chatId: string, threadId: string | undefined, messages: Parameters<typeof buildFlushPrompt>[1], useSummaryModel: boolean): Promise<string> {
+    const outcome = await this.runMemoryPrompt(buildFlushPrompt(chatId, messages, threadId), useSummaryModel);
     if (!outcome.ok) throw new Error(`${outcome.agentDisplayName}: ${outcome.failure ?? 'failed'}${outcome.errorSummary ? ` (${outcome.errorSummary})` : ''}`);
     return outcome.text;
   }

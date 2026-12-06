@@ -85,7 +85,11 @@ export async function runDoctor(deps: DoctorDeps): Promise<{ ok: boolean; lines:
     const memoryAgent = registry.status(config.memoryAgent);
     if (!memoryAgent) warn(`LARK_MEMORY_AGENT 指向未知的 agent：${config.memoryAgent}，记忆归档会一直失败`);
     else if (!memoryAgent.available) warn(`LARK_MEMORY_AGENT 指向的 agent 当前不可用：${config.memoryAgent}，记忆归档会失败`);
-    else pass(`记忆：已开启，由 ${config.memoryAgent} 归档`);
+    else {
+      const summaryModel = registry.summaryModel(config.memoryAgent);
+      const resolved = summaryModel ? registry.resolveModel(config.memoryAgent, summaryModel) : null;
+      pass(`记忆：已开启，由 ${config.memoryAgent} 归档，${resolved ? `摘要用模型 ${resolved}` : '摘要用它的默认模型'}`);
+    }
   } else {
     pass('记忆：已关闭');
   }

@@ -72,10 +72,11 @@ export async function editMessageViaRaw(
   raw: Lark.Client,
   request: { messageId: string; text: string },
 ): Promise<void> {
-  await feishuApiCall('lark_transport.message.patch.text', () =>
-    raw.im.v1.message.patch({
+  // Text messages are rewritten with `update`; `patch` only takes cards.
+  await feishuApiCall('lark_transport.message.update.text', () =>
+    raw.im.v1.message.update({
       path: { message_id: request.messageId },
-      data: { content: JSON.stringify({ text: request.text }) },
+      data: { msg_type: 'text', content: JSON.stringify({ text: request.text }) },
     }),
     { retryTimeout: false },
   );

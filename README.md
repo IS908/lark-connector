@@ -104,6 +104,12 @@ tmux new-session -d -s lark-connector 'bash scripts/start.sh'   # 或者常驻
 | `/access` | 查看或修改名单，仅 owner |
 | `/help` | 指令说明 |
 
+## 长任务的进度
+
+一轮运行超过 30 秒时，机器人会发一条进度消息，列出 agent 正在执行的步骤。这条消息之后原地更新，不会刷屏；结束时改成一行：已完成（或已停止、未完成）、共几步、用时多久，然后才是答复。
+
+飞书一条消息最多能编辑 20 次，所以更新会越来越稀：头两次间隔 15 秒，之后每次比上一次长三成。相关设置是 `LARK_PROGRESS_FIRST_DELAY_MS`、`LARK_PROGRESS_MAX_UPDATES`（设 0 关闭）、`LARK_PROGRESS_MIN_INTERVAL_MS`。旧的 `LARK_PROGRESS_MAX_MESSAGES` 已不再使用，写了也不生效。
+
 ## 选哪个 agent
 
 优先级：会话里用 `/agent` 设定的 > `chat-defaults.json` 里给这个群配的 > `LARK_DEFAULT_AGENT`（默认 `codex`）。
@@ -120,7 +126,7 @@ tmux new-session -d -s lark-connector 'bash scripts/start.sh'   # 或者常驻
 
 - **存什么**：对话摘要（按群、按话题）、用户画像（每行一条事实，分公开和私密两层）、技能说明。
 - **存在哪**：数据目录下的 `memories/`，都是 Markdown 文件，可以直接看和改。隐私规则在 `privacy-rules.md`。
-- **怎么产生**：对话先进内存里的缓冲。闲置 3 小时后自动归档，或攒到 200 条时归档，或用 `/flush`、`/new`、切换 agent 时归档。归档由 `LARK_MEMORY_AGENT` 指定的 agent 写一段摘要（默认是全局默认 agent），只读运行。agent 也可以在对话中主动记住一件事。
+- **怎么产生**：对话先进内存里的缓冲。闲置 3 小时后自动归档，或攒到 200 条时归档，或用 `/flush`、`/new`、切换 agent 时归档。归档由 `LARK_MEMORY_AGENT` 指定的 agent 写一段摘要（默认是全局默认 agent），只读运行；摘要和画像提炼可以用该 agent 较便宜的模型（`LARK_AGENT_<ID>_SUMMARY_MODEL`，claude 默认用 `haiku`），见 [`docs/agents.md`](docs/agents.md)。agent 也可以在对话中主动记住一件事。
 - **怎么使用**：每条消息会带上相关的摘要、发送者的画像和技能。单聊带公开和私密两层；群里只带公开层和发送者自己的私密层，通道不会把别人的私密内容带进 prompt。群里换了说话的人，agent 会话会重开，不会续上见过别人私密内容的那个会话。
 - **群里切换 agent**：交接摘要只根据群里实际说过的话整理，不让旧 agent 自己总结，避免把它见过的私密内容写进全群共享的记忆。
 - **隐私**：疑似凭据的内容拒绝入库。命中隐私规则的内容自动归入私密层。

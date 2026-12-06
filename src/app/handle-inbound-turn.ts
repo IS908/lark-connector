@@ -18,7 +18,7 @@ import { buildChatPrompt, NO_REPLY_SENTINEL } from './prompt-builder.js';
 export interface InboundDeps {
   runner: AgentTurnRunner;
   commands: CommandHandler;
-  config: Pick<AppConfig, 'turnsDir' | 'inboxDir' | 'agentRulesFile' | 'progressFirstDelayMs' | 'progressMaxMessages' | 'progressMinIntervalMs'>;
+  config: Pick<AppConfig, 'turnsDir' | 'inboxDir' | 'agentRulesFile' | 'progressFirstDelayMs' | 'progressMaxUpdates' | 'progressMinIntervalMs'>;
   /** Present when memory is on: lets the handler record agent answers and reset what counts as already sent. */
   memory?: {
     recordBotReply(chatId: string, threadId: string | undefined, text: string): void;
@@ -26,6 +26,8 @@ export interface InboundDeps {
     requiredVisibility(message: LarkMessage): { policy: string; senderId?: string } | null;
   };
   sendReply: (request: ReplyRequest) => Promise<ReplySendResult>;
+  /** Rewrites a text message the bot sent earlier. Without it the progress message is sent once and left as it is. */
+  editMessage?: (messageId: string, text: string) => Promise<void>;
   /** Removes the "working on it" reaction from a message that will get no reply. */
   revokeAck: (messageId: string) => void;
   actionHandlers: ActionHandler[];
@@ -79,16 +81,18 @@ export function createInboundHandlers(deps: InboundDeps): {
   const log = deps.log ?? (() => {});
   const handlersByType = new Map(deps.actionHandlers.map((h) => [h.type, h]));
 
-  const safeSend = async (request: ReplyRequest): Promise<boolean> => {
+  /** Sends and never throws. Resolves with the ids of the messages that went out, or null when the send failed. */
+  const sendForIds = async (request: ReplyRequest): Promise<string[] | null> => {
     try {
       const result = await deps.sendReply(request);
       if (result.isError) log(`[inbound] reply failed: ${result.errorText ?? result.statusText}`);
-      return !result.isError;
+      return result.isError ? null : result.messageIds ?? [];
     } catch (err) {
       log(`[inbound] reply failed: ${err instanceof Error ? err.message : String(err)}`);
-      return false;
+      return null;
     }
   };
+  const safeSend = async (request: ReplyRequest): Promise<boolean> => (await sendForIds(request)) !== null;
 
   const routed = (message: LarkMessage, text: string): ReplyRequest => ({
     chat_id: message.chatId,
@@ -173,9 +177,21 @@ export function createInboundHandlers(deps: InboundDeps): {
       let channel: ActionChannel | null = null;
       const progress = new ProgressReporter({
         firstDelayMs: deps.config.progressFirstDelayMs,
-        maxMessages: isReaction ? 0 : deps.config.progressMaxMessages,
+        maxUpdates: isReaction ? 0 : deps.config.progressMaxUpdates,
         minIntervalMs: deps.config.progressMinIntervalMs,
-        send: async (text) => { await safeSend({ ...routed(message, text), routing: 'standalone' }); },
+        // Plain text on purpose: that is the form that can be rewritten in place afterwards.
+        send: async (text) => {
+          const ids = await sendForIds({ ...routed(message, text), routing: 'standalone', format: 'text' });
+          return deps.editMessage ? ids?.[0] ?? null : null;
+        },
+        edit: async (messageId, text) => {
+          try {
+            await deps.editMessage?.(messageId, text);
+          } catch (err) {
+            log(`[inbound] progress update failed: ${err instanceof Error ? err.message : String(err)}`);
+            throw err;
+          }
+        },
       });
 
       try {
@@ -205,7 +221,8 @@ export function createInboundHandlers(deps: InboundDeps): {
           scratchDir: actionChannel.dir,
           onEvent: (event) => progress.onEvent(event),
         });
-        progress.stop();
+        // Closed before the answer goes out, so the chat reads: progress ended, then the answer.
+        await progress.finish(outcome.ok ? 'done' : outcome.failure === 'aborted' ? 'stopped' : 'failed');
         log(`[inbound] turn done message=${message.messageId} chat=${message.chatId} agent=${outcome.agentId} model=${outcome.model ?? 'default'}`
           + ` ok=${outcome.ok}${outcome.failure ? ` failure=${outcome.failure}` : ''} new_session=${outcome.newSession}`
           + ` context_reset=${outcome.contextReset} in=${outcome.usage.inputTokens ?? '?'} out=${outcome.usage.outputTokens ?? '?'} ms=${outcome.durationMs}`
@@ -241,6 +258,7 @@ export function createInboundHandlers(deps: InboundDeps): {
         }
       } catch (err) {
         log(`[inbound] turn failed for message ${message.messageId}: ${err instanceof Error ? err.message : String(err)}`);
+        await progress.finish('failed');
         deps.memory?.resetInjection(message.chatId, message.threadId);
         if (!isReaction) await safeSend(routed(message, '处理这条消息时出错了，请稍后再试。'));
       } finally {

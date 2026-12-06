@@ -101,6 +101,11 @@ export interface AgentAdapter {
   readonly capabilities: AgentCapabilities;
   /** Aliases the adapter ships with; configuration aliases take precedence. */
   readonly defaultModelAliases?: Record<string, string>;
+  /**
+   * A cheaper model of this agent that is good enough to write memory summaries. Configuration takes
+   * precedence. Leave it out when the CLI has no name for one that stays valid across versions.
+   */
+  readonly defaultSummaryModel?: string;
   buildInvocation(req: AgentTurnRequest): AgentInvocation;
   createEventParser(req: AgentTurnRequest): AgentEventParser;
   classifyFailure(exit: AgentExit): AgentFailureKind;

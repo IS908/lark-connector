@@ -10,6 +10,8 @@ export interface AgentSettings {
   enabled: boolean;
   command: string | null;
   model: string | null;
+  /** Model for memory summaries and profile distillation; null leaves the choice to the adapter. */
+  summaryModel: string | null;
   modelAliases: Record<string, string>;
   sandbox: SandboxLevel | null;
   inheritUserConfig: boolean;
@@ -47,7 +49,7 @@ export interface AppConfig {
   agents: Record<string, AgentSettings>;
 
   progressFirstDelayMs: number;
-  progressMaxMessages: number;
+  progressMaxUpdates: number;
   progressMinIntervalMs: number;
 
   ackEmoji: string;
@@ -129,6 +131,7 @@ function parseItem(item: ConfigItem, envName: string, raw: string | undefined, c
       const n = Number(value);
       if (!Number.isSafeInteger(n)) fail(envName, 'must be an integer');
       if (item.min !== undefined && n < item.min) fail(envName, `must be >= ${item.min}`);
+      if (item.max !== undefined && n > item.max) fail(envName, `must be <= ${item.max}`);
       return n;
     }
     case 'float': {

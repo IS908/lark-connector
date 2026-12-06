@@ -16,18 +16,25 @@ const msg = (over: Partial<LarkMessage> = {}): LarkMessage => ({
   messageType: 'text', rawContent: '', ...over,
 });
 
-async function setup(spawn: SpawnFn, opts: { env?: Record<string, string>; agents?: Record<string, FakeAdapterOptions>; actionHandlers?: ActionHandler[] } = {}) {
+async function setup(spawn: SpawnFn, opts: { env?: Record<string, string>; agents?: Record<string, FakeAdapterOptions>; actionHandlers?: ActionHandler[]; noEdit?: boolean; hangEdit?: boolean } = {}) {
   const kit = await makeKit({ spawn, agents: opts.agents ?? { a: {}, b: {}, c: {} }, env: { LARK_AGENT_RULES_FILE: '', LARK_OWNER_OPEN_ID: 'ou_owner', ...opts.env } });
   const sent: ReplyRequest[] = [];
   const revoked: string[] = [];
+  /** Everything that reached the chat, in order: new messages and rewrites of earlier ones. */
+  const timeline: string[] = [];
   const access = { snapshot: () => ({ allowed_user_ids: [], allowed_chat_ids: [], group_no_mention_chat_ids: [] }), mutate: async () => ({ changed: false, snapshot: access.snapshot() }) };
   const commands = new CommandHandler({ runner: kit.runner, registry: kit.registry, sessions: kit.sessions, chatDefaults: kit.chatDefaults, access, config: kit.config });
   const handlers = createInboundHandlers({
     runner: kit.runner, commands, config: kit.config, actionHandlers: opts.actionHandlers ?? [],
-    sendReply: async (request) => { sent.push(request); return { sentCount: 1, statusText: 'sent', messageIds: [`om_reply_${sent.length}`] }; },
+    sendReply: async (request) => {
+      sent.push(request);
+      timeline.push(`send om_reply_${sent.length}: ${request.text}`);
+      return { sentCount: 1, statusText: 'sent', messageIds: [`om_reply_${sent.length}`] };
+    },
+    ...(opts.noEdit ? {} : { editMessage: async (messageId: string, text: string) => { timeline.push(`edit ${messageId}: ${text}`); if (opts.hangEdit) await new Promise(() => {}); } }),
     revokeAck: (messageId) => { revoked.push(messageId); },
   });
-  return { kit, sent, revoked, ...handlers };
+  return { kit, sent, revoked, timeline, ...handlers };
 }
 /** Fake process: answers with the adapter's own marker so cross-talk would show. */
 const echoAgent: SpawnFn = async (opts) => okRun(`sid-${opts.invocation.command}`, `reply from ${opts.invocation.command}`);
@@ -215,6 +222,72 @@ test('a reaction turn sends no progress messages and its text is never read as a
   await message(reaction);
   await tick(10);
   assert.deepEqual(sent, []);
+});
+
+const fastProgress = { LARK_PROGRESS_FIRST_DELAY_MS: '0', LARK_PROGRESS_MIN_INTERVAL_MS: '0' };
+const step = (name: string) => ({ kind: 'tool', phase: 'start', name } as const);
+
+test('progress takes one message: sent once, rewritten for later steps, closed before the answer', async () => {
+  const { sent, timeline, message } = await setup(async (opts) => {
+    opts.onEvent?.(step('shell'));
+    await tick(5);
+    opts.onEvent?.(step('read'));
+    await tick(5);
+    return okRun('sid', 'the answer');
+  }, { env: fastProgress });
+  await message(msg());
+  assert.deepEqual(timeline.map((line) => line.replace(/用时 .*/, '用时 T')), [
+    'send om_reply_1: 处理中 · 已执行 1 步\n· shell',
+    'edit om_reply_1: 处理中 · 已执行 2 步\n· shell\n· read',
+    'edit om_reply_1: 已完成 · 共 2 步 · 用时 T',
+    'send om_reply_2: the answer',
+  ]);
+  assert.equal(sent[0].routing, 'standalone');
+  assert.equal(sent[0].format, 'text', 'a card could not be rewritten as text');
+});
+
+test('progress closes as stopped or unfinished when the turn does not end normally', async () => {
+  const failing = await setup(async (opts) => { opts.onEvent?.(step('shell')); await tick(5); return failedRun('boom', 'kaboom'); }, { env: fastProgress });
+  await failing.message(msg());
+  assert.match(failing.timeline[1], /^edit om_reply_1: 未完成 · 共 1 步/);
+
+  const gate = deferred<void>();
+  const stopped = await setup(async (opts) => {
+    opts.onEvent?.(step('shell'));
+    return new Promise((resolve) => { opts.signal?.addEventListener('abort', () => resolve(processResult({ aborted: true, exitCode: null }))); gate.resolve(); });
+  }, { env: fastProgress });
+  const running = stopped.message(msg());
+  await gate.promise;
+  await tick(5);
+  assert.equal(await stopped.intercept(msg({ text: '/stop' })), true);
+  await running;
+  assert.ok(stopped.timeline.some((line) => /^edit om_reply_1: 已停止 · 共 1 步/.test(line)), stopped.timeline.join(' | '));
+});
+
+test('a progress update that hangs does not hold back the answer', async () => {
+  const { timeline, message } = await setup(async (opts) => {
+    opts.onEvent?.(step('shell'));
+    await tick(5);
+    opts.onEvent?.(step('read'));
+    await tick(5);
+    return okRun('sid', 'the answer');
+  }, { env: fastProgress, hangEdit: true });
+  const started = Date.now();
+  await message(msg());
+  assert.equal(timeline.at(-1), 'send om_reply_2: the answer');
+  assert.ok(Date.now() - started < 4000, 'bounded wait');
+});
+
+test('without a way to rewrite messages, progress is one message and stays as sent', async () => {
+  const { timeline, message } = await setup(async (opts) => {
+    opts.onEvent?.(step('shell'));
+    await tick(5);
+    opts.onEvent?.(step('read'));
+    await tick(5);
+    return okRun('sid', 'the answer');
+  }, { env: fastProgress, noEdit: true });
+  await message(msg());
+  assert.deepEqual(timeline, ['send om_reply_1: 处理中 · 已执行 1 步\n· shell', 'send om_reply_2: the answer']);
 });
 
 test('the prompt carries rules on a new session only, attachments, and action instructions', async () => {

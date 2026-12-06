@@ -14,6 +14,10 @@ test('capabilities', () => {
   });
 });
 
+test('summaries default to the small model alias', () => {
+  assert.equal(claudeAdapter.defaultSummaryModel, 'haiku');
+});
+
 test('read-only argv', () => {
   const inv = claudeAdapter.buildInvocation(req({ sandbox: 'read-only' }));
   assert.equal(inv.command, 'claude');

@@ -4,6 +4,7 @@ export interface FakeAdapterOptions {
   capabilities?: Partial<AgentCapabilities>;
   probe?: { available: boolean; version?: string; detail?: string };
   defaultModelAliases?: Record<string, string>;
+  defaultSummaryModel?: string;
   classify?: (exit: AgentExit) => AgentFailureKind;
 }
 
@@ -18,6 +19,7 @@ export function fakeAdapter(id: string, opts: FakeAdapterOptions = {}): AgentAda
       sandboxEnforcement: 'os', isolation: true, listModels: false, readDeny: 'enforced', ...opts.capabilities,
     },
     defaultModelAliases: opts.defaultModelAliases,
+    ...(opts.defaultSummaryModel ? { defaultSummaryModel: opts.defaultSummaryModel } : {}),
     requests,
     buildInvocation(req) {
       requests.push(req);

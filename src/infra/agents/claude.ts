@@ -175,6 +175,8 @@ function classifyFailure(exit: AgentExit): AgentFailureKind {
 export const claudeAdapter: AgentAdapter = {
   id: 'claude',
   displayName: 'Claude',
+  // An alias the CLI keeps pointing at its current small model.
+  defaultSummaryModel: 'haiku',
   capabilities: {
     resume: true,
     imageInput: 'path-in-prompt',

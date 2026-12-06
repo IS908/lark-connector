@@ -21,7 +21,7 @@ export interface AgentStatus {
 }
 
 const DEFAULT_SETTINGS: AgentSettings = {
-  enabled: true, command: null, model: null, modelAliases: {}, sandbox: null, inheritUserConfig: false, maxConcurrent: null,
+  enabled: true, command: null, model: null, summaryModel: null, modelAliases: {}, sandbox: null, inheritUserConfig: false, maxConcurrent: null,
 };
 
 /**
@@ -90,6 +90,14 @@ export class AgentRegistry {
       : Object.hasOwn(builtin, requested) ? builtin[requested]
       : requested;
     return isSafeModelName(resolved) ? resolved : null;
+  }
+
+  /**
+   * The model name to ask for when this agent writes a memory summary: the configured one, else the
+   * adapter's own, else null (the agent's default model). Pass it through `resolveModel` like a typed name.
+   */
+  summaryModel(id: string): string | null {
+    return this.settings(id).summaryModel ?? this.adapters.get(id)?.defaultSummaryModel ?? null;
   }
 
   private async evaluate(adapter: AgentAdapter): Promise<AgentStatus> {

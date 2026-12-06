@@ -16,7 +16,7 @@ beforeEach(() => { fs.rmSync(appConfig.jobsDir, { recursive: true, force: true }
 async function makeApp(spawn: SpawnFn, over: Partial<typeof appConfig> = {}) {
   const a = fakeAdapter('a');
   const b = fakeAdapter('b');
-  const config = { ...appConfig, defaultAgent: 'a', agentRulesFile: null, progressMaxMessages: 0, memoryEnabled: false, ...over };
+  const config = { ...appConfig, defaultAgent: 'a', agentRulesFile: null, progressMaxUpdates: 0, memoryEnabled: false, ...over };
   const app: App = await createApp({ config, adapters: [a, b], spawn, log: () => {} });
   const sent: Array<{ method: string; chatId?: string; content: string }> = [];
   const im = (app.channel.getClient() as any).im.v1;

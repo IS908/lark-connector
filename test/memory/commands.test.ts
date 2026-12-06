@@ -123,6 +123,27 @@ test('/agent --fresh archives in the background and does not delay the reply', a
   assert.equal(episodes(kit).length, 1);
 });
 
+test('only a summary that is handed to the next agent stays on the default model; plain archiving at a switch does not', async () => {
+  const env = { LARK_AGENT_A_MODEL: 'big', LARK_AGENT_A_SUMMARY_MODEL: 'small' };
+  const summary: SpawnFn = async () => okRun('s', 'They agreed to ship on Friday.');
+
+  const fresh = await setup(summary, { env });
+  fresh.memory.recordUserMessage(msg({ text: 'can we ship on Friday?' }));
+  await fresh.run('/agent b --fresh');
+  await tick(30);
+  assert.deepEqual(fresh.kit.adapters.a.requests.map((r) => r.model), ['small'], 'nothing is handed over: an ordinary memory summary');
+
+  const group = await setup(summary, { env });
+  group.memory.recordUserMessage(msg({ text: 'can we ship on Friday?', chatType: 'group' }));
+  await group.run('/agent b', { chatType: 'group' });
+  assert.deepEqual(group.kit.adapters.a.requests.map((r) => r.model), ['big'], 'this summary is what the next agent starts from');
+
+  const renewed = await setup(summary, { env });
+  renewed.memory.recordUserMessage(msg({ text: 'can we ship on Friday?' }));
+  await renewed.run('/new');
+  assert.deepEqual(renewed.kit.adapters.a.requests.map((r) => r.model), ['small'], '/new archives: an ordinary memory summary');
+});
+
 test('/memory in p2p shows both tiers with ids; in a group shows public only; never another user\'s lines', async () => {
   const { store, run } = await setup(async () => okRun('s', 'x'));
   await store.saveProfile('ou_alice', '- prefers short answers', 'public');
