@@ -7,7 +7,7 @@ test('capabilities and default aliases', () => {
   assert.equal(agyAdapter.id, 'agy');
   assert.deepEqual(agyAdapter.capabilities, {
     resume: true, imageInput: 'path-in-prompt', sandboxLevels: ['read-only', 'workspace-write', 'full-access'],
-    sandboxEnforcement: 'rules', isolation: false, listModels: true, readDeny: 'none',
+    sandboxEnforcement: 'rules', isolation: false, listModels: true, readDeny: 'none', keepsAddedDirs: true,
   });
   assert.equal(agyAdapter.defaultModelAliases?.neon, 'gemini-4-neon-high');
 });
@@ -90,4 +90,13 @@ test('classifyFailure', () => {
 test('parseModelList keeps only tab-separated rows', () => {
   assert.deepEqual(parseModelList('Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\n\nplain line\n'),
     [{ id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' }]);
+});
+
+test('at full access no directory is added: the agent can reach everything anyway, and added directories have two costs', () => {
+  // Measured on 1.5.25: the CLI runs shell commands in an added directory instead of the working directory,
+  // and keeps every added directory for the rest of the conversation, failing all commands once one is gone.
+  const inv = agyAdapter.buildInvocation(req({ sandbox: 'full-access', extraWritableDirs: ['/w'], extraReadableDirs: ['/r'] }));
+  assert.equal(inv.args.includes('--add-dir'), false);
+  const sandboxed = agyAdapter.buildInvocation(req({ sandbox: 'workspace-write', extraWritableDirs: ['/w'], extraReadableDirs: ['/r'] }));
+  assert.deepEqual(sandboxed.args.filter((a, i) => sandboxed.args[i - 1] === '--add-dir'), ['/w', '/r']);
 });

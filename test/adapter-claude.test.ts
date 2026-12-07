@@ -10,7 +10,7 @@ test('capabilities', () => {
   assert.equal(claudeAdapter.id, 'claude');
   assert.deepEqual(claudeAdapter.capabilities, {
     resume: true, imageInput: 'path-in-prompt', sandboxLevels: ['read-only', 'workspace-write', 'full-access'],
-    sandboxEnforcement: 'os', isolation: true, listModels: false, readDeny: 'enforced',
+    sandboxEnforcement: 'os', isolation: true, listModels: false, readDeny: 'enforced', keepsAddedDirs: false,
   });
 });
 

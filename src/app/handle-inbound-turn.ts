@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { AppConfig } from '../config.js';
 import { chatDirName } from '../domain/chat-files.js';
 import { parseCommand } from '../domain/commands.js';
-import { sessionThreadId } from '../domain/session.js';
+import { buildSessionKey, sessionThreadId } from '../domain/session.js';
 import {
   createActionChannel, readActions, type ActionChannel, type ActionContext, type ActionHandler,
 } from '../infra/actions/action-channel.js';
@@ -123,7 +123,7 @@ export function createInboundHandlers(deps: InboundDeps): {
       senderId: message.senderId,
       cwd: outcome.cwd,
       currentImagePaths: imagePathsOf(message),
-      ownDirs: [outcome.cwd, channel.dir, ...await chatInboxDirs(message.chatId)],
+      ownDirs: [...new Set([outcome.cwd, channel.dir, ...(outcome.grantedDirs ?? []), ...await chatInboxDirs(message.chatId)])],
     };
     for (const action of actions) {
       const handler = handlersByType.get(action.type);
@@ -196,7 +196,8 @@ export function createInboundHandlers(deps: InboundDeps): {
       });
 
       try {
-        channel = await createActionChannel(deps.config.turnsDir, deps.actionHandlers);
+        // Keyed by conversation: an agent that keeps the directories it was given needs one that still exists on later turns.
+        channel = await createActionChannel(deps.config.turnsDir, deps.actionHandlers, buildSessionKey(message.chatId, sessionThreadId(message)));
         const actionChannel = channel;
         const images = imagePathsOf(message);
         // Every turn, not only when this message has attachments: a file sent earlier stays readable.
@@ -217,6 +218,7 @@ export function createInboundHandlers(deps: InboundDeps): {
           }),
           imagePaths: images,
           extraWritableDirs: [actionChannel.dir],
+          conversationDir: actionChannel.conversationDir,
           extraReadableDirs: inboxDirs,
           visibility: deps.memory?.requiredVisibility(message) ?? null,
           env: actionChannel.env,

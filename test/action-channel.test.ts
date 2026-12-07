@@ -145,3 +145,84 @@ test('a FIFO in place of the actions file does not block the connector', async (
   assert.deepEqual(actions, []);
   assert.match(rejected[0].reason, /regular file/);
 });
+
+test('turns of one conversation share a parent directory that outlives them; each turn has its own inside it', async () => {
+  const root = turnsDir();
+  const first = await createActionChannel(root, TYPES, 'chat:oc_1');
+  const second = await createActionChannel(root, TYPES, 'chat:oc_1');
+  const other = await createActionChannel(root, TYPES, 'chat:oc_1:thread:omt_x');
+  assert.equal(first.conversationDir, second.conversationDir);
+  assert.notEqual(first.conversationDir, other.conversationDir);
+  assert.equal(path.dirname(first.conversationDir), root);
+  assert.equal(path.dirname(first.dir), first.conversationDir);
+  assert.notEqual(first.dir, second.dir);
+  assert.equal(first.filePath, path.join(first.dir, 'actions.jsonl'));
+  assert.doesNotMatch(path.basename(first.conversationDir), /oc_1/, 'the directory name does not spell out the chat');
+  assert.equal(fs.statSync(first.conversationDir).mode & 0o777, 0o700);
+
+  await first.cleanup();
+  assert.deepEqual([fs.existsSync(first.dir), fs.existsSync(second.dir), fs.existsSync(first.conversationDir)], [false, true, true],
+    'a turn removes its own directory only: some agents keep every directory they were given for the rest of the conversation');
+  await second.cleanup();
+  assert.equal(fs.existsSync(first.conversationDir), true);
+
+  // The same path again after everything was swept away.
+  fs.rmSync(first.conversationDir, { recursive: true });
+  const again = await createActionChannel(root, TYPES, 'chat:oc_1');
+  assert.equal(again.conversationDir, first.conversationDir);
+  assert.equal(fs.existsSync(again.conversationDir), true);
+});
+
+test('without a conversation, the turn directory is its own parent', async () => {
+  const ch = await createActionChannel(turnsDir(), TYPES);
+  assert.equal(ch.conversationDir, ch.dir);
+});
+
+test('sweepStaleTurns also clears what crashed turns left inside conversation directories, and old empty conversation directories', async () => {
+  const root = turnsDir();
+  const stale = await createActionChannel(root, TYPES, 'chat:oc_stale');
+  const live = await createActionChannel(root, TYPES, 'chat:oc_live');
+  const idle = await createActionChannel(root, TYPES, 'chat:oc_idle');
+  await idle.cleanup();
+  const past = new Date(Date.now() - 13 * 3600 * 1000);
+  fs.utimesSync(stale.dir, past, past);
+  fs.utimesSync(idle.conversationDir, past, past);
+  assert.equal(await sweepStaleTurns(root, 12 * 3600 * 1000), 2);
+  assert.deepEqual([fs.existsSync(stale.dir), fs.existsSync(live.dir), fs.existsSync(idle.conversationDir), fs.existsSync(live.conversationDir)], [false, true, false, true]);
+});
+
+test('the sweep only looks where the connector itself creates directories', async () => {
+  const root = turnsDir();
+  const victim = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-victim-'));
+  fs.mkdirSync(path.join(victim, 'turn-old-project'));
+  fs.writeFileSync(path.join(victim, 'turn-old-project', 'keep.txt'), 'x');
+  const ch = await createActionChannel(root, TYPES, 'chat:oc_1');
+  // What an agent with write access to its conversation directory could plant.
+  fs.symlinkSync(victim, path.join(ch.conversationDir, 'c-0123456789abcdef01234567'));
+  fs.symlinkSync(victim, path.join(root, 'c-not-ours'));
+  fs.symlinkSync(victim, path.join(root, 'c-0123456789abcdef01234567'));
+  fs.mkdirSync(path.join(ch.conversationDir, 'c-aaaaaaaaaaaaaaaaaaaaaaaa', 'turn-nested'), { recursive: true });
+  const past = new Date(Date.now() - 13 * 3600 * 1000);
+  for (const p of [path.join(victim, 'turn-old-project'), path.join(ch.conversationDir, 'c-aaaaaaaaaaaaaaaaaaaaaaaa', 'turn-nested'), ch.dir]) fs.utimesSync(p, past, past);
+  assert.equal(await sweepStaleTurns(root, 12 * 3600 * 1000), 1, 'only the stale turn directory of the conversation');
+  assert.equal(fs.existsSync(path.join(victim, 'turn-old-project', 'keep.txt')), true, 'nothing outside is touched through a link');
+  assert.equal(fs.existsSync(path.join(ch.conversationDir, 'c-aaaaaaaaaaaaaaaaaaaaaaaa', 'turn-nested')), true, 'no descent below a conversation directory');
+});
+
+test('a conversation directory that is swept away while a turn is being set up is simply created again', async () => {
+  const root = turnsDir();
+  const first = await createActionChannel(root, TYPES, 'chat:oc_1');
+  await first.cleanup();
+  const realMkdtemp = fs.promises.mkdtemp;
+  let calls = 0;
+  (fs.promises as { mkdtemp: unknown }).mkdtemp = async (...args: Parameters<typeof realMkdtemp>) => {
+    if (++calls === 1) fs.rmSync(first.conversationDir, { recursive: true, force: true }); // the sweep lands here
+    return realMkdtemp(...args);
+  };
+  try {
+    const again = await createActionChannel(root, TYPES, 'chat:oc_1');
+    assert.equal(fs.existsSync(again.filePath), true);
+  } finally {
+    (fs.promises as { mkdtemp: unknown }).mkdtemp = realMkdtemp;
+  }
+});

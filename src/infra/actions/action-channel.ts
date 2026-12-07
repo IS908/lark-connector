@@ -1,5 +1,5 @@
 // Ported from codex-lark-plugin v2.22.0: src/codex-exec-action-channel.ts (mechanism kept, names made agent-neutral)
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -19,6 +19,11 @@ export interface ActionChannel {
   dir: string;
   filePath: string;
   token: string;
+  /**
+   * Shared by the turns of the conversation and at the same path on every turn, for an agent that keeps
+   * the directories it was given. Equal to `dir` when the channel was created without a conversation.
+   */
+  conversationDir: string;
   /** Environment for the agent child: where the file is and the per-turn token. */
   env: Record<string, string>;
   promptInstructions: string;
@@ -48,7 +53,7 @@ export interface ActionContext {
   currentImagePaths: string[];
   /** 'p2p' for a direct chat, 'group' otherwise. Absent when not known; treated as a group. */
   chatType?: string;
-  /** The turn's own directories: work directory, per-turn directory, the chat's attachments. Absent means only `cwd`. */
+  /** The turn's own directories: work directory, per-turn directory, any other directory its agent was given, the chat's attachments. Absent means only `cwd`. */
   ownDirs?: string[];
 }
 
@@ -83,15 +88,44 @@ function instructions(types: ActionType[]): string {
   ].join('\n');
 }
 
-export async function createActionChannel(turnsDir: string, types: ActionType[]): Promise<ActionChannel> {
+/** Prefix of the directory the turns of one conversation share. */
+const CONVERSATION_PREFIX = 'c-';
+
+/**
+ * Creates the directory of one turn and the file through which the agent asks for actions.
+ *
+ * With a `conversation` (the session key), the turn's directory is created inside a directory that
+ * all turns of that conversation share and that is at the same path on every turn. That parent is for
+ * agent CLIs that keep every directory they were given for the rest of the conversation and refuse
+ * to run commands once one of them no longer exists: a directory that disappears after each turn
+ * would break every later turn. Other agents are given the turn's own directory.
+ */
+export async function createActionChannel(turnsDir: string, types: ActionType[], conversation?: string): Promise<ActionChannel> {
   await fs.mkdir(turnsDir, { recursive: true, mode: 0o700 });
-  const dir = await fs.mkdtemp(path.join(turnsDir, 'turn-'));
+  // Named by a digest: the same path for the same conversation every time, without spelling out the chat.
+  const parent = conversation
+    ? path.join(turnsDir, `${CONVERSATION_PREFIX}${createHash('sha256').update(conversation).digest('hex').slice(0, 24)}`)
+    : turnsDir;
+  if (conversation) {
+    await fs.mkdir(parent, { recursive: true, mode: 0o700 });
+    await fs.chmod(parent, 0o700);
+  }
+  let dir: string;
+  try {
+    dir = await fs.mkdtemp(path.join(parent, 'turn-'));
+  } catch (err) {
+    // The sweep may remove an idle conversation directory between the two steps: make it again, once.
+    if (!conversation || (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    await fs.mkdir(parent, { recursive: true, mode: 0o700 });
+    dir = await fs.mkdtemp(path.join(parent, 'turn-'));
+  }
   await fs.chmod(dir, 0o700);
   const filePath = path.join(dir, 'actions.jsonl');
   await fs.writeFile(filePath, '', { mode: 0o600 });
   const token = randomUUID();
   return {
     dir,
+    conversationDir: conversation ? parent : dir,
     filePath,
     token,
     env: { LARK_ACTIONS_FILE: filePath, LARK_ACTIONS_TOKEN: token },
@@ -186,24 +220,52 @@ export async function readActions(channel: ActionChannel): Promise<ReadActionsRe
 }
 
 /** Removes turn directories left behind by crashed or killed turns. Returns how many were removed. */
-export async function sweepStaleTurns(turnsDir: string, maxAgeMs: number = DEFAULT_STALE_TURN_MS, prefix: string = 'turn-'): Promise<number> {
-  let names: string[];
-  try {
-    names = await fs.readdir(turnsDir);
-  } catch {
-    return 0;
-  }
+/** Real directories named `prefix…` directly inside `dir` that have not changed for `maxAgeMs`: removed, with their contents. */
+async function removeStaleDirs(dir: string, maxAgeMs: number, prefix: string): Promise<number> {
+  const names = await fs.readdir(dir).catch(() => [] as string[]);
   let removed = 0;
   for (const name of names) {
     if (!name.startsWith(prefix)) continue;
-    const dir = path.join(turnsDir, name);
+    const entry = path.join(dir, name);
     try {
-      const stat = await fs.stat(dir);
+      // lstat: a link is never followed, so nothing outside is ever removed through one.
+      const stat = await fs.lstat(entry);
       if (!stat.isDirectory() || Date.now() - stat.mtimeMs < maxAgeMs) continue;
-      await fs.rm(dir, { recursive: true, force: true });
+      await fs.rm(entry, { recursive: true, force: true });
       removed++;
     } catch {
       // raced with a turn finishing; nothing to do
+    }
+  }
+  return removed;
+}
+
+const CONVERSATION_DIR_NAME = /^c-[0-9a-f]{24}$/;
+
+/**
+ * Removes what crashed turns left behind: stale `prefix…` directories directly in `turnsDir`, and — for
+ * turn directories — the stale ones inside each conversation directory, plus conversation directories
+ * that are empty and have been for `maxAgeMs` (the next turn of that conversation makes its own again).
+ * It only looks at the two levels the connector itself creates and never follows a link: an agent can
+ * write inside a conversation directory.
+ */
+export async function sweepStaleTurns(turnsDir: string, maxAgeMs: number = DEFAULT_STALE_TURN_MS, prefix: string = 'turn-'): Promise<number> {
+  let removed = await removeStaleDirs(turnsDir, maxAgeMs, prefix);
+  if (prefix !== 'turn-') return removed;
+  const names = await fs.readdir(turnsDir).catch(() => [] as string[]);
+  for (const name of names) {
+    if (!CONVERSATION_DIR_NAME.test(name)) continue;
+    const dir = path.join(turnsDir, name);
+    try {
+      if (!(await fs.lstat(dir)).isDirectory()) continue;
+      removed += await removeStaleDirs(dir, maxAgeMs, prefix);
+      const stat = await fs.lstat(dir);
+      if (Date.now() - stat.mtimeMs >= maxAgeMs && (await fs.readdir(dir)).length === 0) {
+        await fs.rmdir(dir);
+        removed++;
+      }
+    } catch {
+      // raced with a turn being set up or finishing; nothing to do
     }
   }
   return removed;

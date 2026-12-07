@@ -94,6 +94,7 @@ export const codexAdapter: AgentAdapter = {
     listModels: false,
     // Measured on 0.170.0: a workspace-write run reads files anywhere, and there is no flag to deny paths.
     readDeny: 'none',
+    keepsAddedDirs: false,
   },
   buildInvocation,
   createEventParser,

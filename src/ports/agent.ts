@@ -23,6 +23,11 @@ export interface AgentCapabilities {
   listModels: boolean;
   /** Whether the agent can be kept from reading given files and directories: 'enforced' or not at all. */
   readDeny: 'enforced' | 'none';
+  /**
+   * The CLI keeps every directory it was given for the rest of the conversation and stops running
+   * commands once one of them is gone. Such an agent is given a directory that outlives the turn.
+   */
+  keepsAddedDirs: boolean;
 }
 
 export interface AgentTurnRequest {

@@ -246,6 +246,41 @@ test('a reply under a task report runs in that report\'s conversation, commands 
   assert.match(sent.at(-1)!.text, /Fake b/, '/agent under the report describes that conversation');
 });
 
+test('an agent that keeps the directories it was given gets one that outlives the turn, the same for the whole conversation', async () => {
+  // Such a CLI fails every later command once a directory it was given is gone.
+  const { kit, message } = await setup(echoAgent, { agents: { a: { capabilities: { keepsAddedDirs: true } }, b: {} } });
+  await message(msg());
+  await message(msg());
+  await message(msg({ chatId: 'oc_2' }));
+  await message(msg({ threadId: 'omt_topic' }));
+  await message(msg({ threadId: 'om_quoted' }));
+  const [first, second, otherChat, topic, quoted] = kit.adapters.a.requests;
+  assert.equal(path.dirname(first.extraWritableDirs[0]), kit.config.turnsDir);
+  assert.equal(path.dirname(first.scratchDir), first.extraWritableDirs[0], 'its own turn directory is inside');
+  assert.equal(first.env.LARK_ACTIONS_FILE, path.join(first.scratchDir, 'actions.jsonl'));
+  assert.deepEqual([fs.existsSync(first.scratchDir), fs.existsSync(first.extraWritableDirs[0])], [false, true], 'the turn\'s directory goes, the one the agent was given stays');
+  assert.equal(second.extraWritableDirs[0], first.extraWritableDirs[0]);
+  assert.equal(new Set([first, otherChat, topic].map((r) => r.extraWritableDirs[0])).size, 3, 'another chat and a topic have their own');
+  assert.equal(quoted.extraWritableDirs[0], first.extraWritableDirs[0], 'a quote-reply is the chat\'s own conversation');
+});
+
+test('what the agent may send from: its turn directory, and the conversation directory only when that is what it was given', async () => {
+  const seen: Array<string[] | undefined> = [];
+  const handler: ActionHandler = { type: 'send_message', usage: 'u', handle: async (_a, ctx) => { seen.push(ctx.ownDirs); return { ok: true, message: '' }; } };
+  const act: SpawnFn = async (opts) => {
+    fs.appendFileSync(opts.invocation.env.LARK_ACTIONS_FILE, `${JSON.stringify({ version: 1, token: opts.invocation.env.LARK_ACTIONS_TOKEN, type: 'lark_action_request', actions: [{ type: 'send_message' }] })}\n`);
+    return okRun('sid', 'done');
+  };
+  const plain = await setup(act, { actionHandlers: [handler] });
+  await plain.message(msg());
+  const keeper = await setup(act, { actionHandlers: [handler], agents: { a: { capabilities: { keepsAddedDirs: true } }, b: {} } });
+  await keeper.message(msg());
+  const [plainReq] = plain.kit.adapters.a.requests;
+  const [keeperReq] = keeper.kit.adapters.a.requests;
+  assert.deepEqual(seen[0], [path.join(plain.kit.config.agentCwd, 'oc_1'), plainReq.scratchDir]);
+  assert.deepEqual(seen[1], [path.join(keeper.kit.config.agentCwd, 'oc_1'), keeperReq.scratchDir, keeperReq.extraWritableDirs[0]]);
+});
+
 const fastProgress = { LARK_PROGRESS_FIRST_DELAY_MS: '0', LARK_PROGRESS_MIN_INTERVAL_MS: '0' };
 const step = (name: string) => ({ kind: 'tool', phase: 'start', name } as const);
 
@@ -328,9 +363,11 @@ test('the prompt carries rules on a new session only, attachments, and action in
   assert.deepEqual(first.extraReadableDirs, [], 'this chat has no attachment directory yet');
   assert.deepEqual(second.extraReadableDirs, []);
   assert.equal(first.extraWritableDirs.length, 1);
-  assert.ok(first.extraWritableDirs[0].startsWith(kit.config.turnsDir));
-  assert.equal(first.env.LARK_ACTIONS_FILE, path.join(first.extraWritableDirs[0], 'actions.jsonl'));
-  assert.equal(fs.existsSync(first.extraWritableDirs[0]), false, 'the turn directory is removed afterwards');
+  assert.equal(first.extraWritableDirs[0], first.scratchDir, 'the turn is given a directory of its own');
+  assert.ok(first.scratchDir.startsWith(kit.config.turnsDir + path.sep));
+  assert.equal(first.env.LARK_ACTIONS_FILE, path.join(first.scratchDir, 'actions.jsonl'));
+  assert.equal(fs.existsSync(first.scratchDir), false, 'the turn directory is removed afterwards');
+  assert.notEqual(second.scratchDir, first.scratchDir);
 });
 
 test('read-only tier: no action instructions in the prompt', async () => {
@@ -382,8 +419,11 @@ test('read-only tier: actions are not executed even if the agent managed to writ
   const handled: unknown[] = [];
   const handler: ActionHandler = { type: 'send_message', usage: 'u', handle: async (a) => { handled.push(a); return { ok: true, message: '' }; } };
   const { kit, message } = await setup(async () => {
-    const [turnDir] = fs.readdirSync(kit.config.turnsDir);
-    const file = path.join(kit.config.turnsDir, turnDir, 'actions.jsonl');
+    // The turn's own file: <turns>/<conversation>/<turn>/actions.jsonl.
+    const [conversation] = fs.readdirSync(kit.config.turnsDir);
+    const [turnDir] = fs.readdirSync(path.join(kit.config.turnsDir, conversation));
+    const file = path.join(kit.config.turnsDir, conversation, turnDir, 'actions.jsonl');
+    assert.equal(fs.existsSync(file), true, 'this is the file the connector would read');
     fs.appendFileSync(file, `${JSON.stringify({ version: 1, token: 'whatever', type: 'lark_action_request', actions: [{ type: 'send_message' }] })}\n`);
     return okRun('sid', 'done');
   }, { env: { LARK_AGENT_SANDBOX: 'read-only' }, actionHandlers: [handler] });

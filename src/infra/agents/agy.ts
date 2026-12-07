@@ -27,7 +27,12 @@ function buildInvocation(req: AgentTurnRequest): AgentInvocation {
   if (req.resumeSessionId) args.push('--conversation', req.resumeSessionId);
   if (req.model) args.push('--model', req.model);
   args.push(...TIER_ARGS[req.sandbox]);
-  for (const dir of [...req.extraWritableDirs, ...req.extraReadableDirs]) args.push('--add-dir', dir);
+  // Measured on 1.5.25: with added directories the CLI runs shell commands in one of them instead of the
+  // working directory, and it keeps them for the rest of the conversation, failing every later command
+  // once one is gone. At full access nothing has to be added: the agent can reach those paths anyway.
+  if (req.sandbox !== 'full-access') {
+    for (const dir of [...req.extraWritableDirs, ...req.extraReadableDirs]) args.push('--add-dir', dir);
+  }
   return { command: req.command ?? DEFAULT_COMMAND, args, env: req.env, stdin: null };
 }
 
@@ -126,6 +131,7 @@ export const agyAdapter: AgentAdapter = {
     listModels: true,
     // Measured on 1.5.24: the file tool reads outside the work directory even with --sandbox, and deny rules for it had no effect.
     readDeny: 'none',
+    keepsAddedDirs: true,
   },
   defaultModelAliases: { neon: 'gemini-4-neon-high' },
   buildInvocation,

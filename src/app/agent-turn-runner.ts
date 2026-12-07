@@ -40,6 +40,8 @@ export interface TurnOutcome {
   durationMs: number;
   /** The agent's own session id for this run, when it reported one. Only `runOnce` fills this in. */
   sessionId?: string | null;
+  /** The extra directories a chat turn's agent could write to: where files it wants to send may be. */
+  grantedDirs?: string[];
 }
 
 /** What the prompt builder needs to know about the turn it is building for. */
@@ -69,6 +71,11 @@ export interface ChatTurnInput {
   /** Extra environment for the child (action channel file and token). */
   env: Record<string, string>;
   scratchDir?: string;
+  /**
+   * A directory shared by the turns of this conversation that is still there after the turn. Given
+   * instead of `extraWritableDirs` to an agent that keeps the directories it was given.
+   */
+  conversationDir?: string;
   onEvent?: (event: AgentEvent) => void;
   /**
    * Whose private context this turn may carry (group chats with memory). A stored session bound to
@@ -335,7 +342,8 @@ export class AgentTurnRunner {
       const handoff = record.pendingHandoff ? { from: record.pendingHandoff.from, summary: record.pendingHandoff.summary } : undefined;
 
       const scratchDir = input.scratchDir ?? target.cwd;
-      const writableDirs = withActions ? input.extraWritableDirs : [];
+      const keepsDirs = adapter.capabilities.keepsAddedDirs && Boolean(input.conversationDir);
+      const writableDirs = !withActions ? [] : keepsDirs ? [input.conversationDir!] : input.extraWritableDirs;
       // A conversation under a task report works in the task's directory; like the run, it may read the chat's files.
       const readableDirs = [...input.extraReadableDirs, ...(record.workdir ? await this.existingChatDir(input.chatId, target.cwd) : [])];
       const readLimits = this.readLimits([target.cwd, scratchDir, ...writableDirs, ...readableDirs]);
@@ -397,7 +405,7 @@ export class AgentTurnRunner {
           };
         });
       }
-      return { ...outcome, contextReset, durationMs: Date.now() - started };
+      return { ...outcome, contextReset, grantedDirs: writableDirs, durationMs: Date.now() - started };
     } finally {
       this.active.delete(controller);
       if (this.running.get(key) === controller) this.running.delete(key);

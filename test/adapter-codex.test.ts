@@ -7,7 +7,7 @@ test('capabilities', () => {
   assert.equal(codexAdapter.id, 'codex');
   assert.deepEqual(codexAdapter.capabilities, {
     resume: true, imageInput: 'flag', sandboxLevels: ['read-only', 'workspace-write', 'full-access'],
-    sandboxEnforcement: 'os', isolation: true, listModels: false, readDeny: 'none',
+    sandboxEnforcement: 'os', isolation: true, listModels: false, readDeny: 'none', keepsAddedDirs: false,
   });
 });
 

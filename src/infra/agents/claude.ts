@@ -188,6 +188,7 @@ export const claudeAdapter: AgentAdapter = {
     // script) were refused. At full-access there is no sandbox around the shell and a helper script read the file;
     // the registry therefore reports no read protection at that tier.
     readDeny: 'enforced',
+    keepsAddedDirs: false,
   },
   buildInvocation,
   createEventParser,
