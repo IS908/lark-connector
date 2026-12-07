@@ -94,10 +94,11 @@ export interface LarkChannelHooks {
   enrichMessage?: (message: LarkMessage) => Promise<LarkMessage>;
   /**
    * Called for every accepted message before it is acknowledged, downloaded or queued.
-   * Returning true consumes the message. This is how in-chat commands such as /stop are
+   * Returning true consumes the message; `resume` is the rest of the way (acknowledge, download, queue)
+   * for a hook that consumes a message now and sends it on later. This is how in-chat commands such as /stop are
    * handled at once instead of waiting behind the turn they are meant to control.
    */
-  interceptBeforeQueue?: (message: LarkMessage) => Promise<boolean>;
+  interceptBeforeQueue?: (message: LarkMessage, resume: () => Promise<void>) => Promise<boolean>;
   /**
    * Called first for every accepted message. Returns the conversation the message belongs to when that
    * is not the chat's own or its topic's: a reply under a scheduled task's report.
@@ -235,12 +236,17 @@ export class LarkChannel {
       handleMessage: async (message) => {
         const sessionThread = await this.hooks.resolveSessionThread?.(message).catch(() => undefined);
         if (sessionThread) message.sessionThread = sessionThread;
-        if (this.hooks.interceptBeforeQueue && await this.hooks.interceptBeforeQueue(message)) {
+        // The rest of the way for a message that is not consumed. The hook may also call it later itself,
+        // for a message it first has to act on (a switch of agent that carries a question).
+        const resume = async (): Promise<void> => {
+          await this.prepareSdkMessage(message, sdkMessage, sdkChannel);
+          this.enqueueMessage(message);
+        };
+        if (this.hooks.interceptBeforeQueue && await this.hooks.interceptBeforeQueue(message, resume)) {
           debugLog(`[channel] Message ${message.messageId} handled before the queue`);
           return;
         }
-        await this.prepareSdkMessage(message, sdkMessage, sdkChannel);
-        this.enqueueMessage(message);
+        await resume();
       },
     });
 

@@ -75,8 +75,14 @@ function failureReply(outcome: TurnOutcome): string | null {
  * `intercept` (before the queue — in-chat commands) and `message` (inside the per-conversation queue).
  */
 export function createInboundHandlers(deps: InboundDeps): {
-  intercept: (message: LarkMessage) => Promise<boolean>;
+  /**
+   * True when the message was a command and is taken care of. `resume` sends the message on through the
+   * rest of the channel's pipeline; a switch that carries a message calls it once the switch is in effect.
+   */
+  intercept: (message: LarkMessage, resume?: () => Promise<void>) => Promise<boolean>;
   message: (message: LarkMessage) => Promise<void>;
+  /** Resolves when no command is still being carried out in the background. */
+  settled: () => Promise<void>;
 } {
   const log = deps.log ?? (() => {});
   const handlersByType = new Map(deps.actionHandlers.map((h) => [h.type, h]));
@@ -147,29 +153,54 @@ export function createInboundHandlers(deps: InboundDeps): {
     }
   };
 
-  return {
-    async intercept(message) {
+  const background = new Set<Promise<void>>();
+  const handlers = {
+    async intercept(message: LarkMessage, resume?: () => Promise<void>): Promise<boolean> {
       if (message.messageType === 'reaction') return false;
       // Only the user's own words can carry a command — never quoted or enriched content.
-      const command = parseCommand(message.currentUserText ?? message.text);
+      const command = parseCommand(message.currentUserText ?? message.text, deps.commands.agentIds());
       if (!command) return false;
-      let reply: string;
-      try {
-        ({ reply } = await deps.commands.handle(command, {
-          chatId: message.chatId, threadId: sessionThreadId(message), senderId: message.senderId,
-          chatType: message.chatType, messageId: message.messageId, timestampMs: message.timestampMs ?? Date.now(),
-          notify: async (text) => { await safeSend({ ...routed(message, text), routing: 'standalone' }); },
-        }));
-      } catch (err) {
-        log(`[inbound] command failed: ${err instanceof Error ? err.message : String(err)}`);
-        reply = '这条指令执行失败，请稍后再试。';
+      const carryOut = async (): Promise<void> => {
+        let reply: string;
+        let continueWith: string | undefined;
+        try {
+          ({ reply, continueWith } = await deps.commands.handle(command, {
+            chatId: message.chatId, threadId: sessionThreadId(message), senderId: message.senderId,
+            chatType: message.chatType, messageId: message.messageId, timestampMs: message.timestampMs ?? Date.now(),
+            notify: async (text) => { await safeSend({ ...routed(message, text), routing: 'standalone' }); },
+          }));
+        } catch (err) {
+          log(`[inbound] command failed: ${err instanceof Error ? err.message : String(err)}`);
+          reply = '这条指令执行失败，请稍后再试。';
+        }
+        // Standalone: a command reply must not count as the answer to a turn that is still running.
+        if (reply) await safeSend({ ...routed(message, reply), routing: 'standalone' });
+        if (continueWith === undefined) return;
+        // A switch that carried a message: the switch is done, and what is left of the line is an ordinary
+        // message for the agent the conversation now uses. It goes on through the queue like any other.
+        message.text = continueWith;
+        message.currentUserText = continueWith;
+        await (resume ?? (() => handlers.message(message)))();
+      };
+      if (command.kind !== 'agent-switch') {
+        await carryOut();
+        return true;
       }
-      // Standalone: a command reply must not count as the answer to a turn that is still running.
-      await safeSend({ ...routed(message, reply), routing: 'standalone' });
+      // A switch can take minutes while the old agent writes its summary. The channel hands over one
+      // message of a chat at a time, so waiting here would hold back everything else in the chat —
+      // including the /stop that is meant to cancel this very switch. It runs on its own instead.
+      const work: Promise<void> = carryOut()
+        .catch((err) => log(`[inbound] switch failed: ${err instanceof Error ? err.message : String(err)}`))
+        .finally(() => background.delete(work));
+      background.add(work);
       return true;
     },
 
-    async message(message) {
+    async settled(): Promise<void> {
+      while (background.size > 0) await Promise.allSettled([...background]);
+    },
+
+    async message(message: LarkMessage): Promise<void> {
       // An emoji on one of the bot's replies is a turn too, but one the agent may answer with silence:
       // nothing is sent unless the agent produced a real reply.
       const isReaction = message.messageType === 'reaction';
@@ -271,4 +302,5 @@ export function createInboundHandlers(deps: InboundDeps): {
       }
     },
   };
+  return handlers;
 }

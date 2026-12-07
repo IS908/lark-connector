@@ -96,9 +96,9 @@ export async function createApp(opts: AppOptions): Promise<App> {
   });
 
   // The channel and the handlers need each other; the hook below binds late.
-  let intercept: (message: LarkMessage) => Promise<boolean> = async () => false;
+  let intercept: (message: LarkMessage, resume: () => Promise<void>) => Promise<boolean> = async () => false;
   const channel = new LarkChannel({
-    interceptBeforeQueue: (message) => intercept(message),
+    interceptBeforeQueue: (message, resume) => intercept(message, resume),
     resolveSessionThread: (message) => followUpThread(sessions, message),
     ...(memory
       ? {

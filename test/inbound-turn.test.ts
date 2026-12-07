@@ -34,7 +34,14 @@ async function setup(spawn: SpawnFn, opts: { env?: Record<string, string>; agent
     ...(opts.noEdit ? {} : { editMessage: async (messageId: string, text: string) => { timeline.push(`edit ${messageId}: ${text}`); if (opts.hangEdit) await new Promise(() => {}); } }),
     revokeAck: (messageId) => { revoked.push(messageId); },
   });
-  return { kit, sent, revoked, timeline, ...handlers };
+  // As the channel does it: a command that carries a message sends the message on itself once it has acted.
+  // Awaiting `settled` makes a switch, which runs in the background, look synchronous to a test.
+  const intercept = async (m: LarkMessage): Promise<boolean> => {
+    const consumed = await handlers.intercept(m, () => handlers.message(m));
+    await handlers.settled();
+    return consumed;
+  };
+  return { kit, sent, revoked, timeline, ...handlers, intercept, interceptNow: handlers.intercept };
 }
 /** Fake process: answers with the adapter's own marker so cross-talk would show. */
 const echoAgent: SpawnFn = async (opts) => okRun(`sid-${opts.invocation.command}`, `reply from ${opts.invocation.command}`);
@@ -281,6 +288,189 @@ test('what the agent may send from: its turn directory, and the conversation dir
   assert.deepEqual(seen[1], [path.join(keeper.kit.config.agentCwd, 'oc_1'), keeperReq.scratchDir, keeperReq.extraWritableDirs[0]]);
 });
 
+test('switching and asking in one message: the switch happens first, then the rest of the line is the new agent\'s turn', async () => {
+  const { kit, sent, intercept, message } = await setup(async (opts) => {
+    const prompt = String(opts.invocation.stdin ?? '');
+    if (opts.invocation.command === 'fake-a') return okRun('sid-a', /handoff summary/i.test(prompt) ? 'SUMMARY: we were fixing the build' : 'reply from a');
+    return okRun('sid-b', 'reply from b');
+  });
+  // The channel calls intercept first and, when it says the message is not consumed, the message handler.
+  const deliver = async (m: LarkMessage) => { if (!(await intercept(m))) await message(m); };
+  await deliver(msg({ text: 'the build is red' }));
+
+  await deliver(msg({ text: '/handoff b why is the build red?' }));
+  const [first] = kit.adapters.b.requests;
+  assert.match(first.prompt, /why is the build red\?/);
+  assert.doesNotMatch(first.prompt, /\/handoff b/, 'the command itself is not part of what the agent is asked');
+  assert.match(first.prompt, /SUMMARY: we were fixing the build/, 'with the handoff');
+  assert.deepEqual(sent.slice(-2).map((s) => [s.text, s.routing ?? 'auto']), [
+    ['已切换到 Fake b。Fake a 已写好交接摘要，这条消息会带着它交给 Fake b。', 'standalone'],
+    ['reply from b', 'auto'],
+  ]);
+
+  // Back, without the context.
+  await deliver(msg({ text: '/switch a and now something else' }));
+  const back = kit.adapters.a.requests.at(-1)!;
+  assert.match(back.prompt, /and now something else/);
+  assert.equal(back.resumeSessionId, null);
+  assert.doesNotMatch(back.prompt, /Conversation handoff/);
+  assert.match(sent.at(-2)!.text, /不继承/);
+
+  // The agent's own id as the command: the short form of a handoff.
+  await deliver(msg({ text: '/b one more' }));
+  assert.match(kit.adapters.b.requests.at(-1)!.prompt, /one more/);
+  assert.equal(sent.at(-1)!.text, 'reply from b');
+});
+
+test('switching to the agent the conversation already uses just asks it', async () => {
+  const { kit, sent, intercept } = await setup(echoAgent);
+  const m = msg({ text: '/handoff a what is 2+2?' });
+  assert.equal(await intercept(m), true);
+  assert.match(kit.adapters.a.requests[0].prompt, /what is 2\+2\?/);
+  assert.doesNotMatch(kit.adapters.a.requests[0].prompt, /\/handoff/);
+  assert.deepEqual(sent.map((s) => s.text), ['reply from fake-a'], 'no note about a switch that did not happen');
+});
+
+test('a switch that does not happen consumes the message: nothing is asked of anyone', async () => {
+  const gate = deferred();
+  const { kit, sent, intercept, message } = await setup(async () => { await gate.promise; return okRun('sid', 'done'); },
+    { agents: { a: {}, b: { probe: { available: false, detail: 'command not found' } }, c: {} } });
+  assert.equal(await intercept(msg({ text: '/handoff zzz hello' })), true);
+  assert.match(sent.at(-1)!.text, /没有名为 zzz/);
+  assert.equal(await intercept(msg({ text: '/handoff b hello' })), true);
+  assert.match(sent.at(-1)!.text, /不可用/);
+  // While a turn is running a switch is refused, with or without a message.
+  const running = message(msg({ text: 'long task' }));
+  for (let i = 0; i < 400 && !kit.runner.isRunning('chat:oc_1'); i++) await tick(5);
+  assert.equal(await intercept(msg({ text: '/switch c hello' })), true);
+  assert.match(sent.at(-1)!.text, /\/stop/);
+  gate.resolve();
+  await running;
+  assert.equal(kit.adapters.c.requests.length, 0);
+  assert.equal(kit.calls.length, 1);
+});
+
+test('the agent can be named together with a model: the conversation switches to both, then asks', async () => {
+  const { kit, sent, intercept, message } = await setup(echoAgent);
+  const deliver = async (m: LarkMessage) => { if (!(await intercept(m))) await message(m); };
+  await deliver(msg({ text: '/b:model-x why is the build red?' }));
+  assert.deepEqual([kit.adapters.b.requests[0].model, /why is the build red\?/.test(kit.adapters.b.requests[0].prompt)], ['model-x', true]);
+  assert.match(sent.at(-2)!.text, /已切换到 Fake b/);
+  assert.match(sent.at(-2)!.text, /模型已设为 model-x/);
+
+  // Same agent, another model: only the model changes, and that is all the note says.
+  await deliver(msg({ text: '/handoff b:model-y and again' }));
+  assert.equal(kit.adapters.b.requests[1].model, 'model-y');
+  assert.equal(sent.at(-2)!.text, 'Fake b 的模型已设为 model-y。');
+
+  // Nothing changes: no note at all.
+  const before = sent.length;
+  await deliver(msg({ text: '/b:model-y once more' }));
+  assert.equal(sent.length, before + 1, 'only the answer');
+
+  // The model stays for later messages without a prefix.
+  await deliver(msg({ text: 'plain message' }));
+  assert.equal(kit.adapters.b.requests.at(-1)!.model, 'model-y');
+
+  // A model name that cannot be used stops the whole line before anything is switched.
+  assert.equal(await intercept(msg({ text: '/a:-rf hello' })), true);
+  assert.match(sent.at(-1)!.text, /模型名不能用/);
+  assert.equal(kit.adapters.a.requests.length, 0);
+  assert.equal((await kit.sessions.get('chat:oc_1'))?.agent, 'b');
+});
+
+test('/stop reaches a switch that is waiting for the old agent\'s summary: the switch is cancelled and the question is not asked', async () => {
+  const summary = deferred<void>();
+  const { kit, sent, interceptNow, message, settled } = await setup((opts) => new Promise((resolve) => {
+    if (kit.calls.length === 1) { resolve(okRun('sid-a', 'reply from a')); return; }
+    // The summary run: ends only when it is stopped.
+    opts.signal?.addEventListener('abort', () => resolve(processResult({ aborted: true, exitCode: null })));
+    summary.resolve();
+  }));
+  await message(msg({ text: 'the build is red' }));
+  const question = msg({ text: '/handoff b why is the build red?' });
+  // The channel is told at once that the message is taken care of, so it can deliver the next one.
+  assert.equal(await interceptNow(question, () => message(question)), true);
+  await summary.promise;
+  assert.equal(await interceptNow(msg({ text: '/stop' })), true);
+  await settled();
+  assert.ok(sent.some((s) => /已取消切换.*这条消息没有执行/.test(s.text)), sent.map((s) => s.text).join(' | '));
+  assert.equal(kit.adapters.b.requests.length, 0, 'nothing was asked of the new agent');
+  assert.equal((await kit.sessions.get('chat:oc_1'))?.agent ?? null, null, 'the conversation stays where it was');
+});
+
+test('a message that arrives while the old agent writes its summary waits and is answered by the new agent', async () => {
+  const gate = deferred<void>();
+  const { kit, interceptNow, message, settled } = await setup(async (opts) => {
+    const prompt = String(opts.invocation.stdin ?? '');
+    if (/handoff summary/i.test(prompt)) { await gate.promise; return okRun('sid-a', 'SUMMARY'); }
+    return okRun(`sid-${opts.invocation.command}`, `reply from ${opts.invocation.command}`);
+  });
+  await message(msg({ text: 'first' }));
+  const question = msg({ text: '/handoff b the question' });
+  assert.equal(await interceptNow(question, () => message(question)), true);
+  for (let i = 0; i < 400 && kit.calls.length < 2; i++) await tick(5);
+  const late = message(msg({ text: 'sent during the summary' }));
+  await tick(30);
+  assert.equal(kit.adapters.b.requests.length, 0, 'it has not jumped ahead of the switch');
+  assert.equal(kit.adapters.a.requests.length, 2, 'and it was not given to the old agent while its session is summarising');
+  gate.resolve();
+  await Promise.all([late, settled()]);
+  const prompts = kit.adapters.b.requests.map((r) => r.prompt);
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts.some((p) => /sent during the summary/.test(p)) && prompts.some((p) => /the question/.test(p)));
+  assert.match(prompts[0], /SUMMARY/, 'whichever comes first carries the handoff');
+});
+
+test('/switch to the agent already in use starts it over: a new session, and the chat is told', async () => {
+  const { kit, sent, intercept, message } = await setup(echoAgent);
+  await message(msg({ text: 'earlier talk' }));
+  assert.equal(await intercept(msg({ text: '/switch a start over' })), true);
+  const again = kit.adapters.a.requests.at(-1)!;
+  assert.match(again.prompt, /start over/);
+  assert.equal(again.resumeSessionId, null, 'not the session of the earlier talk');
+  assert.equal(sent.at(-2)!.text, 'Fake a 已开新会话，不继承之前的上下文。');
+  // Without a message it does the same, and says so.
+  await intercept(msg({ text: '/switch a' }));
+  assert.equal(sent.at(-1)!.text, 'Fake a 已开新会话，不继承之前的上下文。');
+  // A handoff to the agent already in use has nothing to hand over.
+  await intercept(msg({ text: '/handoff a' }));
+  assert.match(sent.at(-1)!.text, /没有变化/);
+});
+
+test('a line that only names the agent already in use is an ordinary message even while a turn is running', async () => {
+  const gate = deferred<void>();
+  let n = 0;
+  const { kit, sent, interceptNow, message, settled } = await setup(async () => { if (++n === 1) await gate.promise; return okRun('sid-a', `answer ${n}`); });
+  const running = message(msg({ text: 'long task' }));
+  for (let i = 0; i < 400 && !kit.runner.isRunning('chat:oc_1'); i++) await tick(5);
+  const second = msg({ text: '/a second question' });
+  assert.equal(await interceptNow(second, () => message(second)), true);
+  gate.resolve();
+  await Promise.all([running, settled()]);
+  assert.equal(kit.adapters.a.requests.length, 2, 'it waited its turn instead of being refused');
+  assert.match(kit.adapters.a.requests[1].prompt, /second question/);
+  assert.ok(!sent.some((s) => /\/stop/.test(s.text)));
+});
+
+test('a summary that the new agent never got to use travels on to the next agent', async () => {
+  let n = 0;
+  const { kit, sent, intercept, message } = await setup(async (opts) => {
+    n++;
+    const prompt = String(opts.invocation.stdin ?? '');
+    if (opts.invocation.command === 'fake-a') return okRun('sid-a', /handoff summary/i.test(prompt) ? 'SUMMARY of the talk with a' : 'reply from a');
+    if (opts.invocation.command === 'fake-b') return failedRun('please log in', 'not logged in');
+    return okRun('sid-c', 'reply from c');
+  });
+  await message(msg({ text: 'the build is red' }));
+  await intercept(msg({ text: '/b why?' }));
+  assert.match(sent.at(-1)!.text, /Fake b/, 'the first new agent failed');
+  await intercept(msg({ text: '/c why?' }));
+  assert.match(kit.adapters.c.requests[0].prompt, /SUMMARY of the talk with a/);
+  assert.match(sent.at(-2)!.text, /之前写好的那份交接摘要还没用上/);
+  assert.ok(n >= 4);
+});
+
 const fastProgress = { LARK_PROGRESS_FIRST_DELAY_MS: '0', LARK_PROGRESS_MIN_INTERVAL_MS: '0' };
 const step = (name: string) => ({ kind: 'tool', phase: 'start', name } as const);
 
@@ -435,10 +625,10 @@ test('a failed turn logs its reason, and a command that takes long tells the use
   const kit = await makeKit({ spawn: async () => failedRun('stderr detail', 'the real reason'), agents: { a: { classify: () => 'auth' }, b: {} }, env: { LARK_AGENT_RULES_FILE: '' } });
   const access = { snapshot: () => ({ allowed_user_ids: [], allowed_chat_ids: [], group_no_mention_chat_ids: [] }), mutate: async () => ({ changed: false, snapshot: access.snapshot() }) };
   const notes: string[] = [];
-  const commands = { handle: async (_cmd: unknown, ctx: { notify?: (t: string) => Promise<void> }) => { await ctx.notify?.('working on it'); return { reply: 'done' }; } };
+  const commands = { agentIds: () => [], handle: async (_cmd: unknown, ctx: { notify?: (t: string) => Promise<void> }) => { await ctx.notify?.('working on it'); return { reply: 'done' }; } };
   const logs: string[] = [];
   const sent: ReplyRequest[] = [];
-  const { intercept, message } = createInboundHandlers({
+  const { intercept, message, settled } = createInboundHandlers({
     runner: kit.runner, commands: commands as unknown as CommandHandler, config: kit.config, actionHandlers: [], revokeAck: () => {}, log: (l) => logs.push(l),
     sendReply: async (request) => { sent.push(request); notes.push(request.text); return { sentCount: 1, statusText: 'sent' }; },
   });
@@ -446,6 +636,7 @@ test('a failed turn logs its reason, and a command that takes long tells the use
   assert.ok(logs.some((l) => /failure=auth/.test(l) && /the real reason/.test(l)), logs.join('\n'));
   sent.length = 0;
   await intercept(msg({ text: '/handoff b' }));
+  await settled(); // a switch is carried out in the background
   assert.deepEqual(sent.map((s) => [s.text, s.routing]), [['working on it', 'standalone'], ['done', 'standalone']]);
 });
 

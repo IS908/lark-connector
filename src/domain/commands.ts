@@ -1,7 +1,8 @@
 /** In-chat control commands. They are handled by the channel core and never reach an agent. */
 export type Command =
   | { kind: 'agent-show' }
-  | { kind: 'agent-switch'; agentId: string; fresh: boolean }
+  /** `message`: what the person wants to ask the new agent, given in the same line as the switch. */
+  | { kind: 'agent-switch'; agentId: string; fresh: boolean; model?: string; message?: string }
   | { kind: 'model-show' }
   | { kind: 'model-set'; name: string }
   | { kind: 'model-reset' }
@@ -14,7 +15,7 @@ export type Command =
   | { kind: 'forget'; hash: string; tier: 'public' | 'private'; promoteToRule: boolean }
   | { kind: 'invalid'; message: string };
 
-export const SWITCH_USAGE = '切换 agent：/handoff <agent> 由当前 agent 总结后交接，带着上下文；/switch <agent> 不继承上下文。两个指令后面都只跟一个 agent 的 id。';
+export const SWITCH_USAGE = '切换 agent：/handoff <agent> 由当前 agent 总结后交接，带着上下文；/switch <agent> 不继承上下文。agent 后面可以直接跟要问的内容，也可以写成 <agent>:<模型> 同时指定模型。';
 
 const BARE: Record<string, Command> = {
   '/new': { kind: 'new' }, '/stop': { kind: 'stop' }, '/help': { kind: 'help' }, '/flush': { kind: 'flush' }, '/memory': { kind: 'memory-show' },
@@ -24,7 +25,37 @@ const BARE: Record<string, Command> = {
  * Returns the command a message carries, or null when the message is ordinary text.
  * Only an exact known command word counts; `/newspaper` or `/new thing` are ordinary text.
  */
-export function parseCommand(text: string): Command | null {
+/**
+ * Splits "agent[:model] rest of the line" into the agent, the model and the message, keeping the
+ * message's own line breaks. Only the first colon separates: a model name may contain more.
+ */
+function switchTarget(rest: string, fresh: boolean, agentIds: readonly string[]): Command {
+  const token = rest.split(/\s+/, 1)[0] ?? '';
+  const colon = firstColon(token);
+  const typedId = colon < 0 ? token : token.slice(0, colon);
+  const model = colon < 0 ? undefined : token.slice(colon + 1);
+  if (!typedId || typedId.startsWith('-') || model === '') return { kind: 'invalid', message: SWITCH_USAGE };
+  // Typed in another case, it still means that agent: the id is spelled as the connector knows it.
+  const agentId = agentIds.find((id) => id.toLowerCase() === typedId.toLowerCase()) ?? typedId;
+  const message = rest.slice(token.length).trim();
+  // "/switch b /stop" would hand "/stop" to the agent as a question. A command is never a message.
+  if (message && parseCommand(message, agentIds)) {
+    return { kind: 'invalid', message: '切换后面跟的是另一条指令，不是要问的内容。请分两条发：先切换，再发那条指令。' };
+  }
+  return { kind: 'agent-switch', agentId, fresh, ...(model ? { model } : {}), ...(message ? { message } : {}) };
+}
+
+/** Where the agent ends and the model begins: the first colon, typed in either width. */
+function firstColon(token: string): number {
+  const hits = [token.indexOf(':'), token.indexOf('：')].filter((i) => i >= 0);
+  return hits.length ? Math.min(...hits) : -1;
+}
+
+/**
+ * `agentIds`: the agents of this connector. Each id is itself a command, the short form of a
+ * handoff: "/<agent> question" switches to that agent with a handoff and asks it the question.
+ */
+export function parseCommand(text: string, agentIds: readonly string[] = []): Command | null {
   // In a group the message may start with the bot's @mention placeholder.
   const body = text.replace(/^(\s*@\S+\s+)+/, '').trim();
   if (!body.startsWith('/')) return null;
@@ -37,11 +68,7 @@ export function parseCommand(text: string): Command | null {
   if (word in BARE) return rest ? null : BARE[word];
 
   // Whether a switch carries the context over is said by the command itself, never by a flag or a default.
-  if (word === '/handoff' || word === '/switch') {
-    const tokens = rest ? rest.split(/\s+/) : [];
-    if (tokens.length !== 1 || tokens[0].startsWith('-')) return { kind: 'invalid', message: SWITCH_USAGE };
-    return { kind: 'agent-switch', agentId: tokens[0], fresh: word === '/switch' };
-  }
+  if (word === '/handoff' || word === '/switch') return switchTarget(rest, word === '/switch', agentIds);
 
   if (word === '/agent') {
     if (!rest) return { kind: 'agent-show' };
@@ -71,6 +98,14 @@ export function parseCommand(text: string): Command | null {
     }
     return { kind: 'forget', hash: ids[0].toLowerCase(), tier: flags.includes('--private') ? 'private' : 'public', promoteToRule: flags.includes('--rule') };
   }
+
+  // An agent's id as the command word, optionally with a model: "/<agent>[:<model>] question".
+  // Only with the slash: an ordinary sentence may begin with an agent's name.
+  const rawWord = space < 0 ? body : body.slice(0, space);
+  const colon = firstColon(rawWord);
+  const idPart = (colon < 0 ? rawWord : rawWord.slice(0, colon)).toLowerCase();
+  const named = agentIds.find((id) => `/${id.toLowerCase()}` === idPart);
+  if (named) return switchTarget(`${named}${colon < 0 ? '' : rawWord.slice(colon)}${rest ? ` ${rest}` : ''}`, false, agentIds);
 
   return null;
 }

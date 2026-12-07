@@ -188,3 +188,22 @@ test('/help lists the memory commands', async () => {
   const help = (await run('/help')).reply;
   for (const c of ['/flush', '/memory', '/forget']) assert.ok(help.includes(c), c);
 });
+
+test('a switch without a handoff moves the conversation boundary, so the earlier turns do not follow the new agent; a handoff does not', async () => {
+  const { kit, memory, run } = await setup(async () => okRun('sid-a', 'reply'));
+  await kit.runner.runChatTurn(turn());
+  memory.recordUserMessage(msg({ text: 'PINEAPPLE-77 is the release name' }));
+  const at = Date.now();
+  const { continueWith } = await run('/switch b what is the release name?', { timestampMs: at, messageId: 'om_switch' });
+  assert.equal(continueWith, 'what is the release name?');
+  const cut = (await kit.sessions.get('chat:oc_1'))?.boundary;
+  assert.deepEqual([cut?.generation, cut?.cutoffTimestampMs, cut?.cutoffMessageId], [1, at - 1, undefined],
+    'just before the carried message, which is the first of the new stretch and is not cut off itself');
+
+  await run('/switch a', { timestampMs: at + 10, messageId: 'om_switch_2' });
+  const second = (await kit.sessions.get('chat:oc_1'))?.boundary;
+  assert.deepEqual([second?.generation, second?.cutoffMessageId, second?.cutoffTimestampMs], [2, 'om_switch_2', at + 10], 'without a message: at the command itself, like /new');
+
+  await run('/handoff b');
+  assert.equal((await kit.sessions.get('chat:oc_1'))?.boundary?.generation, 2, 'a handoff carries the conversation on');
+});

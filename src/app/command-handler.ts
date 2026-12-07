@@ -56,11 +56,16 @@ const ACCESS_LISTS: Record<string, { list: AccessListName; label: string; prefix
 };
 const ACCESS_USAGE = '用法：/access 查看名单；/access add|remove user <ou_…>；/access add|remove chat <oc_…>；/access add|remove no-mention <oc_…>。';
 
+const UNSAFE_MODEL_NAME = `这个模型名不能用：模型名不能以 - 开头，不能包含控制字符，长度不超过 ${MAX_MODEL_NAME_LENGTH} 个字符。`;
+
 const HELP = [
   '可用指令：',
   '/agent — 查看当前 agent 和可用 agent',
   '/handoff <agent> — 切换 agent，先由当前 agent 总结交接，带着上下文',
   '/switch <agent> — 切换 agent，不继承上下文',
+  '/handoff <agent> <内容>、/switch <agent> <内容> — 切换后直接把内容交给新 agent',
+  '/<agent> <内容> — /handoff <agent> <内容> 的简写：斜杠后面直接写 agent 的 id',
+  '以上三种写法里，agent 都可以写成 <agent>:<模型> 同时指定模型',
   '/model — 查看当前模型和别名',
   '/model <名字> — 设定当前 agent 的模型；/model reset 恢复默认',
   '/new — 归档当前对话并开新会话，摘要会带给新会话',
@@ -99,7 +104,16 @@ export class CommandHandler {
     this.config = deps.config;
   }
 
-  async handle(cmd: Command, ctx: CommandContext): Promise<{ reply: string }> {
+  /** The ids that are commands in their own right: "/<agent> question". */
+  agentIds(): string[] {
+    return this.registry.statuses().map((s) => s.id);
+  }
+
+  /**
+   * `reply` is what to tell the chat; empty when there is nothing to say. `continueWith` is set when the
+   * command was a switch that carried a message and the switch is in effect: the message for the agent.
+   */
+  async handle(cmd: Command, ctx: CommandContext): Promise<{ reply: string; continueWith?: string }> {
     const key = buildSessionKey(ctx.chatId, ctx.threadId);
     const busy = this.runner.isRunning(key);
     switch (cmd.kind) {
@@ -112,7 +126,19 @@ export class CommandHandler {
       case 'flush': return { reply: await this.flushNow(ctx) };
       case 'memory-show': return { reply: await this.showMemory(ctx) };
       case 'forget': return { reply: await this.forget(cmd.hash, cmd.tier, cmd.promoteToRule, ctx) };
-      case 'agent-switch': return { reply: busy ? BUSY : await this.switchAgent(cmd.agentId, cmd.fresh, ctx, key) };
+      case 'agent-switch': {
+        // Checked before anything is switched: a line that cannot be carried out in full changes nothing.
+        if (cmd.model !== undefined && !isSafeModelName(cmd.model)) return { reply: UNSAFE_MODEL_NAME };
+        // Nothing to change: the line is just a message for the agent already in use. It needs no free
+        // session and no note; like any other message it may wait behind a turn that is running.
+        if (cmd.message !== undefined && !cmd.fresh && await this.alreadyOn(cmd.agentId, cmd.model, ctx, key)) {
+          return { reply: '', continueWith: cmd.message };
+        }
+        if (busy) return { reply: BUSY };
+        // Held as a turn of this session: a message that arrives while the old agent writes its summary
+        // waits, and is then answered by the new agent.
+        return this.runner.withSessionLock(key, () => this.switchAndAsk(cmd, ctx, key));
+      }
       case 'model-set': return { reply: busy ? BUSY : await this.setModel(cmd.name, ctx, key) };
       case 'model-reset': return { reply: busy ? BUSY : await this.setModel(null, ctx, key) };
       case 'new': {
@@ -160,16 +186,59 @@ export class CommandHandler {
       ...this.registry.statuses().map((s) => this.describe(s)),
       '',
       '切换：/handoff <agent>（带着上下文交接）或 /switch <agent>（不继承上下文）',
+      '后面可以直接跟要问的内容；/<agent> 是 /handoff <agent> 的简写；<agent>:<模型> 同时指定模型',
     ].join('\n');
   }
 
-  private async switchAgent(agentId: string, fresh: boolean, ctx: CommandContext, key: string): Promise<string> {
+  private async alreadyOn(agentId: string, model: string | undefined, ctx: CommandContext, key: string): Promise<boolean> {
+    const { target } = await this.target(ctx, key);
+    return target.agentId === agentId && (model === undefined || target.modelName === model);
+  }
+
+  /** The switch, then the model that was named with the agent, then what to tell the chat. */
+  private async switchAndAsk(
+    cmd: Extract<Command, { kind: 'agent-switch' }>, ctx: CommandContext, key: string,
+  ): Promise<{ reply: string; continueWith?: string }> {
+    const result = await this.switchAgent(cmd.agentId, cmd.fresh, ctx, key, cmd.message !== undefined);
+    if (result.state === 'refused') return { reply: result.reply };
+    // The model named with the agent becomes this conversation's model for that agent, as /model would set it.
+    let modelNote = '';
+    if (cmd.model !== undefined && (await this.target(ctx, key)).target.modelName !== cmd.model) modelNote = await this.setModel(cmd.model, ctx, key);
+    const changed = [result.state === 'switched' ? result.reply : '', modelNote].filter(Boolean).join('\n');
+    if (cmd.message === undefined) return { reply: changed || result.reply };
+    return { reply: changed, continueWith: cmd.message };
+  }
+
+  /** Where the conversation starts over when nothing of the earlier one is to be carried along. */
+  private freshBoundary(r: SessionRecord, ctx: CommandContext, carriesMessage: boolean): NonNullable<SessionRecord['boundary']> {
+    const at = ctx.timestampMs ?? Date.now();
+    // When the same line carries the message to ask, that message is the first of the new stretch:
+    // the cut lies just before it, and it is not named as the cut-off message.
+    if (carriesMessage) return { generation: (r.boundary?.generation ?? 0) + 1, cutoffTimestampMs: at - 1 };
+    return { generation: (r.boundary?.generation ?? 0) + 1, ...(ctx.messageId ? { cutoffMessageId: ctx.messageId } : {}), cutoffTimestampMs: at };
+  }
+
+  /** `carriesMessage`: the same line also holds what to ask the new agent, which is run right after. */
+  private async switchAgent(
+    agentId: string, fresh: boolean, ctx: CommandContext, key: string, carriesMessage: boolean,
+  ): Promise<{ reply: string; state: 'switched' | 'unchanged' | 'refused' }> {
+    const refused = (reply: string) => ({ reply, state: 'refused' as const });
+    const switched = (reply: string) => ({ reply, state: 'switched' as const });
     const status = this.registry.status(agentId);
-    if (!status) return `没有名为 ${agentId} 的 agent。可用：${this.availableIds()}`;
-    if (!status.available) return `${agentId} 当前不可用：${status.reason ?? '原因未知'}。可用：${this.availableIds()}`;
+    if (!status) return refused(`没有名为 ${agentId} 的 agent。可用：${this.availableIds()}`);
+    if (!status.available) return refused(`${agentId} 当前不可用：${status.reason ?? '原因未知'}。可用：${this.availableIds()}`);
 
     const { record, target } = await this.target(ctx, key);
-    if (target.agentId === agentId) return `当前已经是 ${this.name(agentId)}，没有变化。`;
+    if (target.agentId === agentId) {
+      if (!fresh) return { reply: `当前已经是 ${this.name(agentId)}，没有变化。`, state: 'unchanged' };
+      // "Without the earlier context" asked of the agent already in use: the same agent, a new session.
+      await this.update(ctx, key, (r) => ({ ...clearHandoff(withNewSession(r)), boundary: this.freshBoundary(r, ctx, carriesMessage) }));
+      if (this.memory) {
+        void this.memory.flush(ctx.chatId, { threadId: ctx.threadId, reason: 'agent_switch' }).catch(() => undefined);
+        this.memory.resetInjection(ctx.chatId, ctx.threadId);
+      }
+      return switched(`${this.name(agentId)} 已开新会话，不继承之前的上下文。`);
+    }
 
     const previous = target.agentId;
     const resumeId = resumableSessionId(record, previous, target.cwd);
@@ -191,7 +260,7 @@ export class CommandHandler {
         sandbox: tiers.includes('read-only') ? 'read-only' : this.registry.effectiveSandbox(previous),
         timeoutMs: this.config.handoffTimeoutMs,
       });
-      if (outcome.failure === 'aborted') return `已取消切换，仍然使用 ${this.name(previous)}。`;
+      if (outcome.failure === 'aborted') return refused(`已取消切换，仍然使用 ${this.name(previous)}。${carriesMessage ? '这条消息没有执行。' : ''}`);
       if (outcome.ok) summary = outcome.text.slice(0, HANDOFF_MAX_CHARS);
       else handoffFailed = true;
     }
@@ -206,9 +275,19 @@ export class CommandHandler {
       else handoffFailed = archived.status === 'failed';
     }
 
+    // A summary that was written for an agent which then never got to use it (its first turn failed, say)
+    // is still the best account of the conversation: it travels on when no newer one could be written.
+    let keptEarlier = false;
     await this.update(ctx, key, (r) => {
-      const next = { ...clearHandoff(withNewSession(r)), agent: agentId };
-      return summary ? { ...next, pendingHandoff: { from: fromChat ? '之前的对话' : this.name(previous), summary, createdAt: Date.now() } } : next;
+      const earlier = handoffWanted && !summary ? r.pendingHandoff : undefined;
+      keptEarlier = Boolean(earlier);
+      const next = {
+        ...clearHandoff(withNewSession(r)), agent: agentId,
+        // Without a handoff nothing of the earlier conversation is to reach the new agent, the recent turns included.
+        ...(handoffWanted ? {} : { boundary: this.freshBoundary(r, ctx, carriesMessage) }),
+      };
+      if (summary) return { ...next, pendingHandoff: { from: fromChat ? '之前的对话' : this.name(previous), summary, createdAt: Date.now() } };
+      return earlier ? { ...next, pendingHandoff: earlier } : next;
     });
 
     if (this.memory) {
@@ -224,10 +303,12 @@ export class CommandHandler {
     }
 
     const to = this.name(agentId);
-    if (summary && fromChat) return `已切换到 ${to}。之前对话的摘要已整理好，下一条消息会带给 ${to}。`;
-    if (summary) return `已切换到 ${to}。${this.name(previous)} 已写好交接摘要，下一条消息会带给 ${to}。`;
-    if (handoffFailed) return `已切换到 ${to}。交接失败（没能得到摘要），新会话不继承之前的上下文。`;
-    return `已切换到 ${to}。新会话不继承之前的上下文。`;
+    const carried = carriesMessage ? `这条消息会带着它交给 ${to}。` : `下一条消息会带给 ${to}。`;
+    if (summary && fromChat) return switched(`已切换到 ${to}。之前对话的摘要已整理好，${carried}`);
+    if (summary) return switched(`已切换到 ${to}。${this.name(previous)} 已写好交接摘要，${carried}`);
+    if (keptEarlier) return switched(`已切换到 ${to}。之前写好的那份交接摘要还没用上，${carried}`);
+    if (handoffFailed) return switched(`已切换到 ${to}。交接失败（没能得到摘要），新会话不继承之前的上下文。`);
+    return switched(`已切换到 ${to}。新会话不继承之前的上下文。`);
   }
 
   /** /new: archive what was said, then start over; the summary travels to the new session. */
@@ -319,9 +400,7 @@ export class CommandHandler {
   }
 
   private async setModel(name: string | null, ctx: CommandContext, key: string): Promise<string> {
-    if (name !== null && !isSafeModelName(name)) {
-      return `这个模型名不能用：模型名不能以 - 开头，不能包含控制字符，长度不超过 ${MAX_MODEL_NAME_LENGTH} 个字符。`;
-    }
+    if (name !== null && !isSafeModelName(name)) return UNSAFE_MODEL_NAME;
     const { target } = await this.target(ctx, key);
     await this.update(ctx, key, (r) => {
       const models = { ...r.models };

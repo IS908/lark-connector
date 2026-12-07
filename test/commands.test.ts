@@ -48,7 +48,7 @@ test('parseCommand', () => {
   assert.deepEqual(parseCommand('/stop'), { kind: 'stop' });
   assert.deepEqual(parseCommand('/help'), { kind: 'help' });
   assert.deepEqual(parseCommand('/access add user ou_1'), { kind: 'access', args: ['add', 'user', 'ou_1'] });
-  for (const text of ['/handoff', '/switch', '/handoff a b', '/switch --x', '/handoff b --fresh', '/switch b now']) {
+  for (const text of ['/handoff', '/switch', '/switch --x', '/handoff -b do it']) {
     const parsed = parseCommand(text)!;
     assert.equal(parsed.kind, 'invalid', text);
     assert.match((parsed as { message: string }).message, /\/handoff <agent>.*\/switch <agent>/, 'the usage names both commands');
@@ -240,7 +240,7 @@ test('/help lists every command; invalid input explains itself', async () => {
   const { run } = await setup(async () => okRun('s', 'x'));
   const help = (await run('/help')).reply;
   for (const c of ['/agent', '/model', '/new', '/stop', '/access', '/help']) assert.ok(help.includes(c), c);
-  assert.match((await run('/handoff a b c')).reply, /\/handoff/);
+  assert.match((await run('/handoff')).reply, /\/handoff/);
 });
 
 test('/model refuses names that could be read as an option, carry control characters, or are too long', async () => {
@@ -315,4 +315,51 @@ test('/new holds the session: a message sent while the old conversation is being
   assert.deepEqual(seenHandoff, ['Earlier: plan B was chosen.']);
   const rec = await kit.sessions.get('chat:oc_1');
   assert.deepEqual([rec?.sessionId, rec?.pendingHandoff, rec?.boundary?.generation], ['sid-new', undefined, 1]);
+});
+
+test('a switch can carry the message for the new agent in the same line', () => {
+  assert.deepEqual(parseCommand('/handoff b why is the build red?'), { kind: 'agent-switch', agentId: 'b', fresh: false, message: 'why is the build red?' });
+  assert.deepEqual(parseCommand('/switch b  start over:\n  second line  '), { kind: 'agent-switch', agentId: 'b', fresh: true, message: 'start over:\n  second line' });
+  assert.deepEqual(parseCommand('@_user_1 /handoff b look at this'), { kind: 'agent-switch', agentId: 'b', fresh: false, message: 'look at this' });
+  assert.deepEqual(parseCommand('/handoff b'), { kind: 'agent-switch', agentId: 'b', fresh: false }, 'no message: only the switch');
+  assert.deepEqual(parseCommand('/handoff b --fresh'), { kind: 'agent-switch', agentId: 'b', fresh: false, message: '--fresh' }, 'what follows the agent is the message, never an option');
+});
+
+test('an agent\'s own id is a command: switch to it with a handoff, and pass the rest on as the message', () => {
+  const ids = ['a', 'b', 'new'];
+  assert.deepEqual(parseCommand('/b why is the build red?', ids), { kind: 'agent-switch', agentId: 'b', fresh: false, message: 'why is the build red?' });
+  assert.deepEqual(parseCommand('/B', ids), { kind: 'agent-switch', agentId: 'b', fresh: false });
+  assert.deepEqual(parseCommand('@_user_1 /a hello', ids), { kind: 'agent-switch', agentId: 'a', fresh: false, message: 'hello' });
+  assert.deepEqual(parseCommand('/new', ids), { kind: 'new' }, 'a built-in command is never taken for an agent');
+  assert.equal(parseCommand('/zzz hello', ids), null, 'an unknown word is ordinary text');
+  assert.equal(parseCommand('/b hello'), null, 'without the list of agents there is no such command');
+  assert.equal(parseCommand('b hello', ids), null, 'only with the slash: sentences may begin with an agent\'s name');
+  assert.equal(parseCommand('/bb hello', ids), null);
+});
+
+test('a model can be named with the agent, in every form of the switch', () => {
+  const ids = ['a', 'b'];
+  assert.deepEqual(parseCommand('/b:Model-X why?', ids), { kind: 'agent-switch', agentId: 'b', fresh: false, model: 'Model-X', message: 'why?' });
+  assert.deepEqual(parseCommand('/B:Model-X', ids), { kind: 'agent-switch', agentId: 'b', fresh: false, model: 'Model-X' }, 'the model keeps its spelling');
+  assert.deepEqual(parseCommand('/handoff b:m1 why?'), { kind: 'agent-switch', agentId: 'b', fresh: false, model: 'm1', message: 'why?' });
+  assert.deepEqual(parseCommand('/switch b:vendor/m:2 hi'), { kind: 'agent-switch', agentId: 'b', fresh: true, model: 'vendor/m:2', message: 'hi' }, 'only the first colon separates');
+  for (const text of ['/b: hi', '/handoff b: hi', '/handoff :m hi']) assert.equal(parseCommand(text, ids)!.kind, 'invalid', text);
+  assert.equal(parseCommand('/zzz:m hi', ids), null);
+});
+
+test('details of naming the agent: either width of colon, any case, and never another command as the message', () => {
+  const ids = ['alpha', 'b'];
+  assert.deepEqual(parseCommand('/alpha：m1 hi', ids), { kind: 'agent-switch', agentId: 'alpha', fresh: false, model: 'm1', message: 'hi' });
+  assert.deepEqual(parseCommand('/switch b：m1 hi', ids), { kind: 'agent-switch', agentId: 'b', fresh: true, model: 'm1', message: 'hi' });
+  assert.deepEqual(parseCommand('/handoff Alpha hi', ids), { kind: 'agent-switch', agentId: 'alpha', fresh: false, message: 'hi' });
+  assert.deepEqual(parseCommand('/HANDOFF ALPHA:M1', ids), { kind: 'agent-switch', agentId: 'alpha', fresh: false, model: 'M1' });
+  for (const text of ['/switch b /stop', '/b /new', '/b /b hi', '/handoff alpha /model x']) {
+    const parsed = parseCommand(text, ids)!;
+    assert.equal(parsed.kind, 'invalid', text);
+    assert.match((parsed as { message: string }).message, /另一条指令/);
+  }
+  // What merely looks like a command word is a question like any other.
+  assert.deepEqual(parseCommand('/b /etc/hosts 里有什么', ids), { kind: 'agent-switch', agentId: 'b', fresh: false, message: '/etc/hosts 里有什么' });
+  // Paths and file names that begin like an agent are ordinary text.
+  for (const text of ['/alpha/src/x.ts', '/alpha.md', '/b帮我看']) assert.equal(parseCommand(text, ids), null, text);
 });

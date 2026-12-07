@@ -91,6 +91,25 @@ test('/agent switches the chat to another agent; the next message is answered by
   assert.equal((await app.sessions.get('chat:oc_switch'))?.sessionAgent, 'b');
 });
 
+test('"/<agent>:<model> question" through the real channel: one message switches, sets the model and is answered', async () => {
+  let asked = '';
+  let model: string | null | undefined;
+  const { app, texts } = await makeApp(async (opts) => {
+    asked = String(opts.invocation.stdin ?? '');
+    return okRun(`sid-${opts.invocation.command}`, `answer from ${opts.invocation.command}`);
+  });
+  const b = app.registry.get('b') as ReturnType<typeof fakeAdapter>;
+  await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_inline', content: '/b:model-x what is on fire?' }));
+  await until(() => texts().some((t) => t.includes('answer from fake-b')), 'the new agent answered the question in the same message');
+  model = b.requests.at(-1)?.model;
+  assert.equal(model, 'model-x');
+  assert.match(asked, /what is on fire\?/);
+  assert.doesNotMatch(asked, /\/b:model-x/);
+  assert.ok(texts().some((t) => t.includes('已切换到 Fake b')));
+  const record = await app.sessions.get('chat:oc_inline');
+  assert.deepEqual([record?.agent, record?.models], ['b', { b: 'model-x' }]);
+});
+
 test('/stop interrupts a running turn through the real channel queue', async () => {
   let started = 0;
   const { app, texts } = await makeApp((opts) => new Promise((resolve) => {
