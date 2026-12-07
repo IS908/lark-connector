@@ -14,7 +14,6 @@ test('defaults', () => {
   assert.equal(c.agentTimeoutMs, 600000);
   assert.equal(c.maxConcurrentTurns, 4);
   assert.equal(c.agentMaxConcurrent, 2);
-  assert.equal(c.agentSwitchMode, 'handoff');
   assert.equal(c.handoffTimeoutMs, 120000);
   assert.equal(c.agentRulesFile, path.join(os.homedir(), '.claude', 'CLAUDE.md'));
   assert.deepEqual([c.progressFirstDelayMs, c.progressMaxUpdates, c.progressMinIntervalMs], [30000, 15, 15000]);

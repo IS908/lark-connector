@@ -56,8 +56,6 @@ export const GLOBAL_CONFIG_ITEMS: readonly ConfigItem[] = [
     zh: '同时运行的 agent 进程总数上限。', en: 'Maximum agent processes running at once.' }),
   item({ env: 'LARK_AGENT_MAX_CONCURRENT', field: 'agentMaxConcurrent', kind: 'int', min: 1, group: 'Agents', default: 2,
     zh: '每种 agent 同时运行的进程数上限。', en: 'Maximum concurrent processes per agent.' }),
-  item({ env: 'LARK_AGENT_SWITCH_MODE', field: 'agentSwitchMode', kind: 'choice', choices: ['handoff', 'fresh'], group: 'Agents', default: 'handoff',
-    zh: '切换 agent 的默认模式：handoff 先由旧 agent 总结交接；fresh 不继承上下文。', en: 'Default agent switch mode.' }),
   item({ env: 'LARK_HANDOFF_TIMEOUT_MS', field: 'handoffTimeoutMs', kind: 'int', min: 1000, group: 'Agents', default: 120_000,
     zh: '交接总结的超时（毫秒），超时后退回直接切。', en: 'Timeout for the handoff summary run.' }),
   item({ env: 'LARK_AGENT_CWD', field: 'agentCwd', kind: 'string', group: 'Agents',

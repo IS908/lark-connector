@@ -104,7 +104,7 @@ test('switching agents in a group never runs a summary on the old agent session;
   await app.channel.handleSdkMessageEvent(groupMessage('oc_gp_4', 'ou_gp_gina', 'plan my week'));
   await until(() => sent.some((s) => s.includes('answer 1')), 'first answer');
   const before = a.requests.length;
-  await app.channel.handleSdkMessageEvent(groupMessage('oc_gp_4', 'ou_gp_hank', '/agent b'));
+  await app.channel.handleSdkMessageEvent(groupMessage('oc_gp_4', 'ou_gp_hank', '/handoff b'));
   await until(() => sent.some((s) => s.includes('Fake b')), 'switch reply');
   const afterSwitch = a.requests.slice(before);
   assert.ok(afterSwitch.every((r) => r.resumeSessionId === null), 'nothing resumed the session that saw private lines');

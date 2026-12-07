@@ -59,8 +59,8 @@ const ACCESS_USAGE = '用法：/access 查看名单；/access add|remove user <o
 const HELP = [
   '可用指令：',
   '/agent — 查看当前 agent 和可用 agent',
-  '/agent <id> — 切换 agent，先由当前 agent 总结交接',
-  '/agent <id> --fresh — 切换 agent，不继承上下文',
+  '/handoff <agent> — 切换 agent，先由当前 agent 总结交接，带着上下文',
+  '/switch <agent> — 切换 agent，不继承上下文',
   '/model — 查看当前模型和别名',
   '/model <名字> — 设定当前 agent 的模型；/model reset 恢复默认',
   '/new — 归档当前对话并开新会话，摘要会带给新会话',
@@ -83,12 +83,12 @@ export class CommandHandler {
   private readonly chatDefaults: ChatDefaultsStore;
   private readonly access: AccessControl;
   private readonly memory: MemoryCommands | null;
-  private readonly config: Pick<AppConfig, 'defaultAgent' | 'agentCwd' | 'agentSwitchMode' | 'handoffTimeoutMs' | 'ownerOpenId'>;
+  private readonly config: Pick<AppConfig, 'defaultAgent' | 'agentCwd' | 'handoffTimeoutMs' | 'ownerOpenId'>;
 
   constructor(deps: {
     runner: AgentTurnRunner; registry: AgentRegistry; sessions: FileSessionStore; chatDefaults: ChatDefaultsStore; access: AccessControl;
     memory?: MemoryCommands;
-    config: Pick<AppConfig, 'defaultAgent' | 'agentCwd' | 'agentSwitchMode' | 'handoffTimeoutMs' | 'ownerOpenId'>;
+    config: Pick<AppConfig, 'defaultAgent' | 'agentCwd' | 'handoffTimeoutMs' | 'ownerOpenId'>;
   }) {
     this.runner = deps.runner;
     this.registry = deps.registry;
@@ -159,7 +159,7 @@ export class CommandHandler {
       '全部 agent：',
       ...this.registry.statuses().map((s) => this.describe(s)),
       '',
-      '切换：/agent <id>（交接）或 /agent <id> --fresh（不继承上下文）',
+      '切换：/handoff <agent>（带着上下文交接）或 /switch <agent>（不继承上下文）',
     ].join('\n');
   }
 
@@ -173,7 +173,7 @@ export class CommandHandler {
 
     const previous = target.agentId;
     const resumeId = resumableSessionId(record, previous, target.cwd);
-    const handoffWanted = !fresh && this.config.agentSwitchMode === 'handoff';
+    const handoffWanted = !fresh;
     // In a group the old agent session may have been given one member's private profile lines. Its own
     // summary must not become shared memory or reach the next speaker, so there the handoff is written
     // from what was actually said in the chat.

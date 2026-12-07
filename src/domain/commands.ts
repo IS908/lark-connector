@@ -14,6 +14,8 @@ export type Command =
   | { kind: 'forget'; hash: string; tier: 'public' | 'private'; promoteToRule: boolean }
   | { kind: 'invalid'; message: string };
 
+export const SWITCH_USAGE = '切换 agent：/handoff <agent> 由当前 agent 总结后交接，带着上下文；/switch <agent> 不继承上下文。两个指令后面都只跟一个 agent 的 id。';
+
 const BARE: Record<string, Command> = {
   '/new': { kind: 'new' }, '/stop': { kind: 'stop' }, '/help': { kind: 'help' }, '/flush': { kind: 'flush' }, '/memory': { kind: 'memory-show' },
 };
@@ -34,15 +36,21 @@ export function parseCommand(text: string): Command | null {
   if (word === '/stop' && rest) return { kind: 'invalid', message: '要终止当前任务，请只发送 /stop，后面不要带其他内容。' };
   if (word in BARE) return rest ? null : BARE[word];
 
+  // Whether a switch carries the context over is said by the command itself, never by a flag or a default.
+  if (word === '/handoff' || word === '/switch') {
+    const tokens = rest ? rest.split(/\s+/) : [];
+    if (tokens.length !== 1 || tokens[0].startsWith('-')) return { kind: 'invalid', message: SWITCH_USAGE };
+    return { kind: 'agent-switch', agentId: tokens[0], fresh: word === '/switch' };
+  }
+
   if (word === '/agent') {
     if (!rest) return { kind: 'agent-show' };
-    const tokens = rest.split(/\s+/);
-    const fresh = tokens.includes('--fresh');
-    const ids = tokens.filter((t) => t !== '--fresh');
-    if (ids.length !== 1 || ids[0].startsWith('-')) {
-      return { kind: 'invalid', message: '用法：/agent 查看；/agent <id> 切换并交接；/agent <id> --fresh 切换且不继承上下文。' };
-    }
-    return { kind: 'agent-switch', agentId: ids[0], fresh };
+    // It used to switch. Now it only shows; say which command to send instead, with the agent filled in when it is clear.
+    const tokens = rest.split(/\s+/).filter((t) => !t.startsWith('-'));
+    const hint = tokens.length === 1 && /^[A-Za-z0-9_-]+$/.test(tokens[0])
+      ? `要切换到 ${tokens[0]}，请发 /handoff ${tokens[0]}（带着上下文交接）或 /switch ${tokens[0]}（不继承上下文）。`
+      : SWITCH_USAGE;
+    return { kind: 'invalid', message: `/agent 只用来查看。${hint}` };
   }
 
   if (word === '/model') {

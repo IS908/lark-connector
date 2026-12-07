@@ -59,7 +59,7 @@ test('a plain message is answered as a reply to it, with agent, model and usage 
 test('three chats on three agents reply independently and keep separate sessions', async () => {
   const { kit, sent, intercept, message } = await setup(echoAgent);
   for (const [chat, agent] of [['oc_1', 'a'], ['oc_2', 'b'], ['oc_3', 'c']] as const) {
-    assert.equal(await intercept(msg({ chatId: chat, text: `/agent ${agent} --fresh` })), true);
+    assert.equal(await intercept(msg({ chatId: chat, text: `/switch ${agent}` })), true);
   }
   sent.length = 0;
   await Promise.all(['oc_1', 'oc_2', 'oc_3'].map((chatId) => message(msg({ chatId }))));
@@ -120,7 +120,7 @@ test('/agent, /model, /new during a running turn are refused', async () => {
   const { sent, kit, intercept, message } = await setup(async () => { await gate.promise; return okRun('sid', 'done'); });
   const running = message(msg());
   await tick(20);
-  for (const text of ['/agent b', '/model m', '/new']) await intercept(msg({ text }));
+  for (const text of ['/handoff b', '/model m', '/new']) await intercept(msg({ text }));
   assert.equal(sent.length, 3);
   assert.ok(sent.every((s) => /\/stop/.test(s.text)));
   assert.equal((await kit.sessions.get('chat:oc_1'))?.agent ?? null, null);
@@ -445,7 +445,7 @@ test('a failed turn logs its reason, and a command that takes long tells the use
   await message(msg());
   assert.ok(logs.some((l) => /failure=auth/.test(l) && /the real reason/.test(l)), logs.join('\n'));
   sent.length = 0;
-  await intercept(msg({ text: '/agent b' }));
+  await intercept(msg({ text: '/handoff b' }));
   assert.deepEqual(sent.map((s) => [s.text, s.routing]), [['working on it', 'standalone'], ['done', 'standalone']]);
 });
 

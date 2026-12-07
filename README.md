@@ -91,8 +91,8 @@ tmux new-session -d -s lark-connector 'bash scripts/start.sh'   # 或者常驻
 | 指令 | 作用 |
 |---|---|
 | `/agent` | 查看当前 agent 和全部 agent 的状态 |
-| `/agent <id>` | 切换 agent，先由当前 agent 总结交接 |
-| `/agent <id> --fresh` | 切换 agent，不继承上下文 |
+| `/handoff <agent>` | 切换 agent，先由当前 agent 总结交接，新 agent 带着上下文 |
+| `/switch <agent>` | 切换 agent，不继承上下文 |
 | `/model` | 查看当前模型和别名 |
 | `/model <名字>` | 设定当前 agent 的模型，例如 agy 下 `/model neon` |
 | `/model reset` | 恢复默认模型 |
@@ -112,7 +112,7 @@ tmux new-session -d -s lark-connector 'bash scripts/start.sh'   # 或者常驻
 
 ## 选哪个 agent
 
-优先级：会话里用 `/agent` 设定的 > `chat-defaults.json` 里给这个群配的 > `LARK_DEFAULT_AGENT`（默认 `codex`）。
+优先级：会话里用 `/handoff` 或 `/switch` 设定的 > `chat-defaults.json` 里给这个群配的 > `LARK_DEFAULT_AGENT`（默认 `codex`）。
 
 `<数据目录>/chat-defaults.json` 示例：
 
@@ -128,7 +128,7 @@ tmux new-session -d -s lark-connector 'bash scripts/start.sh'   # 或者常驻
 - **存在哪**：数据目录下的 `memories/`，都是 Markdown 文件，可以直接看和改。隐私规则在 `privacy-rules.md`。
 - **怎么产生**：对话先进内存里的缓冲。闲置 3 小时后自动归档，或攒到 200 条时归档，或用 `/flush`、`/new`、切换 agent 时归档。归档由 `LARK_MEMORY_AGENT` 指定的 agent 写一段摘要（默认是全局默认 agent），只读运行；摘要和画像提炼可以用该 agent 较便宜的模型（`LARK_AGENT_<ID>_SUMMARY_MODEL`，claude 默认用 `haiku`），见 [`docs/agents.md`](docs/agents.md)。agent 也可以在对话中主动记住一件事。
 - **怎么使用**：每条消息会带上相关的摘要、发送者的画像和技能。单聊带公开和私密两层；群里只带公开层和发送者自己的私密层，通道不会把别人的私密内容带进 prompt。群里换了说话的人，agent 会话会重开，不会续上见过别人私密内容的那个会话。
-- **群里切换 agent**：交接摘要只根据群里实际说过的话整理，不让旧 agent 自己总结，避免把它见过的私密内容写进全群共享的记忆。
+- **群里用 `/handoff` 切换 agent**：交接摘要只根据群里实际说过的话整理，不让旧 agent 自己总结，避免把它见过的私密内容写进全群共享的记忆。
 - **隐私**：疑似凭据的内容拒绝入库。命中隐私规则的内容自动归入私密层。
 - **关闭**：`LARK_MEMORY_ENABLED=false`。
 - **重启**：还没归档的缓冲在内存里，重启会丢；已归档的内容不受影响。
@@ -149,7 +149,7 @@ tmux new-session -d -s lark-connector 'bash scripts/start.sh'   # 或者常驻
 - **在报告下面追问**：回复某一次的报告（包括回复后面的答复），接话的是写这份报告的 agent，接着那一次运行的会话继续，所以它记得自己查过什么。
   - 每一次运行各有各的对话，互不相干；下一次运行也不会知道你追问过什么（追问时 agent 写进任务目录的文件除外，那个目录是各次运行共用的）。
   - 不回复报告、直接发的消息，仍然是这个会话原来的 agent 和上下文。
-  - 追问时 agent 在任务自己的目录里工作，读得到所属会话的文件；`/agent`、`/model`、`/new`、`/stop` 在报告下面发，管的是这段追问。
+  - 追问时 agent 在任务自己的目录里工作，读得到所属会话的文件；`/agent`、`/handoff`、`/switch`、`/model`、`/new`、`/stop` 在报告下面发，管的是这段追问。
   - 群里第一个追问的人接上运行时的会话；之后换了别人追问，会话会重开，只剩被引用的报告文字（原因见「记忆」一节的群聊隐私）。群里追问和平时一样要 @ 机器人。
   - **群里谁都可以追问，不限于任务的创建者。** 接上的是运行时的会话，所以追问的人可以让 agent 说出任务内容，也可以让它读写任务目录。别人用「查看任务」看不到任务内容这条规则，在追问这里不成立。
   - 在报告或它下面的答复上点表情，也算这段追问。
@@ -212,7 +212,7 @@ tmux new-session -d -s lark-connector 'bash scripts/start.sh'   # 或者常驻
 
 **`/access` 提示没有权限。** 只有 `LARK_OWNER_OPEN_ID` 指定的人能用。open_id 是按应用区分的，要用你在这个应用下的 open_id。
 
-**想换 agent 或模型。** `/agent` 看状态，`/agent <id>` 切换，`/model <名字>` 换模型。按群固定用哪个，写在 `chat-defaults.json` 里。
+**想换 agent 或模型。** `/agent` 看状态；`/handoff <agent>` 带着上下文换，`/switch <agent>` 不带上下文换；`/model <名字>` 换模型。按群固定用哪个，写在 `chat-defaults.json` 里。
 
 **定时任务没有按时运行。** `npm run doctor` 会报告任务数量和调度是否开启；任务指定的 agent 不可用时也会标出。停机超过 6 小时错过的那次不会补。
 

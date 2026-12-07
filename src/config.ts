@@ -42,7 +42,6 @@ export interface AppConfig {
   agentTimeoutMs: number;
   maxConcurrentTurns: number;
   agentMaxConcurrent: number;
-  agentSwitchMode: 'handoff' | 'fresh';
   handoffTimeoutMs: number;
   agentCwd: string;
   agentRulesFile: string | null;

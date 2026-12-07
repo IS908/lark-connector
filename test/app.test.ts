@@ -64,7 +64,7 @@ test('a sender outside the allow-list gets no acknowledgement and no reply', asy
   accessControlStore.replaceForTest({ allowed_user_ids: ['ou_someone_else'] });
   try {
     await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_blocked', content: 'hello' }));
-    await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_blocked', content: '/agent b' }));
+    await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_blocked', content: '/handoff b' }));
     await tick(60);
     assert.deepEqual(calls, []);
     assert.equal(await app.sessions.get('chat:oc_blocked'), null);
@@ -84,7 +84,7 @@ test('a group message that does not @mention the bot is ignored; one that does i
 
 test('/agent switches the chat to another agent; the next message is answered by it', async () => {
   const { app, texts } = await makeApp(replyAgent);
-  await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_switch', content: '/agent b --fresh' }));
+  await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_switch', content: '/switch b' }));
   await until(() => texts().some((t) => t.includes('Fake b')), 'switch confirmation');
   await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_switch', content: 'hi' }));
   await until(() => texts().some((t) => t.includes('answer from fake-b')), 'reply from the new agent');

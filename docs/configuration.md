@@ -22,7 +22,6 @@
 | `LARK_AGENT_TIMEOUT_MS` | `600000` | 单轮 agent 运行的超时（毫秒）。 |
 | `LARK_MAX_CONCURRENT_TURNS` | `4` | 同时运行的 agent 进程总数上限。 |
 | `LARK_AGENT_MAX_CONCURRENT` | `2` | 每种 agent 同时运行的进程数上限。 |
-| `LARK_AGENT_SWITCH_MODE` | `handoff` | 切换 agent 的默认模式：handoff 先由旧 agent 总结交接；fresh 不继承上下文。 可选值：`handoff`、`fresh`。 |
 | `LARK_HANDOFF_TIMEOUT_MS` | `120000` | 交接总结的超时（毫秒），超时后退回直接切。 |
 | `LARK_AGENT_CWD` | <home>/workdir | 工作目录根：每个会话在它下面有自己的子目录。要用一个只给 connector 用的目录。 |
 | `LARK_AGENT_RULES_FILE` | ~/.claude/CLAUDE.md | 规则文件：内容在每个新会话开头注入给所有 agent。留空关闭。 |

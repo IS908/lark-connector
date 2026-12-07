@@ -103,7 +103,7 @@ test('/agent handoff stores the handoff summary as the episode without a second 
   const { kit, memory, buffer, run } = await setup(async () => (++n === 1 ? okRun('sid-a', 'reply') : okRun('sid-a', 'Handoff: user is drafting a launch plan.')));
   await kit.runner.runChatTurn(turn());
   memory.recordUserMessage(msg({ text: 'help me draft a launch plan' }));
-  await run('/agent b');
+  await run('/handoff b');
   assert.equal(kit.calls.length, 2, 'one chat turn and one handoff summary run — no extra summarising run');
   assert.deepEqual(episodes(kit).map((e) => e.trim()), ['Handoff: user is drafting a launch plan.']);
   assert.equal(buffer.getMessages('oc_1').length, 0);
@@ -115,7 +115,7 @@ test('/agent --fresh archives in the background and does not delay the reply', a
   const { kit, memory, run } = await setup(async () => { if (++n === 1) return okRun('sid-a', 'reply'); await gate.promise; return okRun('s', 'Background summary.'); });
   await kit.runner.runChatTurn(turn());
   memory.recordUserMessage(msg({ text: 'some context' }));
-  const { reply } = await run('/agent b --fresh');
+  const { reply } = await run('/switch b');
   assert.match(reply, /不继承/);
   assert.equal(episodes(kit).length, 0, 'the reply did not wait for the archive');
   gate.resolve();
@@ -129,13 +129,13 @@ test('only a summary that is handed to the next agent stays on the default model
 
   const fresh = await setup(summary, { env });
   fresh.memory.recordUserMessage(msg({ text: 'can we ship on Friday?' }));
-  await fresh.run('/agent b --fresh');
+  await fresh.run('/switch b');
   await tick(30);
   assert.deepEqual(fresh.kit.adapters.a.requests.map((r) => r.model), ['small'], 'nothing is handed over: an ordinary memory summary');
 
   const group = await setup(summary, { env });
   group.memory.recordUserMessage(msg({ text: 'can we ship on Friday?', chatType: 'group' }));
-  await group.run('/agent b', { chatType: 'group' });
+  await group.run('/handoff b', { chatType: 'group' });
   assert.deepEqual(group.kit.adapters.a.requests.map((r) => r.model), ['big'], 'this summary is what the next agent starts from');
 
   const renewed = await setup(summary, { env });

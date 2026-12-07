@@ -43,9 +43,11 @@
 
 | 项目 | 结果 |
 |---|---|
-| `/agent agy`（之前没有可续的会话，直接切） | 通过 |
-| `/agent claude`（交接：旧 agent 总结，新 agent 带着摘要开新会话） | 通过，新 agent 能说出之前会话里的内容 |
-| `/agent codex --fresh`（不继承上下文） | 通过，新 agent 不知道之前的内容 |
+| 切到 agy（之前没有可续的会话，直接切） | 通过 |
+| 切到 claude 并交接（旧 agent 总结，新 agent 带着摘要开新会话） | 通过，新 agent 能说出之前会话里的内容 |
+| 切到 codex，不继承上下文 | 通过，新 agent 不知道之前的内容 |
+
+上表是用当时的写法测的（`/agent <agent>` 和 `/agent <agent> --fresh`）。2026-12-07 起改成两个指令：`/handoff <agent>` 交接，`/switch <agent>` 不继承；`/agent` 只用来查看，后面带 agent 时回一句提示。新写法只有自动化测试覆盖，真实飞书里未测。
 
 尚未在真实飞书里验证：
 
