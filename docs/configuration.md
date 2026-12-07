@@ -2,7 +2,7 @@
 
 > 本文件由 `scripts/gen-config-doc.ts` 从 `src/config-schema.ts` 生成，不要手改。修改配置项后运行 `npm run gen:docs`。
 
-配置写在 `<数据目录>/.env`（默认 `~/.lark-connector/.env`），也可以用同名环境变量。环境变量优先于 `.env`。
+配置写在 `<数据目录>/.env`（默认 `~/.lark-agent/.env`），也可以用同名环境变量。环境变量优先于 `.env`。
 数据目录用环境变量 `LARK_CONNECTOR_HOME` 指定。启动时配置有误会直接报出变量名并退出，不会打印变量的值。
 
 ## 凭据和身份

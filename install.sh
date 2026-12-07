@@ -20,6 +20,8 @@ MIN_NODE_MAJOR=22
 ASSUME_YES=0
 SKIP_DEPS=0
 SKIP_DOCTOR=0
+SKIP_APP=0
+ADD_TO_PATH=0
 HOME_ARG=""
 
 say()  { printf '%s\n' "$*"; }
@@ -36,9 +38,12 @@ usage() {
                    LARK_DEFAULT_AGENT、LARK_AGENT_SANDBOX；没给的沿用已有配置或默认值
   --skip-deps      不运行 npm install
   --skip-doctor    不运行最后的检查（npm run doctor）
+  --skip-app       不在数据目录里安装运行副本和 lark-agent 命令（仍从源码目录用 npm start 启动）
+  --add-to-path    和 --yes 一起用：把 lark-agent 所在目录写进 shell 的启动文件
   --help, -h       显示本说明
 
 可以反复运行：已有配置会先备份再修改，没问到的配置项原样保留。
+每次运行都会把源码目录当前的程序重新拷一份到 <数据目录>/app；正在运行的实例要 lark-agent restart 才会用上。
 EOF
 }
 
@@ -47,6 +52,8 @@ while [ $# -gt 0 ]; do
     --yes|-y) ASSUME_YES=1 ;;
     --skip-deps) SKIP_DEPS=1 ;;
     --skip-doctor) SKIP_DOCTOR=1 ;;
+    --skip-app) SKIP_APP=1 ;;
+    --add-to-path) ADD_TO_PATH=1 ;;
     --home) [ $# -ge 2 ] || die "--home 后面要跟一个目录"; HOME_ARG="$2"; shift ;;
     --home=*) HOME_ARG="${1#--home=}" ;;
     -h|--help) usage; exit 0 ;;
@@ -57,10 +64,15 @@ done
 
 # Temporary files of the write stage; removed however the script ends. The terminal gets its echo back if the
 # script is stopped while the secret is being typed.
-TMP_FILES=""
+TMP_ENV=""
+TMP_ACCESS=""
+# The copy of the program while it is being put together; removed if the script ends before it is in place.
+APP_STAGING=""
 cleanup() {
-  local f
-  for f in $TMP_FILES; do rm -f "$f" "$f".??????; done
+  # Each one, and the six-character-suffixed files made next to it while it was being edited.
+  if [ -n "$TMP_ENV" ]; then rm -f "$TMP_ENV" "$TMP_ENV".??????; fi
+  if [ -n "$TMP_ACCESS" ]; then rm -f "$TMP_ACCESS" "$TMP_ACCESS".??????; fi
+  if [ -n "$APP_STAGING" ]; then rm -rf "$APP_STAGING"; fi
   if [ -t 0 ]; then stty echo 2>/dev/null || true; fi
 }
 trap cleanup EXIT
@@ -206,9 +218,32 @@ if [ "$SKIP_DEPS" = 0 ]; then
   (cd "$ROOT" && env -u LARK_APP_SECRET -u LARK_APP_ID npm install --no-audit --no-fund) || die "npm install 失败，见上面的输出。"
 fi
 
+# What the installed copy is made of. Checked now, before anything is asked or written.
+APP_ITEMS="src scripts package.json package-lock.json tsconfig.json node_modules"
+if [ "$SKIP_APP" = 0 ]; then
+  for item in $APP_ITEMS; do
+    [ -e "$ROOT/$item" ] || die "源码目录里缺少 ${item}（${ROOT}）。node_modules 由 npm install 生成：去掉 --skip-deps 再运行一次。"
+  done
+  [ -f "$ROOT/scripts/lark-agent.sh" ] || die "源码目录里缺少 scripts/lark-agent.sh。"
+fi
+
 # ---------- 2. data directory ----------
 
-default_home="${LARK_CONNECTOR_HOME:-$HOME/.lark-connector}"
+DEFAULT_DATA_DIR="$HOME/.lark-agent"
+# The default used to be this one. A person who has it is told, instead of quietly getting a second, empty setup.
+OLD_DATA_DIR="$HOME/.lark-connector"
+default_home="${LARK_CONNECTOR_HOME:-$DEFAULT_DATA_DIR}"
+if [ -z "$HOME_ARG" ] && [ -z "${LARK_CONNECTOR_HOME:-}" ] && [ -f "$OLD_DATA_DIR/.env" ] && [ ! -e "$DEFAULT_DATA_DIR" ]; then
+  say ""
+  say "发现以前的数据目录 ${OLD_DATA_DIR}。默认的数据目录现在是 ${DEFAULT_DATA_DIR}，两种做法："
+  say "  继续用原来的：重新运行 bash install.sh --home $(printf '%q' "$OLD_DATA_DIR")"
+  say "  换到新的位置：先停掉 connector，再 mv $(printf '%q' "$OLD_DATA_DIR") $(printf '%q' "$DEFAULT_DATA_DIR")，然后重新运行 bash install.sh"
+  say "                （换位置后各会话会从新的 agent 会话开始，之前的对话上下文接不上；配置、名单、记忆、定时任务都还在）"
+  if [ "$ASSUME_YES" = 1 ]; then
+    die "没有指定数据目录，而以前的数据目录还在。请按上面的一种做法处理，或者用 --home 明确指定。"
+  fi
+  say "直接往下走会在 ${DEFAULT_DATA_DIR} 建一份全新的配置。"
+fi
 if [ -n "$HOME_ARG" ]; then
   data_dir="$HOME_ARG"
 else
@@ -230,6 +265,14 @@ access_file="$data_dir/access-control.json"
 # The file is replaced by a rename, which would turn a link into a separate copy and leave the real file behind.
 [ -L "$env_file" ] && die "${env_file} 是一个符号链接。请把 --home 指向真正放配置的目录，或者先把链接换成普通文件。"
 [ -e "$env_file" ] && [ ! -f "$env_file" ] && die "${env_file} 不是普通文件。"
+
+# The copy of the program goes to <data directory>/app and replaces what is there. Only a copy this script put
+# there is replaced: it carries a VERSION file. Anything else is somebody's files.
+if [ "$SKIP_APP" = 0 ]; then
+  if [ -L "$data_dir/app" ] || { [ -e "$data_dir/app" ] && [ ! -f "$data_dir/app/VERSION" ]; }; then
+    die "${data_dir}/app 已经存在，而且不是 install.sh 放的程序副本，不能覆盖。请先把它挪走，或者换一个数据目录，或者加 --skip-app。"
+  fi
+fi
 
 rerun=0
 if [ -f "$env_file" ]; then
@@ -380,6 +423,65 @@ if [ -n "$owner_id" ] && [ ! -e "$access_file" ]; then
   if ask_yes_no "把你自己加入允许名单（之后只有名单里的人和群能用）？" y; then add_owner_to_list=1; fi
 fi
 
+# ---------- 5b. the lark-agent command on PATH ----------
+# Decided here, with the other questions; the shell's startup file is only touched in the write stage.
+
+bin_dir="$data_dir/bin"
+rc_known=1
+case "${SHELL##*/}" in
+  zsh) rc_file="${ZDOTDIR:-$HOME}/.zshrc" ;;
+  bash)
+    if [ "$(uname -s)" = Darwin ]; then
+      # A login bash reads only the first of these that exists. Creating .bash_profile next to an existing
+      # .profile would stop that one from being read, so the line goes into the file that is already in use.
+      rc_file="$HOME/.profile"
+      for candidate in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+        if [ -e "$candidate" ]; then rc_file="$candidate"; break; fi
+      done
+    else
+      rc_file="$HOME/.bashrc"
+    fi
+    ;;
+  sh|dash|ksh) rc_file="$HOME/.profile" ;;
+  # fish and others do not read ~/.profile and use another syntax: nothing is written for them.
+  *) rc_file="$HOME/.profile"; rc_known=0 ;;
+esac
+# The directory as it is written into the startup file: under the home directory it is spelled with $HOME.
+case "$bin_dir" in
+  "$HOME"/*) path_entry="\$HOME/$(printf '%s' "${bin_dir#"$HOME"/}" | sed -e 's/[\\"$`]/\\&/g')" ;;
+  *) path_entry="$(printf '%s' "$bin_dir" | sed -e 's/[\\"$`]/\\&/g')" ;;
+esac
+path_line="export PATH=\"${path_entry}:\$PATH\""
+PATH_MARKER="# lark-connector: the lark-agent command"
+on_path=0
+case ":$PATH:" in *":$bin_dir:"*) on_path=1 ;; esac
+if [ -f "$rc_file" ] && grep -qF "$path_line" "$rc_file"; then on_path=1; fi
+# Another data directory's lark-agent that a new terminal would find first or instead: two on PATH would
+# shadow each other, and a bare "lark-agent stop" would then act on whichever comes first.
+other_agent=""
+if [ "$on_path" = 0 ]; then
+  found="$(command -v lark-agent 2>/dev/null || true)"
+  if [ -n "$found" ] && [ "$found" != "$bin_dir/lark-agent" ]; then other_agent="$found"; fi
+  if [ -z "$other_agent" ] && [ -f "$rc_file" ] && grep -qF "$PATH_MARKER" "$rc_file"; then other_agent="${rc_file} 里已有的一行"; fi
+fi
+write_path_line=0
+if [ "$SKIP_APP" = 0 ] && [ "$on_path" = 0 ] && [ -n "$other_agent" ]; then
+  say ""
+  say "PATH 里已经有另一个数据目录的 lark-agent（${other_agent}），这里不再往 PATH 里加第二个。"
+  say "这个数据目录的命令请用完整路径：${bin_dir}/lark-agent"
+elif [ "$SKIP_APP" = 0 ] && [ "$on_path" = 0 ] && [ "$rc_known" = 0 ]; then
+  say ""
+  say "你用的 shell（${SHELL##*/}）不读 ~/.profile，这里不改它的启动文件。命令在 ${bin_dir}/lark-agent，请自己把这个目录加进 PATH。"
+elif [ "$SKIP_APP" = 0 ] && [ "$on_path" = 0 ]; then
+  if [ "$ASSUME_YES" = 1 ]; then
+    write_path_line="$ADD_TO_PATH"
+  else
+    say ""
+    say "安装后用 lark-agent start / stop / restart / status 管理 connector，命令在 ${bin_dir}。"
+    if ask_yes_no "把这个目录加入 PATH（在 ${rc_file} 末尾加一行），这样在任何目录都能直接运行 lark-agent？" y; then write_path_line=1; fi
+  fi
+fi
+
 # ---------- 6. write ----------
 # Everything is prepared in temporary files next to the targets; the targets only change by the renames at the end.
 
@@ -388,7 +490,7 @@ mkdir -p "$data_dir"
 chmod 700 "$data_dir"
 
 new_env="$(mktemp "$data_dir/.env.tmp.XXXXXX")"
-TMP_FILES="$TMP_FILES $new_env"
+TMP_ENV="$new_env"
 if [ "$rerun" = 1 ]; then
   cat "$env_file" > "$new_env"
 else
@@ -422,7 +524,7 @@ chmod 600 "$new_env"
 new_access=""
 if [ "$add_owner_to_list" = 1 ]; then
   new_access="$(mktemp "$data_dir/access-control.json.tmp.XXXXXX")"
-  TMP_FILES="$TMP_FILES $new_access"
+  TMP_ACCESS="$new_access"
   printf '{"version":1,"revision":0,"allowed_user_ids":["%s"],"allowed_chat_ids":[],"group_no_mention_chat_ids":[]}\n' "$owner_id" > "$new_access"
   chmod 600 "$new_access"
 fi
@@ -481,6 +583,63 @@ if [ "$rerun" = 1 ]; then
   say "如果 connector 正在运行，需要重启才会用上新的配置和名单。"
 fi
 
+# ---------- 6b. the installed copy and its command ----------
+# The copy is put together next to its final place and swapped in, so an interrupted run leaves the old one working.
+
+if [ "$SKIP_APP" = 0 ]; then
+  say ""
+  say "把程序拷一份到 ${data_dir}/app（之后启停不再需要源码目录）……"
+  app_dir="$data_dir/app"
+  # Left by a run that was killed outright.
+  rm -rf "$data_dir"/app.new.*
+  APP_STAGING="$data_dir/app.new.$$"
+  mkdir -p "$APP_STAGING" || die "建不了目录 ${APP_STAGING}"
+  for item in $APP_ITEMS LICENSE NOTICE; do
+    [ -e "$ROOT/$item" ] || continue
+    # -H: a top-level item that is a link is copied as what it points to, so the copy does not lead back to the source tree.
+    cp -RH "$ROOT/$item" "$APP_STAGING/" || die "拷贝 ${item} 失败。"
+  done
+  app_version="$( (cd "$ROOT" && git describe --always --dirty) 2>/dev/null || true)"
+  printf '%s %s\n' "${app_version:-unknown}" "$(date +%Y-%m-%d)" > "$APP_STAGING/VERSION"
+  rm -rf "$app_dir.old" || die "删不掉上一次留下的 ${app_dir}.old"
+  if [ -e "$app_dir" ]; then mv "$app_dir" "$app_dir.old" || die "挪不开旧的 ${app_dir}"; fi
+  if ! mv "$APP_STAGING" "$app_dir"; then
+    # Put the old copy back rather than leave the data directory without a program.
+    if [ -e "$app_dir.old" ]; then mv "$app_dir.old" "$app_dir"; fi
+    die "放不进 ${app_dir}，保留了原来的程序。"
+  fi
+  APP_STAGING=""
+  # A connector that is running was started from the old copy and may still load files from it.
+  # It is left in place until that instance is restarted: "lark-agent start" removes it.
+  instance_pid=""
+  if [ -f "$data_dir/.instance.lock" ]; then
+    instance_pid="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$data_dir/.instance.lock" | head -n 1 || true)"
+  fi
+  if [ -n "$instance_pid" ] && kill -0 "$instance_pid" 2>/dev/null; then
+    instance_running=1
+  else
+    instance_running=0
+    rm -rf "$app_dir.old"
+  fi
+
+  mkdir -p "$bin_dir"
+  cp "$ROOT/scripts/lark-agent.sh" "$bin_dir/lark-agent.tmp.$$" && chmod 700 "$bin_dir/lark-agent.tmp.$$" && mv -f "$bin_dir/lark-agent.tmp.$$" "$bin_dir/lark-agent" \
+    || die "写不了 ${bin_dir}/lark-agent"
+  # For shells whose PATH has no node when the command is run.
+  command -v node > "$bin_dir/node-path"
+
+  if [ "$write_path_line" = 1 ]; then
+    { printf '\n%s\n' "$PATH_MARKER"; printf '%s\n' "$path_line"; } >> "$rc_file" \
+      && say "已在 ${rc_file} 末尾加了一行；新开的终端里可以直接运行 lark-agent。" \
+      || warn "写不了 ${rc_file}，请自己把这一行加进去：${path_line}"
+  fi
+  if [ "$instance_running" = 1 ]; then
+    say "程序已更新。connector 正在运行，用的还是原来的程序：lark-agent restart 之后才会用上新的。"
+  elif [ "$rerun" = 1 ]; then
+    say "程序已更新。"
+  fi
+fi
+
 # ---------- 7. check ----------
 
 doctor_failed=0
@@ -495,14 +654,26 @@ fi
 
 # ---------- 8. next steps ----------
 
-start_command="cd $(printf '%q' "$ROOT") && "
-[ "$data_dir" = "$HOME/.lark-connector" ] || start_command="${start_command}LARK_CONNECTOR_HOME=$(printf '%q' "$data_dir") "
-start_command="${start_command}npm start"
+if [ "$SKIP_APP" = 0 ]; then
+  # In this terminal the directory is not on PATH yet, so the full path is what works right now.
+  if [ "$on_path" = 1 ]; then start_command="lark-agent start"; else start_command="$(printf '%q' "$bin_dir/lark-agent") start"; fi
+else
+  start_command="cd $(printf '%q' "$ROOT") && "
+  [ "$data_dir" = "$DEFAULT_DATA_DIR" ] || start_command="${start_command}LARK_CONNECTOR_HOME=$(printf '%q' "$data_dir") "
+  start_command="${start_command}npm start"
+fi
 say ""
 say "接下来："
 say "  1. 飞书应用要开启机器人能力、申请权限、用「长连接」订阅事件并发布版本，清单见 README「从零安装」第 1 步。"
 say "  2. 启动：${start_command}"
-say "     看到 connected to Feishu; waiting for messages 就可以在飞书里给机器人发消息了。"
+if [ "$SKIP_APP" = 0 ]; then
+  say "     它在后台运行，提示「已启动」就可以在飞书里给机器人发消息了。"
+  say "     同一个命令还有 stop、restart、status、logs、doctor；在任何目录都能运行，不需要源码目录。"
+  if [ "$on_path" = 0 ] && [ "$write_path_line" = 1 ]; then say "     新开一个终端后可以只写 lark-agent start。"; fi
+  if [ "$on_path" = 0 ] && [ "$write_path_line" = 0 ] && [ -z "$other_agent" ] && [ "$rc_known" = 1 ]; then say "     想直接写 lark-agent，把这一行加进 shell 的启动文件：${path_line}"; fi
+else
+  say "     看到 connected to Feishu; waiting for messages 就可以在飞书里给机器人发消息了。"
+fi
 if [ -z "$owner_id" ]; then
   say "  3. 给机器人发 /access，它会回复你的 open_id；再运行一次 bash install.sh 把它填成 owner 并加入允许名单，然后重启 connector。"
 elif [ ! -e "$access_file" ]; then

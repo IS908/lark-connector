@@ -28,14 +28,15 @@ function sandbox(agents: string[] = ['claude'], nodeMajor?: number) {
   }
   for (const agent of agents) fs.writeFileSync(path.join(bin, agent), '#!/bin/sh\necho fake\n', { mode: 0o755 });
   const run = (answers: string[], flags: string[] = [], env: Record<string, string> = {}) => {
-    const result = spawnSync('bash', [path.join(REPO, 'install.sh'), '--skip-deps', '--skip-doctor', ...flags], {
+    // --skip-app: these scenarios are about the configuration; the installed copy has its own scenarios below.
+    const result = spawnSync('bash', [path.join(REPO, 'install.sh'), '--skip-deps', '--skip-doctor', '--skip-app', ...flags], {
       cwd: REPO, input: answers.map((a) => `${a}\n`).join(''), encoding: 'utf8', timeout: 30_000,
       // A UTF-8 locale, as in a real terminal: the shell must not read the Chinese text after a variable as part of its name.
       env: { HOME: home, PATH: `${bin}:/usr/bin:/bin`, LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8', ...env },
     });
     return { code: result.status, out: `${result.stdout}\n${result.stderr}` };
   };
-  const dataDir = path.join(home, '.lark-connector');
+  const dataDir = path.join(home, '.lark-agent');
   return { home, bin, dataDir, envFile: path.join(dataDir, '.env'), accessFile: path.join(dataDir, 'access-control.json'), run };
 }
 const mode = (p: string): number => fs.statSync(p).mode & 0o777;
@@ -283,7 +284,7 @@ test('it runs to the end in a double-byte Chinese locale and from a relative pat
   assert.match(gbk.out, /npm start/);
   assert.equal(assignments(s.envFile).LARK_APP_ID, 'cli_abc123def');
   const other = sandbox(['claude']);
-  const viaRelative = spawnSync('bash', [path.join(path.basename(REPO), 'install.sh'), '--skip-deps', '--skip-doctor'], {
+  const viaRelative = spawnSync('bash', [path.join(path.basename(REPO), 'install.sh'), '--skip-deps', '--skip-doctor', '--skip-app'], {
     cwd: path.dirname(REPO), input: ['', 'cli_abc123def', SECRET, '', '', ''].map((a) => `${a}\n`).join(''), encoding: 'utf8', timeout: 30_000,
     env: { HOME: other.home, PATH: `${other.bin}:/usr/bin:/bin`, CDPATH: path.dirname(REPO) },
   });
@@ -313,4 +314,261 @@ test('an existing directory with other files in it is only taken over after a ye
   assert.equal(accepted.code, 0, accepted.out);
   assert.equal(mode(used), 0o700);
   assert.equal(fs.readFileSync(path.join(used, 'notes.txt'), 'utf8'), 'mine');
+});
+
+// ---------- the installed copy and the lark-agent command ----------
+
+const FAKE_APP = `
+const fs = require('node:fs');
+const path = require('node:path');
+const home = process.env.LARK_CONNECTOR_HOME;
+fs.writeFileSync(path.join(home, '.instance.lock'), JSON.stringify({ pid: process.pid }));
+setTimeout(() => console.log('[lark-connector] connected to Feishu; waiting for messages'), 100);
+process.on('SIGTERM', () => { fs.rmSync(path.join(home, '.instance.lock'), { force: true }); process.exit(0); });
+setInterval(() => {}, 1000);
+`;
+
+/** A small stand-in for the source tree, so installing a copy of it is quick: the real install.sh and launcher, a tiny app. */
+function sourceTree() {
+  const s = sandbox(['claude']);
+  const tree = path.join(path.dirname(s.home), 'source tree'); // a space: every path must be quoted
+  fs.mkdirSync(path.join(tree, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(tree, 'scripts'));
+  fs.mkdirSync(path.join(tree, 'node_modules', 'tsx'), { recursive: true });
+  fs.mkdirSync(path.join(tree, 'test'));
+  fs.copyFileSync(path.join(REPO, 'install.sh'), path.join(tree, 'install.sh'));
+  fs.copyFileSync(path.join(REPO, '.env.example'), path.join(tree, '.env.example'));
+  fs.copyFileSync(path.join(REPO, 'scripts', 'lark-agent.sh'), path.join(tree, 'scripts', 'lark-agent.sh'));
+  fs.writeFileSync(path.join(tree, 'package.json'), JSON.stringify({ name: 'fake-app', type: 'commonjs' }));
+  fs.writeFileSync(path.join(tree, 'package-lock.json'), '{}');
+  fs.writeFileSync(path.join(tree, 'tsconfig.json'), '{}');
+  fs.writeFileSync(path.join(tree, 'src', 'index.ts'), FAKE_APP);
+  fs.writeFileSync(path.join(tree, 'test', 'not-shipped.test.ts'), '');
+  fs.writeFileSync(path.join(tree, 'node_modules', 'tsx', 'package.json'), JSON.stringify({ name: 'tsx', main: 'index.js' }));
+  fs.writeFileSync(path.join(tree, 'node_modules', 'tsx', 'index.js'), '');
+  const env = { HOME: s.home, PATH: `${s.bin}:/usr/bin:/bin`, LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8', SHELL: '/bin/zsh' };
+  const install = (answers: string[], flags: string[] = [], extraEnv: Record<string, string> = {}) => {
+    const result = spawnSync('bash', [path.join(tree, 'install.sh'), '--skip-deps', '--skip-doctor', ...flags], {
+      cwd: '/', input: answers.map((a) => `${a}\n`).join(''), encoding: 'utf8', timeout: 60_000, env: { ...env, ...extraEnv },
+    });
+    return { code: result.status, out: `${result.stdout}\n${result.stderr}` };
+  };
+  const agent = (args: string[]) => {
+    const result = spawnSync(path.join(s.dataDir, 'bin', 'lark-agent'), args, { cwd: '/', encoding: 'utf8', timeout: 30_000, env: { ...env, LARK_CONNECTOR_START_WAIT: '10', LARK_CONNECTOR_STOP_WAIT: '10' } });
+    return { code: result.status, out: `${result.stdout}\n${result.stderr}` };
+  };
+  return { ...s, tree, install, agent, rc: path.join(s.home, '.zshrc') };
+}
+// Prompt order with the installed copy: … allow-list, then whether to put the command on PATH.
+const FIRST = ['', 'cli_abc123def', SECRET, 'ou_owner123', '', '', ''];
+
+test('the install leaves a copy of the program and a lark-agent command in the data directory, and puts it on PATH when asked', () => {
+  const s = sourceTree();
+  const { code, out } = s.install([...FIRST, 'y']);
+  assert.equal(code, 0, out);
+  const app = path.join(s.dataDir, 'app');
+  assert.equal(fs.readFileSync(path.join(app, 'src', 'index.ts'), 'utf8'), FAKE_APP);
+  assert.ok(fs.existsSync(path.join(app, 'node_modules', 'tsx', 'index.js')), 'with its dependencies');
+  assert.ok(fs.existsSync(path.join(app, 'package.json')));
+  assert.equal(fs.existsSync(path.join(app, 'test')), false, 'only what is needed to run');
+  assert.equal(fs.existsSync(path.join(app, 'install.sh')), false);
+  assert.match(fs.readFileSync(path.join(app, 'VERSION'), 'utf8'), /\d{4}-\d{2}-\d{2}/);
+  assert.equal(mode(path.join(s.dataDir, 'bin', 'lark-agent')), 0o700);
+  assert.equal(fs.readFileSync(path.join(s.dataDir, 'bin', 'node-path'), 'utf8').trim(), path.join(s.bin, 'node'));
+  assert.equal(fs.readdirSync(s.dataDir).filter((n) => n.startsWith('app.')).length, 0, 'no leftovers of the copy');
+
+  const rc = fs.readFileSync(s.rc, 'utf8');
+  assert.match(rc, /export PATH="\$HOME\/\.lark-agent\/bin:\$PATH"/);
+  assert.match(out, /lark-agent start/);
+  assert.doesNotMatch(out, /npm start/, 'the source directory is not needed to start it');
+  assert.ok(!out.includes(SECRET));
+});
+
+test('the installed command starts and stops the installed copy, from anywhere', () => {
+  const s = sourceTree();
+  assert.equal(s.install([...FIRST, 'n']).code, 0);
+  assert.equal(fs.existsSync(s.rc), false, 'declined: the shell profile is not touched');
+  const started = s.agent(['start']);
+  assert.equal(started.code, 0, started.out);
+  const pid = Number(JSON.parse(fs.readFileSync(path.join(s.dataDir, '.instance.lock'), 'utf8')).pid);
+  try {
+    assert.equal(s.agent(['status']).code, 0);
+    assert.match(s.agent(['version']).out, /\d{4}-\d{2}-\d{2}/);
+  } finally {
+    const stopped = s.agent(['stop']);
+    try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+    assert.equal(stopped.code, 0, stopped.out);
+  }
+});
+
+test('declining PATH prints the full path to use; the profile is written once however often the install runs', () => {
+  const declined = sourceTree();
+  const { out } = declined.install([...FIRST, 'n']);
+  assert.ok(out.includes(`${path.join(declined.dataDir, 'bin', 'lark-agent')} start`), out);
+
+  const s = sourceTree();
+  assert.equal(s.install([...FIRST, 'y']).code, 0);
+  // Second run: data directory, app id, secret (keep), owner, agent, tier — and no PATH question, it is there already.
+  const again = s.install(['', '', '', '', '', '']);
+  assert.equal(again.code, 0, again.out);
+  assert.equal(fs.readFileSync(s.rc, 'utf8').match(/lark-agent\/bin/g)?.length, 1);
+  assert.doesNotMatch(again.out, /加入 PATH/, 'not asked again');
+});
+
+test('running it again replaces the copy with the current source', () => {
+  const s = sourceTree();
+  assert.equal(s.install([...FIRST, 'n']).code, 0);
+  fs.writeFileSync(path.join(s.tree, 'src', 'index.ts'), `${FAKE_APP}// newer`);
+  fs.writeFileSync(path.join(s.tree, 'src', 'added.ts'), '');
+  fs.writeFileSync(path.join(s.dataDir, 'app', 'src', 'removed-upstream.ts'), '');
+  const { code, out } = s.install(['', '', '', '', '', '', 'n']);
+  assert.equal(code, 0, out);
+  const app = path.join(s.dataDir, 'app');
+  assert.match(fs.readFileSync(path.join(app, 'src', 'index.ts'), 'utf8'), /\/\/ newer$/);
+  assert.ok(fs.existsSync(path.join(app, 'src', 'added.ts')));
+  assert.equal(fs.existsSync(path.join(app, 'src', 'removed-upstream.ts')), false, 'the copy is replaced, not merged');
+  assert.equal(fs.readdirSync(s.dataDir).filter((n) => n.startsWith('app.')).length, 0, 'nothing is running, so the old copy is not kept');
+  assert.match(out, /程序已更新/);
+});
+
+test('--yes never edits the shell profile unless --add-to-path is given', () => {
+  const quiet = sourceTree();
+  const env = { LARK_APP_ID: 'cli_abc123def', LARK_APP_SECRET: SECRET };
+  assert.equal(quiet.install([], ['--yes'], env).code, 0);
+  assert.equal(fs.existsSync(quiet.rc), false);
+  assert.ok(fs.existsSync(path.join(quiet.dataDir, 'bin', 'lark-agent')));
+
+  const asked = sourceTree();
+  assert.equal(asked.install([], ['--yes', '--add-to-path'], env).code, 0);
+  assert.match(fs.readFileSync(asked.rc, 'utf8'), /lark-agent\/bin/);
+});
+
+test('without dependencies in the source directory the install stops before asking anything', () => {
+  const s = sourceTree();
+  fs.rmSync(path.join(s.tree, 'node_modules'), { recursive: true });
+  const { code, out } = s.install([...FIRST, 'y']);
+  assert.equal(code, 1);
+  assert.match(out, /node_modules/);
+  assert.equal(fs.existsSync(s.envFile), false);
+});
+
+test('a data directory elsewhere gets its own command, and the profile line names that directory', () => {
+  const s = sourceTree();
+  const other = path.join(s.home, 'second "bot" $dir');
+  const { code, out } = s.install(['cli_abc123def', SECRET, 'ou_owner123', '', '', '', 'y'], ['--home', other]);
+  assert.equal(code, 0, out);
+  assert.ok(fs.existsSync(path.join(other, 'bin', 'lark-agent')));
+  // The line must survive being read by a shell: the directory name has quotes and a dollar sign in it.
+  const probe = spawnSync('/bin/zsh', ['-c', `source "${s.rc}"; print -r -- "$PATH"`], { encoding: 'utf8', env: { HOME: s.home, PATH: '/usr/bin:/bin' } });
+  assert.ok(probe.stdout.split(':').includes(path.join(other, 'bin')), probe.stdout + probe.stderr);
+});
+
+test('the copy and the command are also installed correctly in a double-byte Chinese locale', () => {
+  const s = sourceTree();
+  const { code, out } = s.install([...FIRST, 'y'], [], { LANG: 'zh_CN.GBK', LC_ALL: 'zh_CN.GBK' });
+  assert.equal(code, 0, out);
+  assert.doesNotMatch(out, /unexpected EOF|unbound variable|syntax error/);
+  assert.ok(fs.existsSync(path.join(s.dataDir, 'app', 'src', 'index.ts')));
+  assert.match(fs.readFileSync(s.rc, 'utf8'), /export PATH="\$HOME\/\.lark-agent\/bin:\$PATH"/);
+  assert.equal(s.agent(['status']).code, 1, 'the installed command runs');
+});
+
+// ---------- findings of the review of the installed copy ----------
+
+test('an app directory that is somebody else\'s is never replaced', () => {
+  for (const flags of [[], ['--yes']]) {
+    const s = sourceTree();
+    fs.mkdirSync(path.join(s.dataDir, 'app', 'src'), { recursive: true });
+    fs.writeFileSync(path.join(s.dataDir, 'app', 'src', 'main.py'), 'their program');
+    const { code, out } = s.install([...FIRST, 'y'], flags, { LARK_APP_ID: 'cli_abc123def', LARK_APP_SECRET: SECRET });
+    assert.equal(code, 1, out);
+    assert.match(out, /不能覆盖/);
+    assert.equal(fs.readFileSync(path.join(s.dataDir, 'app', 'src', 'main.py'), 'utf8'), 'their program');
+    assert.equal(fs.existsSync(s.envFile), false, 'stopped before anything was written');
+  }
+});
+
+test('a second data directory does not put a second lark-agent on PATH', () => {
+  const s = sourceTree();
+  assert.equal(s.install([...FIRST, 'y']).code, 0);
+  const second = path.join(s.home, 'second-bot');
+  // No PATH question this time: the answers end with the allow-list.
+  const { code, out } = s.install(['cli_abc123def', SECRET, 'ou_owner123', '', '', ''], ['--home', second]);
+  assert.equal(code, 0, out);
+  assert.equal(fs.readFileSync(s.rc, 'utf8').match(/export PATH=/g)?.length, 1, 'still only the first one');
+  assert.match(out, /已经有另一个数据目录的 lark-agent/);
+  assert.ok(out.includes(`${path.join(second, 'bin', 'lark-agent')}`), 'and the full path of this one is given');
+  assert.doesNotMatch(out, /新开一个终端后可以只写 lark-agent start/);
+});
+
+test('bash on macOS: the line goes into the startup file that is already in use, not into a new one that would hide it', { skip: process.platform !== 'darwin' }, () => {
+  const s = sourceTree();
+  fs.writeFileSync(path.join(s.home, '.profile'), 'export FROM_PROFILE=yes\n');
+  assert.equal(s.install([...FIRST, 'y'], [], { SHELL: '/bin/bash' }).code, 0);
+  assert.equal(fs.existsSync(path.join(s.home, '.bash_profile')), false);
+  assert.match(fs.readFileSync(path.join(s.home, '.profile'), 'utf8'), /FROM_PROFILE=yes[\s\S]*lark-agent\/bin/);
+});
+
+test('a shell whose startup file this script does not know is left alone, and told so', () => {
+  const s = sourceTree();
+  const { code, out } = s.install(FIRST, [], { SHELL: '/opt/homebrew/bin/fish' });
+  assert.equal(code, 0, out);
+  assert.match(out, /不改它的启动文件/);
+  assert.deepEqual(fs.readdirSync(s.home).filter((n) => n.startsWith('.') && n !== '.lark-agent'), []);
+});
+
+test('a data directory with a space in its path: files next to it that share the first word are not touched', () => {
+  const s = sandbox(['claude']);
+  const dataDir = path.join(s.home, 'my data');
+  fs.writeFileSync(path.join(s.home, 'my'), 'a file of theirs');
+  fs.writeFileSync(path.join(s.home, 'my.abcdef'), 'another');
+  const { code, out } = s.run(['cli_abc123def', SECRET, 'ou_owner123', '', '', ''], ['--home', dataDir]);
+  assert.equal(code, 0, out);
+  assert.equal(fs.readFileSync(path.join(s.home, 'my'), 'utf8'), 'a file of theirs');
+  assert.equal(fs.readFileSync(path.join(s.home, 'my.abcdef'), 'utf8'), 'another');
+  assert.equal(fs.readdirSync(dataDir).filter((n) => n.includes('.tmp.')).length, 0);
+});
+
+test('someone who still has the former default directory is told what to do instead of quietly getting an empty setup', () => {
+  const interactive = sandbox(['claude']);
+  fs.mkdirSync(path.join(interactive.home, '.lark-connector'));
+  fs.writeFileSync(path.join(interactive.home, '.lark-connector', '.env'), 'LARK_APP_ID=cli_old\n');
+  const asked = interactive.run(['', 'cli_abc123def', SECRET, 'ou_owner123', '', '', '']);
+  assert.equal(asked.code, 0, asked.out);
+  assert.match(asked.out, /以前的数据目录/);
+  assert.match(asked.out, /--home .*\.lark-connector/);
+  assert.equal(assignments(interactive.envFile).LARK_APP_ID, 'cli_abc123def', 'the new default directory was used, as said');
+  assert.equal(fs.readFileSync(path.join(interactive.home, '.lark-connector', '.env'), 'utf8'), 'LARK_APP_ID=cli_old\n', 'the old one is left alone');
+
+  const unattended = sandbox(['claude']);
+  fs.mkdirSync(path.join(unattended.home, '.lark-connector'));
+  fs.writeFileSync(path.join(unattended.home, '.lark-connector', '.env'), 'LARK_APP_ID=cli_old\n');
+  const refused = unattended.run([], ['--yes'], { LARK_APP_ID: 'cli_abc123def', LARK_APP_SECRET: SECRET });
+  assert.equal(refused.code, 1);
+  assert.match(refused.out, /--home/);
+  assert.equal(fs.existsSync(unattended.dataDir), false);
+  // Saying which directory is meant is all it takes.
+  assert.equal(unattended.run([], ['--yes', '--home', path.join(unattended.home, '.lark-connector')], { LARK_APP_SECRET: SECRET }).code, 0);
+});
+
+test('an upgrade keeps the old copy while a connector is running from it, and clears what a killed run left behind', () => {
+  const s = sourceTree();
+  assert.equal(s.install([...FIRST, 'n']).code, 0);
+  fs.mkdirSync(path.join(s.dataDir, 'app.new.99999'));
+  assert.equal(s.agent(['start']).code, 0);
+  const pid = Number(JSON.parse(fs.readFileSync(path.join(s.dataDir, '.instance.lock'), 'utf8')).pid);
+  try {
+    const { code, out } = s.install(['', '', '', '', '', '', 'n']);
+    assert.equal(code, 0, out);
+    assert.equal(fs.existsSync(path.join(s.dataDir, 'app.old', 'src', 'index.ts')), true, 'still there for the running instance');
+    assert.equal(fs.existsSync(path.join(s.dataDir, 'app.new.99999')), false);
+    assert.match(out, /正在运行[\s\S]*lark-agent restart/);
+    const restarted = s.agent(['restart']);
+    assert.equal(restarted.code, 0, restarted.out);
+    assert.equal(fs.existsSync(path.join(s.dataDir, 'app.old')), false, 'gone once nothing runs from it');
+  } finally {
+    s.agent(['stop']);
+    try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+    try { process.kill(Number(JSON.parse(fs.readFileSync(path.join(s.dataDir, '.instance.lock'), 'utf8')).pid), 'SIGKILL'); } catch { /* none */ }
+  }
 });

@@ -35,15 +35,20 @@ bash install.sh
 
 `install.sh` 会装依赖（只装在项目目录里），然后逐项问你并写好配置：
 
-- 数据目录（默认 `~/.lark-connector`）
+- 数据目录（默认 `~/.lark-agent`）
 - 飞书应用的 App ID 和 App Secret（Secret 输入时不显示，也不会打印出来）
 - owner 的 open_id（可以先留空，见下）
 - 启用哪些 agent：本机没装的自动关闭，装了的逐个问；多于一个时再问默认用哪个
 - 权限档位
 - 是否把你自己加入允许名单（填了 owner、并且还没有名单文件时才问）
+- 是否把 `lark-agent` 命令所在的目录加入 PATH（往 shell 的启动文件末尾加一行；已经在 PATH 里就不问）
+
+配置写好后，它把运行所需的程序和依赖拷一份到 `<数据目录>/app/`，并在 `<数据目录>/bin/` 里放一个 `lark-agent` 命令。
+之后启动、停止都用这个命令，在任何目录都能运行，不再需要源码目录：源码目录切分支、改代码都不影响已经装好的这一份。
+**升级**就是在源码目录拉取新代码后再运行一次 `bash install.sh`，然后 `lark-agent restart`。
 
 它先问完再写：新配置先在临时文件里备好，最后一步才替换，中途 Ctrl-C 或出错都保持原样。已有配置时在原文件上改、改前备份，没问到的配置项原样保留，所以可以反复运行。
-最后自动跑一次 `npm run doctor`。**connector 正在运行时改了配置，要重启才生效。**
+最后自动跑一次检查（和 `lark-agent doctor` 是同一个）。**connector 正在运行时改了配置，要重启才生效。**
 
 不知道自己的 open_id 时先留空：启动后给机器人发 `/access`，它会回复你的 open_id；再运行一次 `bash install.sh` 填上并加入允许名单，然后重启 connector。
 在这之前名单是空的，任何能找到机器人的人都可以对话，所以这一步尽快做完。
@@ -64,26 +69,38 @@ unset LARK_APP_SECRET
 **3. 检查。**
 
 ```bash
-npm run doctor            # 逐项报告：Node、凭据、每个 agent 是否可用及其约束强度、名单、定时任务
-npm run smoke -- codex    # 可选：对真实 CLI 跑两轮，确认这个 agent 能执行并续上会话。可换成 claude、agy
+lark-agent doctor         # 逐项报告：Node、凭据、每个 agent 是否可用及其约束强度、名单、定时任务
+npm run smoke -- codex    # 可选，在源码目录里运行：对真实 CLI 跑两轮，确认这个 agent 能执行并续上会话。可换成 claude、agy
 ```
 
-**4. 启动。**
+**4. 启动和停止。**
 
 ```bash
-npm start                 # 前台启动
-tmux new-session -d -s lark-connector 'bash scripts/start.sh'   # 或者常驻
+lark-agent start          # 在后台启动，连上飞书后提示「已启动」
+lark-agent status         # 是否在运行
+lark-agent logs           # 最近的输出；加 -f 持续跟随
+lark-agent restart        # 改了配置、升级之后
+lark-agent stop           # 停止；等不到它退出时可以加 --force
 ```
 
-看到 `connected to Feishu; waiting for messages` 就可以在飞书里给机器人发消息了。
+- 刚装完的那个终端里 PATH 还没更新，先用完整路径 `~/.lark-agent/bin/lark-agent`，或者新开一个终端。
+- 用 `--home` 装到别的数据目录时，命令在那个目录的 `bin/` 里，管的就是那个目录的实例。
+- 它启动的进程不挂在终端上，关掉终端不会停；机器重启后不会自动启动。
+- 输出写在 `<数据目录>/logs/connector.out`，超过 10 MB 时在下次启动时轮换一份。
+- 之前用 `npm start` 启动的实例，`lark-agent status` 和 `lark-agent stop` 同样认得。
+- 配置只认数据目录里的 `.env`：运行 `lark-agent start` 的那个 shell 里如果设了 `LARK_` 开头的变量（除了 `LARK_CONNECTOR_HOME`），不会传给 connector，并且会提示是哪几个。其余环境变量照常继承。
+- 它只管自己所在的那个数据目录。判断「是不是在运行」看的是数据目录里的锁：进程要活着、是 connector、启动时间和锁里记的一致，三样都对才算，所以不会误停别的进程。
+- 升级时如果 connector 正在运行，旧的那份程序会留到下次 `lark-agent start`（或 `restart`）时再删，运行中的实例不受影响。
+- 一台机器上装了多个数据目录时，只有第一个的 `lark-agent` 会加进 PATH，其余的用完整路径运行。
+- 想在前台运行（调试时），在源码目录里 `npm start`，看到 `connected to Feishu; waiting for messages` 即可。安装时加 `--skip-app` 则不装这份副本和命令。
 
 **5. 配允许名单。** 名单为空时，任何能找到机器人的人都可以对话，而 agent 以你的身份在本机运行。
 `install.sh` 里选了「把自己加入允许名单」的话这一步已经做完。否则启动后先在飞书里给机器人发 `/access add user <你的 open_id>`，之后只有名单里的人和群能用。
 
 其他：
 
-- 数据目录默认是 `~/.lark-connector`，用环境变量 `LARK_CONNECTOR_HOME` 可以换。一个数据目录、一个飞书应用同一时刻只能有一个实例。
-- `npm start -- --dry-run` 只检查配置和装配，不连接飞书。
+- 数据目录默认是 `~/.lark-agent`（早先的版本是 `~/.lark-connector`；`install.sh` 发现旧目录还在时会告诉你怎么继续用它或换过来），用环境变量 `LARK_CONNECTOR_HOME` 可以换。一个数据目录、一个飞书应用同一时刻只能有一个实例。
+- 在源码目录里 `npm start -- --dry-run` 只检查配置和装配，不连接飞书。
 - 日志在 `<数据目录>/logs/`。
 
 ## 会话内指令
@@ -176,7 +193,7 @@ tmux new-session -d -s lark-connector 'bash scripts/start.sh'   # 或者常驻
 | `workspace-write`（默认） | 可以跑命令，写入限于工作目录 |
 | `full-access` | 不受限制 |
 
-三种 agent 的约束强度不同，`npm run doctor`、启动日志和 `/agent` 都会标出来：
+三种 agent 的约束强度不同，`lark-agent doctor`、启动日志和 `/agent` 都会标出来：
 
 | | codex | claude | agy |
 |---|---|---|---|
@@ -197,7 +214,7 @@ tmux new-session -d -s lark-connector 'bash scripts/start.sh'   # 或者常驻
 - 「把文件发到聊天里」这个动作对三种 agent 都会拒绝别的会话的文件和 connector 自己的文件；这些目录之外的本机文件照常可以发。但 codex 和 agy 可以直接读到别的会话的文件再用文字说出来。
 - 定时任务每次运行在自己的目录里，另外读得到它所属会话的工作目录。
 - 如果你把某个会话的工作目录设成了工作目录根本身，或者包含它的目录，这个会话就读得到所有会话的工作目录。
-- `LARK_AGENT_CWD` 要指向一个只给 connector 用的目录。如果它包含你的主目录或数据目录，范围太大没法整体禁止读取，各会话的工作目录就不再互相隔离，`npm run doctor` 会提示。
+- `LARK_AGENT_CWD` 要指向一个只给 connector 用的目录。如果它包含你的主目录或数据目录，范围太大没法整体禁止读取，各会话的工作目录就不再互相隔离，`lark-agent doctor` 会提示。
 - 升级前已经收到的附件留在 `inbox/` 根下，不再交给任何会话（claude 读不到，codex 和 agy 仍然读得到），按 `LARK_INBOX_MAX_AGE_HOURS` 到期清理；设为 0 就不会清理，需要手动删。
 
 ## 常见问题
@@ -205,7 +222,7 @@ tmux new-session -d -s lark-connector 'bash scripts/start.sh'   # 或者常驻
 **发了消息没有任何反应。** 依次看：实例是否在运行并且日志里有 `connected to Feishu`；发消息的人或群是否在允许名单里（不在名单里的消息会被直接丢弃，不回复）；
 群里是否 @ 了机器人；同一个飞书应用是否被另一个程序连着（长连接只会把事件给其中一个）。
 
-**回复说某个 agent 不可用。** 运行 `npm run doctor` 看原因，通常是命令不在 `PATH` 里或没有登录。命令不在 `PATH` 时用 `LARK_AGENT_<ID>_COMMAND` 写绝对路径。
+**回复说某个 agent 不可用。** 运行 `lark-agent doctor` 看原因，通常是命令不在 `PATH` 里或没有登录。`lark-agent start` 用的是你运行它的那个 shell 的 `PATH`，启动时发现哪个 agent 的命令找不到，会直接提示。命令不在 `PATH` 时用 `LARK_AGENT_<ID>_COMMAND` 写绝对路径。
 用 tmux 或开机自启时，`PATH` 往往和你的终端不同。
 
 **回复说需要重新登录或额度用完。** 在终端里直接运行对应的 CLI 处理，connector 不保存任何 agent 的登录信息。
@@ -214,7 +231,7 @@ tmux new-session -d -s lark-connector 'bash scripts/start.sh'   # 或者常驻
 
 **想换 agent 或模型。** `/agent` 看状态；`/handoff <agent>` 带着上下文换，`/switch <agent>` 不带上下文换；`/model <名字>` 换模型。按群固定用哪个，写在 `chat-defaults.json` 里。
 
-**定时任务没有按时运行。** `npm run doctor` 会报告任务数量和调度是否开启；任务指定的 agent 不可用时也会标出。停机超过 6 小时错过的那次不会补。
+**定时任务没有按时运行。** `lark-agent doctor` 会报告任务数量和调度是否开启；任务指定的 agent 不可用时也会标出。停机超过 6 小时错过的那次不会补。
 
 **想清掉某个会话的上下文。** `/new`。想让机器人忘掉关于你的某条记忆：`/memory` 看编号，`/forget <编号>`。
 

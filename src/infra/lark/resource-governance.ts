@@ -701,8 +701,13 @@ export function registerLockCleanup(
 ): void {
   const cleanup = () => lock.release();
   process.once('exit', cleanup);
+  // The handler stays installed: a second signal while `beforeExit` is still running must not fall
+  // through to the default action, which would end the process without cleaning up.
+  let shuttingDown = false;
   for (const signal of signals) {
-    process.once(signal, () => {
+    process.on(signal, () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       if (!beforeExit) {
         cleanup();
         process.exit(0);

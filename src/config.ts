@@ -101,7 +101,7 @@ export interface AppConfig {
 
 export function resolveHome(env: NodeJS.ProcessEnv): string {
   const raw = env.LARK_CONNECTOR_HOME?.trim();
-  if (!raw) return path.join(os.homedir(), '.lark-connector');
+  if (!raw) return path.join(os.homedir(), '.lark-agent');
   return raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(2)) : path.resolve(raw);
 }
 

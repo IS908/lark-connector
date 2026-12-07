@@ -130,7 +130,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     ({ appConfig } = await import('../src/config.js'));
   } catch (err) {
     console.error(`FAIL  ${err instanceof Error ? err.message : String(err)}`);
-    console.error('\ndoctor: 有必须先解决的问题（配置写在 <数据目录>/.env，默认 ~/.lark-connector/.env）');
+    console.error('\ndoctor: 有必须先解决的问题（配置写在 <数据目录>/.env，默认 ~/.lark-agent/.env）');
     process.exit(1);
   }
   const { AgentRegistry } = await import('../src/infra/agents/registry.js');

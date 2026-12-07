@@ -8,7 +8,7 @@ const base = { LARK_APP_ID: 'cli_x', LARK_APP_SECRET: 's' };
 
 test('defaults', () => {
   const c = loadConfig(base, ['a1']);
-  assert.equal(c.home, path.join(os.homedir(), '.lark-connector'));
+  assert.equal(c.home, path.join(os.homedir(), '.lark-agent'));
   assert.equal(c.defaultAgent, 'codex');
   assert.equal(c.agentSandbox, 'workspace-write');
   assert.equal(c.agentTimeoutMs, 600000);

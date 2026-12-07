@@ -12,7 +12,7 @@ function display(item: ConfigItem): string {
 
 export function renderEnvExample(): string {
   const out: string[] = ['# lark-connector configuration. Generated from src/config-schema.ts — do not edit by hand.',
-    '# Copy to <LARK_CONNECTOR_HOME>/.env (default ~/.lark-connector/.env) and fill in the credentials.', ''];
+    '# Copy to <LARK_CONNECTOR_HOME>/.env (default ~/.lark-agent/.env) and fill in the credentials.', ''];
   let group = '';
   const emit = (item: ConfigItem, envName: string): void => {
     out.push(`# ${item.zh}`);
