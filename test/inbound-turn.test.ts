@@ -52,13 +52,13 @@ test('sessionThreadId: only real topic threads split a chat into separate sessio
   assert.equal(sessionThreadId({}), undefined);
 });
 
-test('a plain message is answered as a reply to it, with agent, model and usage in the footer', async () => {
+test('a plain message is answered as a reply to it, with the time taken and the usage in the footer', async () => {
   const { sent, message } = await setup(echoAgent, { env: { LARK_AGENT_A_MODEL: 'model-x' } });
   const m = msg({ threadId: 'omt_t1' });
   await message(m);
   assert.equal(sent.length, 1);
   assert.deepEqual([sent[0].chat_id, sent[0].reply_to, sent[0].thread_id, sent[0].text], ['oc_1', m.messageId, 'omt_t1', 'reply from fake-a']);
-  assert.equal(sent[0].runtimeFooter, 'Fake a · model-x · in 10 / out 3');
+  assert.match(sent[0].runtimeFooter ?? '', /^⏱\d+s · 📊 I10\(C2\) O3 T13$/);
   assert.equal(sent[0].format, undefined, 'the reply sender decides: short answers go out as plain text, structured ones as cards');
   assert.equal(sent[0].routing, undefined);
 });
@@ -353,7 +353,8 @@ test('a switch that does not happen consumes the message: nothing is asked of an
 test('the agent can be named together with a model: the conversation switches to both, then asks', async () => {
   const { kit, sent, intercept, message } = await setup(echoAgent);
   const deliver = async (m: LarkMessage) => { if (!(await intercept(m))) await message(m); };
-  await deliver(msg({ text: '/b:model-x why is the build red?' }));
+  await deliver(msg({ text: 'the build is red' }));
+  await deliver(msg({ text: '/switch b:model-x why is the build red?' }));
   assert.deepEqual([kit.adapters.b.requests[0].model, /why is the build red\?/.test(kit.adapters.b.requests[0].prompt)], ['model-x', true]);
   assert.match(sent.at(-2)!.text, /已切换到 Fake b/);
   assert.match(sent.at(-2)!.text, /模型已设为 model-x/);
@@ -375,7 +376,7 @@ test('the agent can be named together with a model: the conversation switches to
   // A model name that cannot be used stops the whole line before anything is switched.
   assert.equal(await intercept(msg({ text: '/a:-rf hello' })), true);
   assert.match(sent.at(-1)!.text, /模型名不能用/);
-  assert.equal(kit.adapters.a.requests.length, 0);
+  assert.equal(kit.adapters.a.requests.length, 1, 'only the opening message; the refused line asked nothing');
   assert.equal((await kit.sessions.get('chat:oc_1'))?.agent, 'b');
 });
 
@@ -471,6 +472,22 @@ test('a summary that the new agent never got to use travels on to the next agent
   assert.ok(n >= 4);
 });
 
+test('the very first message of a conversation can name the agent and model without a word about switching', async () => {
+  const { kit, sent, intercept } = await setup(echoAgent);
+  assert.equal(await intercept(msg({ text: '/b:model-x why is the build red?' })), true);
+  assert.deepEqual(sent.map((s) => s.text), ['reply from fake-b'], 'there was nothing to switch from: the answer is all there is to say');
+  assert.equal(kit.adapters.b.requests[0].model, 'model-x');
+  // The same in a fresh chat for the agent the chat would use anyway, with a model.
+  assert.equal(await intercept(msg({ chatId: 'oc_other', text: '/a:model-y hello' })), true);
+  assert.deepEqual(sent.slice(1).map((s) => s.text), ['reply from fake-a']);
+  // Without a question there is nothing else to answer with, so the switch is confirmed.
+  assert.equal(await intercept(msg({ chatId: 'oc_third', text: '/b' })), true);
+  assert.match(sent.at(-1)!.text, /已切换到 Fake b/);
+  // And once there is a conversation, a switch is announced as before.
+  assert.equal(await intercept(msg({ text: '/switch a and now?' })), true);
+  assert.match(sent.at(-2)!.text, /已切换到 Fake a/);
+});
+
 const fastProgress = { LARK_PROGRESS_FIRST_DELAY_MS: '0', LARK_PROGRESS_MIN_INTERVAL_MS: '0' };
 const step = (name: string) => ({ kind: 'tool', phase: 'start', name } as const);
 
@@ -484,9 +501,9 @@ test('progress takes one message: sent once, rewritten for later steps, closed b
   }, { env: fastProgress });
   await message(msg());
   assert.deepEqual(timeline.map((line) => line.replace(/用时 .*/, '用时 T')), [
-    'send om_reply_1: 处理中 · 已执行 1 步\n· shell',
-    'edit om_reply_1: 处理中 · 已执行 2 步\n· shell\n· read',
-    'edit om_reply_1: 已完成 · 共 2 步 · 用时 T',
+    'send om_reply_1: 处理中 · a · 已执行 1 步\n· shell',
+    'edit om_reply_1: 处理中 · a · 已执行 2 步\n· shell\n· read',
+    'edit om_reply_1: 已完成 · a · 共 2 步 · 用时 T',
     'send om_reply_2: the answer',
   ]);
   assert.equal(sent[0].routing, 'standalone');
@@ -496,7 +513,7 @@ test('progress takes one message: sent once, rewritten for later steps, closed b
 test('progress closes as stopped or unfinished when the turn does not end normally', async () => {
   const failing = await setup(async (opts) => { opts.onEvent?.(step('shell')); await tick(5); return failedRun('boom', 'kaboom'); }, { env: fastProgress });
   await failing.message(msg());
-  assert.match(failing.timeline[1], /^edit om_reply_1: 未完成 · 共 1 步/);
+  assert.match(failing.timeline[1], /^edit om_reply_1: 未完成 · a · 共 1 步/);
 
   const gate = deferred<void>();
   const stopped = await setup(async (opts) => {
@@ -508,7 +525,7 @@ test('progress closes as stopped or unfinished when the turn does not end normal
   await tick(5);
   assert.equal(await stopped.intercept(msg({ text: '/stop' })), true);
   await running;
-  assert.ok(stopped.timeline.some((line) => /^edit om_reply_1: 已停止 · 共 1 步/.test(line)), stopped.timeline.join(' | '));
+  assert.ok(stopped.timeline.some((line) => /^edit om_reply_1: 已停止 · a · 共 1 步/.test(line)), stopped.timeline.join(' | '));
 });
 
 test('a progress update that hangs does not hold back the answer', async () => {
@@ -534,7 +551,7 @@ test('without a way to rewrite messages, progress is one message and stays as se
     return okRun('sid', 'the answer');
   }, { env: fastProgress, noEdit: true });
   await message(msg());
-  assert.deepEqual(timeline, ['send om_reply_1: 处理中 · 已执行 1 步\n· shell', 'send om_reply_2: the answer']);
+  assert.deepEqual(timeline, ['send om_reply_1: 处理中 · a · 已执行 1 步\n· shell', 'send om_reply_2: the answer']);
 });
 
 test('the prompt carries rules on a new session only, attachments, and action instructions', async () => {

@@ -14,6 +14,7 @@ import type { AgentTurnRunner, TurnOutcome } from './agent-turn-runner.js';
 import type { CommandHandler } from './command-handler.js';
 import { ProgressReporter } from './progress-reporter.js';
 import { buildChatPrompt, NO_REPLY_SENTINEL } from './prompt-builder.js';
+import { agentLabel, runtimeFooter } from './turn-summary.js';
 
 export interface InboundDeps {
   runner: AgentTurnRunner;
@@ -41,13 +42,6 @@ export { sessionThreadId } from '../domain/session.js';
 function imagePathsOf(message: LarkMessage): string[] {
   if (message.imagePaths?.length) return message.imagePaths;
   return message.imagePath ? [message.imagePath] : [];
-}
-
-function footer(outcome: TurnOutcome): string {
-  const parts = [outcome.agentDisplayName, outcome.model ?? 'default'];
-  const { inputTokens, outputTokens } = outcome.usage;
-  if (inputTokens !== undefined || outputTokens !== undefined) parts.push(`in ${inputTokens ?? '?'} / out ${outputTokens ?? '?'}`);
-  return parts.join(' · ');
 }
 
 function clip(text: string | undefined): string {
@@ -234,19 +228,25 @@ export function createInboundHandlers(deps: InboundDeps): {
         // Every turn, not only when this message has attachments: a file sent earlier stays readable.
         const inboxDirs = await chatInboxDirs(message.chatId);
         progress.start();
+        let turnAgent: string | null = null;
         const outcome = await deps.runner.runChatTurn({
           chatId: message.chatId,
           threadId: sessionThreadId(message),
-          buildPrompt: (ctx) => buildChatPrompt({
-            message,
-            agentDisplayName: ctx.agentDisplayName,
-            newSession: ctx.newSession,
-            rulesText: ctx.injectRules ? rules : null,
-            handoff: ctx.handoff,
-            ...(ctx.job ? { job: ctx.job } : {}),
-            actionInstructions: ctx.sandbox === 'read-only' || deps.actionHandlers.length === 0 ? null : actionChannel.promptInstructions,
-            imageInput: ctx.imageInput,
-          }),
+          buildPrompt: (ctx) => {
+            // Known from here on: which agent this turn runs on, and the model it was asked to use.
+            turnAgent = ctx.agentId;
+            progress.setLabel(agentLabel(ctx.agentId, ctx.model));
+            return buildChatPrompt({
+              message,
+              agentDisplayName: ctx.agentDisplayName,
+              newSession: ctx.newSession,
+              rulesText: ctx.injectRules ? rules : null,
+              handoff: ctx.handoff,
+              ...(ctx.job ? { job: ctx.job } : {}),
+              actionInstructions: ctx.sandbox === 'read-only' || deps.actionHandlers.length === 0 ? null : actionChannel.promptInstructions,
+              imageInput: ctx.imageInput,
+            });
+          },
           imagePaths: images,
           extraWritableDirs: [actionChannel.dir],
           conversationDir: actionChannel.conversationDir,
@@ -254,7 +254,11 @@ export function createInboundHandlers(deps: InboundDeps): {
           visibility: deps.memory?.requiredVisibility(message) ?? null,
           env: actionChannel.env,
           scratchDir: actionChannel.dir,
-          onEvent: (event) => progress.onEvent(event),
+          onEvent: (event) => {
+            // The agent names the model it really runs on, which also tells what "default" was.
+            if (event.kind === 'session' && event.model && turnAgent) progress.setLabel(agentLabel(turnAgent, event.model));
+            progress.onEvent(event);
+          },
         });
         // Closed before the answer goes out, so the chat reads: progress ended, then the answer.
         await progress.finish(outcome.ok ? 'done' : outcome.failure === 'aborted' ? 'stopped' : 'failed');
@@ -270,7 +274,7 @@ export function createInboundHandlers(deps: InboundDeps): {
             const prefix = outcome.contextReset ? '（之前的会话无法续上，上下文已重置。）\n\n' : '';
             // The reply sender picks the form: short answers as plain text, structured ones as a card.
             // Only cards show the footer (agent · model · usage); /agent tells the user the same at any time.
-            await safeSend({ ...routed(message, prefix + outcome.text), runtimeFooter: footer(outcome) });
+            await safeSend({ ...routed(message, prefix + outcome.text), runtimeFooter: runtimeFooter(outcome) });
             deps.memory?.recordBotReply(message.chatId, sessionThreadId(message), outcome.text);
           }
         } else {

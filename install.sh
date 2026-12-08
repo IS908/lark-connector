@@ -630,7 +630,7 @@ if [ "$SKIP_APP" = 0 ]; then
 
   if [ "$write_path_line" = 1 ]; then
     { printf '\n%s\n' "$PATH_MARKER"; printf '%s\n' "$path_line"; } >> "$rc_file" \
-      && say "已在 ${rc_file} 末尾加了一行；新开的终端里可以直接运行 lark-agent。" \
+      && say "已在 ${rc_file} 末尾加了一行。" \
       || warn "写不了 ${rc_file}，请自己把这一行加进去：${path_line}"
   fi
   if [ "$instance_running" = 1 ]; then
@@ -669,7 +669,10 @@ say "  2. 启动：${start_command}"
 if [ "$SKIP_APP" = 0 ]; then
   say "     它在后台运行，提示「已启动」就可以在飞书里给机器人发消息了。"
   say "     同一个命令还有 stop、restart、status、logs、doctor；在任何目录都能运行，不需要源码目录。"
-  if [ "$on_path" = 0 ] && [ "$write_path_line" = 1 ]; then say "     新开一个终端后可以只写 lark-agent start。"; fi
+  if [ "$on_path" = 0 ] && [ "$write_path_line" = 1 ]; then
+    # A script cannot change the PATH of the terminal that ran it: that terminal has to read the startup file itself.
+    say "     想只写 lark-agent：新开的终端里直接可用；在当前这个终端里，先运行一次 source $(printf '%q' "$rc_file")"
+  fi
   if [ "$on_path" = 0 ] && [ "$write_path_line" = 0 ] && [ -z "$other_agent" ] && [ "$rc_known" = 1 ]; then say "     想直接写 lark-agent，把这一行加进 shell 的启动文件：${path_line}"; fi
 else
   say "     看到 connected to Feishu; waiting for messages 就可以在飞书里给机器人发消息了。"

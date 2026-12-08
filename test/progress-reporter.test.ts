@@ -306,3 +306,21 @@ test('durations read naturally', async () => {
     assert.equal(writes.at(-1)!.text, `已完成 · 共 1 步 · 用时 ${text}`);
   }
 });
+
+test('with a label, the message says which agent and model is at work, while running and when it ends', async () => {
+  const { writes, reporter, advance } = setup();
+  reporter.start();
+  reporter.setLabel('b');
+  reporter.onEvent(tool('shell'));
+  await advance(30000);
+  // The agent reports the model it actually runs on a little later.
+  reporter.setLabel('b:model-x');
+  reporter.onEvent(tool('read'));
+  await advance(15000);
+  await reporter.finish('done');
+  assert.deepEqual(writes.map((w) => w.text.split('\n')[0]), [
+    '处理中 · b · 已执行 1 步',
+    '处理中 · b:model-x · 已执行 2 步',
+    '已完成 · b:model-x · 共 2 步 · 用时 45 秒',
+  ]);
+});

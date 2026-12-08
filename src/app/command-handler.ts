@@ -199,6 +199,10 @@ export class CommandHandler {
   private async switchAndAsk(
     cmd: Extract<Command, { kind: 'agent-switch' }>, ctx: CommandContext, key: string,
   ): Promise<{ reply: string; continueWith?: string }> {
+    // A conversation with nothing in it yet: no agent session, no summary waiting, nothing said. Naming the
+    // agent in its first message switches from nothing, so there is nothing to announce; the answer shows who gave it.
+    const before = (await this.target(ctx, key)).record;
+    const blank = cmd.message !== undefined && !before.sessionId && !before.pendingHandoff && !this.memory?.hasBuffered(ctx.chatId, ctx.threadId);
     const result = await this.switchAgent(cmd.agentId, cmd.fresh, ctx, key, cmd.message !== undefined);
     if (result.state === 'refused') return { reply: result.reply };
     // The model named with the agent becomes this conversation's model for that agent, as /model would set it.
@@ -206,7 +210,7 @@ export class CommandHandler {
     if (cmd.model !== undefined && (await this.target(ctx, key)).target.modelName !== cmd.model) modelNote = await this.setModel(cmd.model, ctx, key);
     const changed = [result.state === 'switched' ? result.reply : '', modelNote].filter(Boolean).join('\n');
     if (cmd.message === undefined) return { reply: changed || result.reply };
-    return { reply: changed, continueWith: cmd.message };
+    return { reply: blank ? '' : changed, continueWith: cmd.message };
   }
 
   /** Where the conversation starts over when nothing of the earlier one is to be carried along. */

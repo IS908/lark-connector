@@ -47,6 +47,9 @@ export interface TurnOutcome {
 /** What the prompt builder needs to know about the turn it is building for. */
 export interface PromptContext {
   newSession: boolean;
+  /** The agent this turn runs on and the model it is asked to use (null: the agent's default). */
+  agentId: string;
+  model: string | null;
   agentDisplayName: string;
   handoff?: { from: string; summary: string };
   /** True when operator rules must be included (first turn of an agent session). */
@@ -355,7 +358,8 @@ export class AgentTurnRunner {
 
       const attempt = (resumeSessionId: string | null): Promise<Attempt> => {
         const prompt = input.buildPrompt({
-          newSession: resumeSessionId === null, agentDisplayName: adapter.displayName, handoff, injectRules: resumeSessionId === null,
+          newSession: resumeSessionId === null, agentId: adapter.id, model: target.model,
+          agentDisplayName: adapter.displayName, handoff, injectRules: resumeSessionId === null,
           imageInput: adapter.capabilities.imageInput, sandbox,
           ...(jobNote(resumeSessionId) ? { job: jobNote(resumeSessionId) } : {}),
         });

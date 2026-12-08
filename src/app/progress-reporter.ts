@@ -62,6 +62,8 @@ export class ProgressReporter {
   private timer: unknown = null;
   private stopped = false;
   /** Set once the message is out and can be rewritten. Stays null when no id came back. */
+  /** Which agent and model is at work, when known: shown in the first line. */
+  private label: string | null = null;
   private messageId: string | null = null;
   /** The first send failed or cannot be followed up: nothing more is written. */
   private dead = false;
@@ -80,6 +82,11 @@ export class ProgressReporter {
     this.startedAt = this.now();
   }
 
+  /** Who is at work, e.g. `agent:model`. May change once the agent reports the model it really runs on; shown from the next write. */
+  setLabel(label: string): void {
+    this.label = label;
+  }
+
   /** Ends the updates and leaves the message as it is. */
   stop(): void {
     this.stopped = true;
@@ -96,7 +103,7 @@ export class ProgressReporter {
     if (!this.stopped) {
       this.stop();
       const elapsed = this.startedAt === null ? 0 : this.now() - this.startedAt;
-      const text = `${END_WORDS[end]} · 共 ${this.total} 步 · 用时 ${duration(elapsed)}`;
+      const text = [END_WORDS[end], ...(this.label ? [this.label] : []), `共 ${this.total} 步`, `用时 ${duration(elapsed)}`].join(' · ');
       // Decided when its turn in the queue comes: the send may still be on its way.
       this.enqueue(async () => {
         if (this.messageId !== null) await this.opts.edit(this.messageId, text);
@@ -180,7 +187,7 @@ export class ProgressReporter {
     const shown = this.steps.slice(-VISIBLE_LINES);
     const hidden = this.total - shown.reduce((sum, step) => sum + step.count, 0);
     return [
-      `处理中 · 已执行 ${this.total} 步`,
+      ['处理中', ...(this.label ? [this.label] : []), `已执行 ${this.total} 步`].join(' · '),
       ...(hidden > 0 ? [`（更早的 ${hidden} 步已省略）`] : []),
       ...shown.map((step) => (step.count > 1 ? `· ${step.name} ×${step.count}` : `· ${step.name}`)),
     ].join('\n');

@@ -380,6 +380,8 @@ test('the install leaves a copy of the program and a lark-agent command in the d
   const rc = fs.readFileSync(s.rc, 'utf8');
   assert.match(rc, /export PATH="\$HOME\/\.lark-agent\/bin:\$PATH"/);
   assert.match(out, /lark-agent start/);
+  // The terminal the install ran in does not have the new PATH: the exact command that gives it is printed.
+  assert.ok(out.includes(`source ${s.rc}`), out);
   assert.doesNotMatch(out, /npm start/, 'the source directory is not needed to start it');
   assert.ok(!out.includes(SECRET));
 });

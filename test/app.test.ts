@@ -105,7 +105,7 @@ test('"/<agent>:<model> question" through the real channel: one message switches
   assert.equal(model, 'model-x');
   assert.match(asked, /what is on fire\?/);
   assert.doesNotMatch(asked, /\/b:model-x/);
-  assert.ok(texts().some((t) => t.includes('已切换到 Fake b')));
+  assert.ok(!texts().some((t) => t.includes('已切换到')), 'a first message needs no word about switching');
   const record = await app.sessions.get('chat:oc_inline');
   assert.deepEqual([record?.agent, record?.models], ['b', { b: 'model-x' }]);
 });
@@ -153,14 +153,14 @@ test('housekeeping removes stale turn directories and old inbox files', async ()
   assert.deepEqual([fs.existsSync(staleTurn), fs.existsSync(oldFile), fs.existsSync(staleCopy)], [false, false, false]);
 });
 
-test('a structured answer is sent as a card whose footer names the agent, model and usage', async () => {
+test('a structured answer is sent as a card whose footer gives the time taken and the usage', async () => {
   const { app, calls } = await makeApp(async () => okRun('sid-card', '## Result\n\n- first point\n- second point\n\n```\ncode\n```'));
   const m = sdkMessage({ chatId: 'oc_card', content: 'explain' });
   await app.channel.handleSdkMessageEvent(m);
   await until(() => calls.some((c) => c.method === 'message.reply'), 'card reply');
   const reply = calls.find((c) => c.method === 'message.reply');
   assert.equal(reply?.args?.data?.msg_type, 'interactive');
-  assert.match(String(reply?.args?.data?.content), /Fake a · default · in 10 \/ out 3/);
+  assert.match(String(reply?.args?.data?.content), /\"content\":\"⏱\d+s · 📊 I10\(C2\) O3 T13\"/);
 });
 
 test('a file the agent creates in its per-turn scratch directory can be sent to the chat', async () => {
