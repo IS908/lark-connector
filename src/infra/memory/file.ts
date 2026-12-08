@@ -10,6 +10,7 @@ import {
   extractL2PrivatePhrases,
 } from './privacy-rules.js';
 import type { ProfileLine, Tier } from './profile-policy.js';
+import { relevance, searchable, searchTerms } from './search-terms.js';
 import {
   isDeterministicPrivate,
   lineHash,
@@ -44,6 +45,9 @@ function capUtf8Bytes(content: string, maxBytes: number): string {
 function capEpisodeContent(content: string): string {
   return capUtf8Bytes(content, appConfig.maxEpisodeBytes);
 }
+
+/** How much a text that covers the whole question outweighs one that was written just now. */
+const MATCH_WEIGHT = 2;
 
 export class MemoryCredentialMaterialError extends Error {
   constructor(readonly blockedClasses: string[]) {
@@ -437,9 +441,8 @@ export class MemoryStore {
       const files = await fs.readdir(dir);
       const mdFiles = files.filter(f => f.endsWith('.md') && !f.startsWith('archive-'));
 
-      // Read all episodes and score by keyword overlap + recency
-      const keywords = this.extractKeywords(query);
-      const scored: Array<{ episode: Episode; score: number }> = [];
+      // What each summary is ranked by: how much of the question it covers, then how new it is.
+      const read: Array<{ episode: Episode; recency: number }> = [];
 
       for (const file of mdFiles) {
         const filePath = path.join(dir, file);
@@ -449,24 +452,9 @@ export class MemoryStore {
         if (!content.trim()) continue;
         const stat = await fs.stat(filePath);
 
-        // Score: keyword match on first two lines + filename
-        const firstLines = content.split('\n').slice(0, 3).join(' ').toLowerCase();
-        const filenameLower = file.toLowerCase();
-        let keywordScore = 0;
-        for (const kw of keywords) {
-          if (firstLines.includes(kw) || filenameLower.includes(kw)) {
-            keywordScore++;
-          }
-        }
-
-        // Recency boost: newer files score higher (0-1 scale, decays over 30 days)
-        const ageMs = Date.now() - stat.mtimeMs;
-        const ageDays = ageMs / (1000 * 60 * 60 * 24);
-        const recencyScore = Math.max(0, 1 - ageDays / 30);
-
-        const totalScore = keywordScore + recencyScore;
-
-        scored.push({
+        // Newer files score higher (0-1 scale, decays over 30 days)
+        const ageDays = (Date.now() - stat.mtimeMs) / (1000 * 60 * 60 * 24);
+        read.push({
           episode: {
             id: file,
             content,
@@ -474,9 +462,17 @@ export class MemoryStore {
             chatId: scope.chatId,
             threadId: scope.threadId,
           },
-          score: totalScore,
+          recency: Math.max(0, 1 - ageDays / 30),
         });
       }
+
+      // A summary that is about the question outranks any that is merely recent, however old it is;
+      // one that is not is still brought along while it is recent, as the latest state of the conversation.
+      const covered = relevance(searchTerms(query), read.map((entry) => searchable(entry.episode.content)));
+      const scored = read.map((entry, i) => ({
+        episode: entry.episode,
+        score: MATCH_WEIGHT * covered[i]! + entry.recency,
+      }));
 
       // Sort by score descending, return top N
       scored.sort((a, b) => b.score - a.score);
@@ -645,8 +641,7 @@ export class MemoryStore {
     const dir = path.join(this.baseDir, 'skills');
     try {
       const files = await fs.readdir(dir);
-      const keywords = this.extractKeywords(query);
-      const results: Array<{ skill: Skill; score: number }> = [];
+      const skills: Array<{ skill: Skill; text: string }> = [];
 
       for (const file of files.filter(f => f.endsWith('.md'))) {
         const filePath = path.join(dir, file);
@@ -658,17 +653,13 @@ export class MemoryStore {
         const lines = content.split('\n');
         const name = (lines[0] ?? '').replace(/^#\s*/, '').trim();
         const description = (lines[1] ?? '').trim();
-
-        let score = 0;
-        const searchText = `${name} ${description} ${file}`.toLowerCase();
-        for (const kw of keywords) {
-          if (searchText.includes(kw)) score++;
-        }
-
-        if (score > 0) {
-          results.push({ skill: { name, description, content }, score });
-        }
+        skills.push({ skill: { name, description, content }, text: `${name} ${description} ${file}` });
       }
+
+      const covered = relevance(searchTerms(query), skills.map((entry) => searchable(entry.text)));
+      const results = skills
+        .map((entry, i) => ({ skill: entry.skill, score: MATCH_WEIGHT * covered[i]! }))
+        .filter((entry) => entry.score > 0);
 
       results.sort((a, b) => b.score - a.score);
       return results.slice(0, appConfig.maxSearchResults).map(r => ({
@@ -690,23 +681,4 @@ export class MemoryStore {
     await this.writeFile(path.join(dir, fileName), fileContent);
   }
 
-  // ── Helpers ──
-
-  private extractKeywords(query: string): string[] {
-    const stopWords = new Set([
-      'the', 'a', 'an', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
-      'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would', 'could',
-      'should', 'may', 'might', 'can', 'shall', 'to', 'of', 'in', 'for',
-      'on', 'with', 'at', 'by', 'from', 'as', 'into', 'about', 'it', 'its',
-      'this', 'that', 'these', 'those', 'i', 'me', 'my', 'we', 'our', 'you',
-      'your', 'he', 'she', 'they', 'them', 'and', 'or', 'but', 'not', 'no',
-      '的', '了', '在', '是', '我', '有', '和', '就', '不', '人', '都', '一',
-      '上', '也', '他', '她', '们', '这', '那', '你', '吗', '什么', '怎么',
-    ]);
-
-    return query
-      .toLowerCase()
-      .split(/[\s,;.!?，。！？、；：]+/)
-      .filter(w => w.length > 1 && !stopWords.has(w));
-  }
 }

@@ -2,6 +2,7 @@
 import type {
   CardActionEvent,
   CardActionResponse,
+  CommentEvent,
   LarkChannel as SdkLarkChannel,
   NormalizedMessage,
   ReactionEvent,
@@ -84,6 +85,15 @@ export async function startSdkChannelRuntime(
       await channel.handleSdkReactionEvent(reaction);
     } catch (err) {
       logSafeError('[sdk-channel] Error handling reaction event:', err);
+    }
+  });
+
+  // A comment in a cloud document that mentions the bot. Nothing arrives unless the app subscribes to the event.
+  sdkChannel.on('comment', async (comment: CommentEvent) => {
+    try {
+      await channel.handleSdkCommentEvent(comment, sdkChannel);
+    } catch (err) {
+      logSafeError('[sdk-channel] Error handling comment event:', err);
     }
   });
 

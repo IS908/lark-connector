@@ -1,9 +1,14 @@
 // Ported from codex-lark-plugin v2.22.0: src/memory/buffer.ts
 import { appConfig } from '../../config.js';
+import type { BufferJournal } from './buffer-journal.js';
 import { logSafeError } from '../lark/safe-log.js';
 
 /** Longest delay one Node timer can hold; a longer one would fire almost immediately. */
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+/** A chat read back at start that is already due is archived this long after the start, not during it. */
+const RESTORE_GRACE_MS = 60_000;
+/** Chats that are due at the same moment after a start are archived this far apart. */
+const RESTORE_STAGGER_MS = 10_000;
 
 export interface BufferedMessage {
   role: 'user' | 'assistant';
@@ -42,8 +47,8 @@ export type ConversationFlushHandler = (request: ConversationFlushRequest) => Pr
  * Per-chat conversation buffer (Layer 1 — short-term/working memory).
  * Tracks raw messages and manages auto-flush timers.
  *
- * The buffer lives in memory only. After a restart it is empty and no timer is armed until the
- * next message is recorded, so nothing is re-armed from disk.
+ * Without a journal the buffer lives in memory only and is empty after a restart. With one, every
+ * change is written through to disk, and `restore()` reads the turns back and re-arms their timers.
  */
 export class ConversationBuffer {
   private buffers = new Map<string, BufferedMessage[]>();
@@ -51,6 +56,36 @@ export class ConversationBuffer {
   private flushing = new Set<string>(); // guard against re-entry during flush
   private flushHandler: ConversationFlushHandler | null = null;
   private stopped = false;
+  private readonly journal: BufferJournal | null;
+
+  constructor(options: { journal?: BufferJournal } = {}) {
+    this.journal = options.journal ?? null;
+  }
+
+  /**
+   * Reads back the turns a previous process left unarchived. Each chat's inactivity period goes on
+   * counting from its last turn; one that is over already ends shortly after the start.
+   * Returns the number of chats restored.
+   */
+  restore(now: number = Date.now()): number {
+    if (!this.journal) return 0;
+    const inactivityMs = appConfig.inactivityHours * 60 * 60 * 1000;
+    let restored = 0;
+    let due = 0;
+    for (const [chatId, messages] of this.journal.load()) {
+      if (messages.length === 0) continue;
+      // Written back as read: a line a crash cut off must not run into the next turn appended to the file.
+      this.journal.replace(chatId, messages);
+      // Turns recorded before the restore ran are newer than anything on disk.
+      this.buffers.set(chatId, [...messages, ...(this.buffers.get(chatId) ?? [])]);
+      restored += 1;
+      const last = messages[messages.length - 1]!;
+      const lastAt = last.timestampMs ?? Date.parse(last.timestamp);
+      const remaining = Number.isFinite(lastAt) ? inactivityMs - (now - lastAt) : 0;
+      this.resetTimer(chatId, remaining > RESTORE_GRACE_MS ? remaining : RESTORE_GRACE_MS + RESTORE_STAGGER_MS * due++);
+    }
+    return restored;
+  }
 
   setFlushHandler(handler: ConversationFlushHandler): void {
     this.flushHandler = handler;
@@ -61,9 +96,15 @@ export class ConversationBuffer {
       this.buffers.set(chatId, []);
     }
     this.buffers.get(chatId)!.push(message);
+    this.journal?.append(chatId, message);
     // A message that arrives while this chat is being flushed stays buffered for the next flush.
     // The running flush re-arms the timer when it ends, whether it succeeds or fails.
     if (!this.flushing.has(chatId)) this.resetTimer(chatId);
+  }
+
+  /** The chats that have turns waiting. */
+  chatIds(): string[] {
+    return [...this.buffers.keys()];
   }
 
   getMessages(chatId: string): BufferedMessage[] {
@@ -73,6 +114,7 @@ export class ConversationBuffer {
   clear(chatId: string): void {
     this.buffers.delete(chatId);
     this.clearTimer(chatId);
+    this.journal?.replace(chatId, []);
   }
 
   /**
@@ -131,11 +173,11 @@ export class ConversationBuffer {
     }
   }
 
-  private resetTimer(chatId: string): void {
+  private resetTimer(chatId: string, delayMs: number = appConfig.inactivityHours * 60 * 60 * 1000): void {
     this.clearTimer(chatId);
     if (this.stopped) return;
 
-    const timeoutMs = Math.min(appConfig.inactivityHours * 60 * 60 * 1000, MAX_TIMER_DELAY_MS);
+    const timeoutMs = Math.min(delayMs, MAX_TIMER_DELAY_MS);
     const timer = setTimeout(async () => {
       await this.triggerFlush(chatId);
     }, timeoutMs);
@@ -173,7 +215,9 @@ export class ConversationBuffer {
     const existing = this.buffers.get(chatId);
     if (!existing || existing.length <= keep) return 0;
     const dropped = existing.length - keep;
-    this.buffers.set(chatId, existing.slice(dropped));
+    const kept = existing.slice(dropped);
+    this.buffers.set(chatId, kept);
+    this.journal?.replace(chatId, kept);
     return dropped;
   }
 
@@ -182,6 +226,7 @@ export class ConversationBuffer {
     if (!existing) return;
     const flushedSet = new Set(flushed);
     const remaining = existing.filter((message) => !flushedSet.has(message));
+    this.journal?.replace(chatId, remaining);
     if (remaining.length === 0) {
       this.buffers.delete(chatId);
       this.clearTimer(chatId);

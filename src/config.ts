@@ -52,6 +52,7 @@ export interface AppConfig {
   progressMinIntervalMs: number;
 
   ackEmoji: string;
+  docCommentAckEmoji: string;
   textChunkLimit: number;
   feishuApiTimeoutMs: number;
   feishuApiRetryAttempts: number;

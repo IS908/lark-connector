@@ -34,6 +34,7 @@
 | `LARK_PROGRESS_MAX_UPDATES` | `15` | 每轮的进度只占一条消息，原地更新。这里是它最多写几次（含第一次发送）。0 关闭进度。上限 20：飞书一条消息最多编辑 20 次，留一次给结束时的收尾。 |
 | `LARK_PROGRESS_MIN_INTERVAL_MS` | `15000` | 进度消息头两次写入的间隔（毫秒）。之后每次间隔比上一次长三成。 |
 | `LARK_ACK_EMOJI` | `MeMeMe` | 群里收到消息时加的确认表情。留空关闭。 |
+| `LARK_DOC_COMMENT_ACK_EMOJI` | `THUMBSUP` | 文档评论里 @ 机器人后，加在那条评论上的确认表情。留空关闭。 |
 | `LARK_TEXT_CHUNK_LIMIT` | `4000` | 单条文本消息的最大字符数，超出自动分段。 |
 
 ## 可靠性

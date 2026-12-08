@@ -23,6 +23,16 @@ export interface PromptMessage {
   memory?: { full: string; deduped: string; policy?: string; recentTurns?: string };
   botMentioned?: boolean;
   unmentionedGroupTrigger?: boolean;
+  /** Set when the message is a comment in a cloud document; see LarkMessage.docComment. */
+  docComment?: {
+    fileType: string;
+    isWhole?: boolean;
+    docTitle?: string;
+    selectedText?: string;
+    earlierReplies?: string[];
+    docTextPath?: string;
+    docTextUnavailable?: 'unsupported-type' | 'unreadable';
+  };
   reaction?: { emojiType: string; operatorId: string; targetMessageId: string; targetText?: string };
 }
 
@@ -73,20 +83,57 @@ function imagePathsOf(message: PromptMessage): string[] {
   return message.imagePath ? [message.imagePath] : [];
 }
 
+/** What surrounds a comment in a document: where it was made, what was said before it, where the text is. */
+function docCommentSection(comment: NonNullable<PromptMessage['docComment']>): string {
+  const lines = [
+    '[Document comment]',
+    comment.isWhole
+      ? 'The comment is on the document as a whole, not on a selected passage.'
+      : 'The comment is attached to a passage of the document; the selected text is given below when the document provides it.',
+  ];
+  if (comment.docTextPath) {
+    lines.push(`The text of the document, as it was when the comment arrived, is saved locally at ${oneLine(comment.docTextPath)}. Read it with your file-reading tool when the question needs more than the selected text.`);
+  } else if (comment.docTextUnavailable === 'unsupported-type') {
+    lines.push(`The text of this kind of document (${oneLine(comment.fileType)}) is not provided to you. Say so if the question depends on it.`);
+  } else {
+    lines.push('The text of the document could not be read. Say so if the question depends on it.');
+  }
+  const data = [
+    comment.docTitle ? `document title: ${oneLine(comment.docTitle)}` : '',
+    comment.selectedText ? `selected text:\n${comment.selectedText}` : '',
+    comment.earlierReplies?.length ? `earlier in this comment thread, oldest first:\n${comment.earlierReplies.map((reply) => `- ${oneLine(reply)}`).join('\n')}` : '',
+  ].filter(Boolean);
+  if (data.length) lines.push(untrustedDataBlock('document-comment', data.join('\n\n')));
+  return lines.join('\n');
+}
+
 export function buildChatPrompt(input: ChatPromptInput): string {
   const { message } = input;
   const sections: string[] = [];
 
-  sections.push([
-    `You are ${input.agentDisplayName}, answering a message from a Feishu/Lark chat through a chat connector.`,
-    'Your final answer text is delivered to the chat as the reply. Write it for the person in the chat, in the language they used.',
-    'Do not try to send the reply yourself, and do not describe how the reply is delivered.',
-    'Replies may use Markdown. Keep them as short as the request allows.',
-    `If no reply is appropriate, output exactly ${NO_REPLY_SENTINEL} and nothing else.`,
-    input.newSession
-      ? 'This is the start of a new session: you have no memory of earlier turns beyond what is included below.'
-      : 'This turn continues an earlier session with the same chat.',
-  ].join('\n'));
+  const session = input.newSession
+    ? 'This is the start of a new session: you have no memory of earlier turns beyond what is included below.'
+    : `This turn continues an earlier session with the same ${message.docComment ? 'comment thread' : 'chat'}.`;
+  if (message.docComment) {
+    sections.push([
+      `You are ${input.agentDisplayName}, answering a comment in a Feishu/Lark document that mentioned you, through a chat connector.`,
+      'Your final answer text is posted as a reply in that comment thread. Write it for the person who commented, in the language they used.',
+      'Do not try to post the reply yourself, and do not describe how the reply is delivered.',
+      'A comment shows plain text only: no Markdown, no tables, no code fences, no headings. One comment holds 1000 characters and a longer answer is split over several, so keep it short.',
+      'You cannot change the document from here. When asked for a rewrite, give the new wording in your answer.',
+      `If no reply is appropriate, output exactly ${NO_REPLY_SENTINEL} and nothing else.`,
+      session,
+    ].join('\n'));
+  } else {
+    sections.push([
+      `You are ${input.agentDisplayName}, answering a message from a Feishu/Lark chat through a chat connector.`,
+      'Your final answer text is delivered to the chat as the reply. Write it for the person in the chat, in the language they used.',
+      'Do not try to send the reply yourself, and do not describe how the reply is delivered.',
+      'Replies may use Markdown. Keep them as short as the request allows.',
+      `If no reply is appropriate, output exactly ${NO_REPLY_SENTINEL} and nothing else.`,
+      session,
+    ].join('\n'));
+  }
 
   if (input.rulesText?.trim()) {
     sections.push(['[Operator rules]', 'The operator of this machine requires every session to follow these rules:', input.rulesText.trim()].join('\n'));
@@ -136,6 +183,8 @@ export function buildChatPrompt(input: ChatPromptInput): string {
     sections.push(['[Feishu display data]', untrustedDataBlock('feishu-display-names',
       [message.senderName ? `sender: ${message.senderName}` : '', message.chatName ? `chat: ${message.chatName}` : ''].filter(Boolean).join('\n'))].join('\n'));
   }
+
+  if (message.docComment) sections.push(docCommentSection(message.docComment));
 
   if (message.reaction) {
     sections.push([

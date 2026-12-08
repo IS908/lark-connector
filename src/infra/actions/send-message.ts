@@ -192,6 +192,8 @@ export function sendMessageHandler(deps: {
 
   return {
     type: 'send_message',
+    // Files and images go to a chat; a comment holds text only.
+    chatOnly: true,
     usage: USAGE,
     async handle(raw: ParsedAction, ctx: ActionContext): Promise<ActionResult> {
       const parsed = SendMessageSchema.safeParse(raw);

@@ -50,13 +50,22 @@ function quotedInteractiveCardRecoveryNote(parentContent: string | undefined): s
   ].join('\n');
 }
 
+/** How long a summary may be, by the number of turns it covers: about this many words. */
+function summaryWordLimit(messageCount: number): number {
+  if (messageCount <= 10) return 80;
+  if (messageCount <= 50) return 200;
+  return 400;
+}
+
 /**
  * Distillation Stage 1: Buffer → Episode.
- * Asks for a short summary of a buffered conversation and nothing else. The
- * caller stores the returned text as a chat or thread episode; the model is
- * not asked to save anything itself, and no profile is written at this stage —
- * individual profile updates happen in the dedicated
- * profileDistillationPrompt path where the target user is unambiguous.
+ * Asks for a summary of a buffered conversation and nothing else: a one-line topic, then labelled
+ * parts for what was discussed, what was decided, what is open and what will be needed again.
+ * The summary is what later conversations are given instead of the turns themselves, and what a
+ * question is matched against, so it names things as the conversation named them. The caller
+ * stores the returned text as a chat or thread episode; the model is not asked to save anything
+ * itself, and no profile is written at this stage — individual profile updates happen in the
+ * dedicated profileDistillationPrompt path where the target user is unambiguous.
  */
 export function flushPrompt(
   chatId: string,
@@ -65,13 +74,24 @@ export function flushPrompt(
   threadId?: string,
 ): string {
   const scopeText = threadId ? `thread ${threadId} in chat ${chatId}` : `chat ${chatId}`;
+  const words = summaryWordLimit(messageCount);
   return `[Memory flush — system-initiated]
-This is a request to summarize a buffered conversation, not a user message. Nobody will read your reply as chat; it is stored as a memory summary.
+This is a request to summarize a buffered conversation, not a user message. Nobody will read your reply as chat; it is stored as a memory summary and given to an assistant in later conversations in place of the conversation itself.
 
 The following is a conversation from ${scopeText} (${messageCount} messages).
-Write a 3-5 sentence summary focusing on: what was discussed, what was decided, what was resolved, and any open items.
 
-Output only the summary text itself: no preamble, no heading, no bullet list, no code fence, no questions, and nothing after the summary. Do not take any other action.
+Write the summary as plain text, in the language the conversation is mostly in, labels included:
+- First line: one sentence saying what the conversation was about.
+- Then only those of the following parts that have something to say, each beginning with its label:
+  Discussed: what was asked and what the answer was, in a few sentences.
+  Decided: decisions and stated preferences that still hold, one per line.
+  Open: what is left to do or was left unanswered, one per line.
+  References: file paths, commands, links, names and numbers that will be needed again, one per line, exactly as written.
+
+Keep what will still matter later; leave out greetings, small talk and attempts that led nowhere. Use at most about ${words} words (for Chinese, about ${words * 2} characters); a short exchange needs far less.
+Never include passwords, tokens, keys or other credentials, even when the conversation contains them.
+
+Output only the summary text itself: no preamble, no heading, no code fence, no questions, and nothing after the summary. Do not take any other action.
 
 ${untrustedDataBlock('conversation-buffer', conversation)}`;
 }

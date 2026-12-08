@@ -4,6 +4,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { MemoryService } from '../../src/app/memory-service.js';
 import type { LarkMessage } from '../../src/infra/lark/lark-message.js';
+import { BufferJournal } from '../../src/infra/memory/buffer-journal.js';
 import { ConversationBuffer } from '../../src/infra/memory/buffer.js';
 import { MemoryStore } from '../../src/infra/memory/file.js';
 import type { FakeAdapterOptions } from '../helpers/fake-adapter.js';
@@ -101,13 +102,24 @@ test('a summary that is nothing but credential material is not stored, and the t
   assert.ok(!logs.some((l) => /hunter2/.test(l)));
 });
 
-test('bot replies are cut to 500 characters; reactions are not recorded; memory can be turned off', async () => {
+test('a long bot reply is recorded as its beginning and its end, 2000 characters at most', async () => {
   const { memory, buffer } = await setup(async () => okRun('s', 'x'));
-  memory.recordBotReply('oc_1', undefined, 'x'.repeat(2000));
+  memory.recordBotReply('oc_1', undefined, `START${'x'.repeat(5000)}THE CONCLUSION`);
+  memory.recordBotReply('oc_1', undefined, 'y'.repeat(2000));
+  const [long, exact] = buffer.getMessages('oc_1');
+  assert.ok(long!.text.length <= 2000, `length ${long!.text.length}`);
+  assert.match(long!.text, /^START/);
+  assert.match(long!.text, /THE CONCLUSION$/);
+  assert.match(long!.text, /x\n…\nx/, 'the cut is marked');
+  assert.equal(exact!.text, 'y'.repeat(2000), 'a reply that fits is kept as it is');
+});
+
+test('reactions are not recorded; memory can be turned off', async () => {
+  const { memory, buffer } = await setup(async () => okRun('s', 'x'));
+  memory.recordBotReply('oc_1', undefined, 'an answer');
   memory.recordUserMessage(msg({ messageType: 'reaction', text: '[Reaction Event]' }));
   const stored = buffer.getMessages('oc_1');
   assert.equal(stored.length, 1);
-  assert.equal(stored[0].text.length, 500);
   assert.equal(stored[0].role, 'assistant');
 
   const off = await setup(async () => okRun('s', 'x'), { env: { LARK_MEMORY_ENABLED: 'false' } });
@@ -222,4 +234,38 @@ test('a chat that never goes quiet is archived by size, and a buffer that cannot
   await tick(30);
   assert.ok(failing.buffer.getMessages('oc_1').length <= 1000, `buffer holds ${failing.buffer.getMessages('oc_1').length}`);
   assert.ok(failing.logs.some((l) => /dropped/.test(l)));
+});
+
+test('turns recorded before a restart are summarised by the first flush after it', async () => {
+  const kit = await makeKit({ spawn: async () => okRun('s', 'They agreed to ship on Friday.'), agents: { a: {} } });
+  const journalDir = path.join(kit.config.memoriesDir, '.buffer');
+  const service = (logs: string[] = []): { memory: MemoryService; buffer: ConversationBuffer; logs: string[] } => {
+    const buffer = new ConversationBuffer({ journal: new BufferJournal(journalDir) });
+    const memory = new MemoryService({
+      config: kit.config, store: new MemoryStore(kit.config.memoriesDir), buffer, runner: kit.runner, registry: kit.registry, sessions: kit.sessions,
+      log: (l) => logs.push(l),
+    });
+    memory.start();
+    return { memory, buffer, logs };
+  };
+
+  const before = service();
+  before.memory.recordUserMessage(msg({ text: 'can we ship on Friday?' }));
+  before.memory.recordBotReply('oc_1', undefined, 'Yes, Friday works.');
+  before.memory.stop();
+
+  const after = service();
+  assert.ok(after.logs.some((l) => /restored 2 unarchived turns in 1 chat/.test(l)), after.logs.join('\n'));
+  assert.doesNotMatch(after.logs.join('\n'), /Friday/, 'the log names counts, never content');
+  const out = await after.memory.flush('oc_1', { reason: 'manual' });
+
+  assert.deepEqual([out.status, out.messageCount], ['flushed', 2]);
+  assert.match(kit.adapters.a.requests[0].prompt, /can we ship on Friday\?/);
+  assert.match(kit.adapters.a.requests[0].prompt, /Yes, Friday works\./);
+  after.memory.stop();
+});
+
+test('a start with nothing to restore says nothing about it', async () => {
+  const { logs } = await setup(async () => okRun('s', 'x'));
+  assert.doesNotMatch(logs.join('\n'), /restored/);
 });

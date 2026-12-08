@@ -2,6 +2,7 @@
 import type {
   CardActionEvent,
   CardActionResponse,
+  CommentEvent,
   LarkChannel as SdkLarkChannel,
   NormalizedMessage,
   ReactionEvent,
@@ -55,11 +56,26 @@ export interface LarkMessage {
   filePaths?: string[];
   /** One human-readable reason per inbound attachment that could not be downloaded (too large, timeout, API failure). */
   attachmentErrors?: string[];
+  /** Set for a comment in a cloud document that mentioned the bot; see doc-comment.ts. */
   docComment?: {
+    /** The document as the event named it. */
     fileToken: string;
     commentId: string;
     fileType: string;
     replyId?: string;
+    /** The document the comment API is called with: the one behind the node, for a document inside a wiki. */
+    target?: { fileToken: string; fileType: string };
+    /** The comment is on the whole document, not on a selection. */
+    isWhole?: boolean;
+    docTitle?: string;
+    /** The text the comment was made on. */
+    selectedText?: string;
+    /** What was said in the thread before this comment, oldest first. */
+    earlierReplies?: string[];
+    /** Local file with the document's text, when it could be read. */
+    docTextPath?: string;
+    /** Why there is no such file. */
+    docTextUnavailable?: 'unsupported-type' | 'unreadable';
   };
   reaction?: {
     emojiType: string;
@@ -89,6 +105,7 @@ export interface SdkChannelRuntimeTarget {
     sdkChannel?: Pick<SdkLarkChannel, 'downloadResource' | 'fetchMessage' | 'addReaction'>,
   ): Promise<void>;
   handleSdkReactionEvent(reaction: ReactionEvent): Promise<void>;
+  handleSdkCommentEvent(comment: CommentEvent, sdkChannel?: Pick<SdkLarkChannel, 'comments'>): Promise<void>;
   handleSdkCardActionEvent(
     event: CardActionEvent,
   ): Promise<LarkCardActionResponse | undefined>;

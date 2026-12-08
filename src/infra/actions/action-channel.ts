@@ -13,6 +13,8 @@ export interface ActionType {
   type: string;
   /** One line shown to the agent: a JSON example of the action, optionally followed by a note. */
   usage: string;
+  /** The action only makes sense in a chat (it sends there, or reports there later): a comment thread in a document does not get it. */
+  chatOnly?: boolean;
 }
 
 export interface ActionChannel {

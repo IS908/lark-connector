@@ -16,16 +16,36 @@ function instructions(prompt: string): string {
   return prompt.replace(/<untrusted-data [\s\S]*?<\/untrusted-data>/g, '<block>');
 }
 
-test('the flush prompt asks for a 3-5 sentence summary as the only output and names no tool', () => {
+test('the flush prompt asks for a one-line topic and labelled parts as the only output, and names no tool', () => {
   const prompt = flushPrompt('oc_chat', 'ou_a: hello', 7);
   const text = instructions(prompt);
-  assert.match(text, /3-5 sentence summary/);
+  assert.match(text, /First line: one sentence/);
+  for (const part of ['Discussed:', 'Decided:', 'Open:', 'References:']) assert.ok(text.includes(part), `missing ${part}`);
+  assert.match(text, /only those of the following parts that have something to say/);
+  assert.match(text, /in the language the conversation is mostly in/);
+  assert.match(text, /exactly as written/);
   assert.match(text, /Output only the summary text/);
   assert.match(text, /chat oc_chat \(7 messages\)/);
+  assert.doesNotMatch(text, /3-5 sentence/);
   assert.doesNotMatch(text, /save_memory|save_skill|\bcall\b|\btool\b|\bfunction\b|action block|```/i);
   assert.doesNotMatch(text, /profile/i, 'the flush stage does not ask for profile facts');
   assert.doesNotMatch(prompt, AGENT_NAME);
   assert.ok(prompt.trimEnd().endsWith('</untrusted-data>'), 'the conversation is the last thing in the prompt');
+});
+
+test('the flush prompt tells the summariser to leave credentials out', () => {
+  assert.match(instructions(flushPrompt('oc_chat', 'x', 3)), /Never include passwords, tokens, keys or other credentials/);
+});
+
+test('the length the flush prompt allows grows with the conversation', () => {
+  const allowed = (messageCount: number): number => {
+    const match = instructions(flushPrompt('oc_chat', 'x', messageCount)).match(/at most about (\d+) words/);
+    assert.ok(match, `no length for ${messageCount} messages`);
+    return Number(match[1]);
+  };
+  assert.ok(allowed(4) < allowed(40), 'a short exchange gets a short summary');
+  assert.ok(allowed(40) < allowed(200), 'a long conversation gets room for what was decided');
+  assert.equal(allowed(200), allowed(1000), 'and there is an upper end');
 });
 
 test('the flush prompt names the thread scope when there is one', () => {

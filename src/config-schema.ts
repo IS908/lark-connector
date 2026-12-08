@@ -77,6 +77,8 @@ export const GLOBAL_CONFIG_ITEMS: readonly ConfigItem[] = [
   // Keys below keep the names and defaults of codex-lark-plugin v2.22.0 because the ported channel code reads them.
   item({ env: 'LARK_ACK_EMOJI', field: 'ackEmoji', kind: 'string', group: 'Messaging', default: 'MeMeMe', emptyAllowed: true,
     zh: '群里收到消息时加的确认表情。留空关闭。', en: 'Acknowledgement reaction added on receive in groups. Empty disables it.' }),
+  item({ env: 'LARK_DOC_COMMENT_ACK_EMOJI', field: 'docCommentAckEmoji', kind: 'string', group: 'Messaging', default: 'THUMBSUP', emptyAllowed: true,
+    zh: '文档评论里 @ 机器人后，加在那条评论上的确认表情。留空关闭。', en: 'Acknowledgement reaction added to a document comment that mentions the bot. Empty disables it.' }),
   item({ env: 'LARK_TEXT_CHUNK_LIMIT', field: 'textChunkLimit', kind: 'int', min: 1, group: 'Messaging', default: 4_000,
     zh: '单条文本消息的最大字符数，超出自动分段。', en: 'Maximum characters per text message.' }),
   item({ env: 'LARK_FEISHU_API_TIMEOUT_MS', field: 'feishuApiTimeoutMs', kind: 'int', min: 1, group: 'Reliability', default: 30_000,

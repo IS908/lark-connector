@@ -10,24 +10,29 @@ const files = fs.readdirSync(memoryDir, { recursive: true, encoding: 'utf8' })
   .sort();
 const PORT_HEADER = /^\/\/ Ported from codex-lark-plugin v2\.22\.0: src\/[\w./-]+\.ts$/;
 
-test('the memory directory holds the ported modules, flat', () => {
-  assert.deepEqual(files, [
-    'boundary.ts',
-    'buffer.ts',
-    'distiller.ts',
-    'file.ts',
-    'memory-context-dedup.ts',
-    'memory-enricher.ts',
-    'memory-prompts.ts',
-    'privacy-rules.ts',
-    'profile-context-policy.ts',
-    'profile-policy.ts',
-    'recent-thread-context.ts',
-  ]);
+/** Modules taken over from the reference project. */
+const PORTED = [
+  'boundary.ts',
+  'buffer.ts',
+  'distiller.ts',
+  'file.ts',
+  'memory-context-dedup.ts',
+  'memory-enricher.ts',
+  'memory-prompts.ts',
+  'privacy-rules.ts',
+  'profile-context-policy.ts',
+  'profile-policy.ts',
+  'recent-thread-context.ts',
+];
+/** Modules written for this project. */
+const OWN = ['buffer-journal.ts', 'search-terms.ts'];
+
+test('the memory directory holds the ported modules and the ones written here, flat', () => {
+  assert.deepEqual(files, [...PORTED, ...OWN].sort());
 });
 
-test('every file under src/infra/memory starts with its source line', () => {
-  const offenders = files.filter((name) => {
+test('every ported file under src/infra/memory starts with its source line', () => {
+  const offenders = PORTED.filter((name) => {
     const firstLine = fs.readFileSync(path.join(memoryDir, name), 'utf8').split('\n', 1)[0];
     return !PORT_HEADER.test(firstLine);
   });

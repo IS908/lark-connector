@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { AppConfig } from '../config.js';
 import { chatDirName } from '../domain/chat-files.js';
 import { parseCommand } from '../domain/commands.js';
-import { buildSessionKey, sessionThreadId } from '../domain/session.js';
+import { buildSessionKey, DOC_COMMENT_CHAT_TYPE, sessionThreadId } from '../domain/session.js';
 import {
   createActionChannel, readActions, type ActionChannel, type ActionContext, type ActionHandler,
 } from '../infra/actions/action-channel.js';
@@ -36,6 +36,13 @@ export interface InboundDeps {
 }
 
 const MAX_ERROR_CHARS = 300;
+/**
+ * The commands a comment thread in a document takes. The rest act on things a comment thread does not
+ * have (a chat's default agent, its memory commands, the allowlist) or would answer at a length a
+ * comment is no place for.
+ */
+const COMMENT_COMMANDS = new Set(['agent-switch', 'stop', 'invalid']);
+const COMMENT_COMMANDS_NOTE = '评论里只支持两种指令：/<agent>[:模型] 加上要问的内容（指定这条评论串由谁回答），和 /stop（终止正在进行的回答）。其他指令请到和我的聊天里用。';
 
 export { sessionThreadId } from '../domain/session.js';
 
@@ -80,6 +87,11 @@ export function createInboundHandlers(deps: InboundDeps): {
 } {
   const log = deps.log ?? (() => {});
   const handlersByType = new Map(deps.actionHandlers.map((h) => [h.type, h]));
+  const isDocComment = (message: LarkMessage): boolean => message.chatType === DOC_COMMENT_CHAT_TYPE;
+  /** The actions a turn for this message is offered. */
+  const actionsFor = (message: LarkMessage): ActionHandler[] => (
+    isDocComment(message) ? deps.actionHandlers.filter((h) => !h.chatOnly) : deps.actionHandlers
+  );
 
   /** Sends and never throws. Resolves with the ids of the messages that went out, or null when the send failed. */
   const sendForIds = async (request: ReplyRequest): Promise<string[] | null> => {
@@ -154,6 +166,10 @@ export function createInboundHandlers(deps: InboundDeps): {
       // Only the user's own words can carry a command — never quoted or enriched content.
       const command = parseCommand(message.currentUserText ?? message.text, deps.commands.agentIds());
       if (!command) return false;
+      if (isDocComment(message) && !COMMENT_COMMANDS.has(command.kind)) {
+        await safeSend({ ...routed(message, COMMENT_COMMANDS_NOTE), routing: 'standalone' });
+        return true;
+      }
       const carryOut = async (): Promise<void> => {
         let reply: string;
         let continueWith: string | undefined;
@@ -203,7 +219,8 @@ export function createInboundHandlers(deps: InboundDeps): {
       let channel: ActionChannel | null = null;
       const progress = new ProgressReporter({
         firstDelayMs: deps.config.progressFirstDelayMs,
-        maxUpdates: isReaction ? 0 : deps.config.progressMaxUpdates,
+        // A comment thread is no place for a status line: every update would be one more comment.
+        maxUpdates: isReaction || isDocComment(message) ? 0 : deps.config.progressMaxUpdates,
         minIntervalMs: deps.config.progressMinIntervalMs,
         // Plain text on purpose: that is the form that can be rewritten in place afterwards.
         send: async (text) => {
@@ -222,7 +239,8 @@ export function createInboundHandlers(deps: InboundDeps): {
 
       try {
         // Keyed by conversation: an agent that keeps the directories it was given needs one that still exists on later turns.
-        channel = await createActionChannel(deps.config.turnsDir, deps.actionHandlers, buildSessionKey(message.chatId, sessionThreadId(message)));
+        const offered = actionsFor(message);
+        channel = await createActionChannel(deps.config.turnsDir, offered, buildSessionKey(message.chatId, sessionThreadId(message)));
         const actionChannel = channel;
         const images = imagePathsOf(message);
         // Every turn, not only when this message has attachments: a file sent earlier stays readable.
@@ -243,7 +261,7 @@ export function createInboundHandlers(deps: InboundDeps): {
               rulesText: ctx.injectRules ? rules : null,
               handoff: ctx.handoff,
               ...(ctx.job ? { job: ctx.job } : {}),
-              actionInstructions: ctx.sandbox === 'read-only' || deps.actionHandlers.length === 0 ? null : actionChannel.promptInstructions,
+              actionInstructions: ctx.sandbox === 'read-only' || offered.length === 0 ? null : actionChannel.promptInstructions,
               imageInput: ctx.imageInput,
             });
           },

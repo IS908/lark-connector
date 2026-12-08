@@ -1,12 +1,17 @@
 // Ported from codex-lark-plugin v2.22.0: src/channel.ts
 import * as Lark from '@larksuiteoapi/node-sdk';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import type {
   CardActionEvent,
+  CommentEvent,
+  CommentTarget,
   LarkChannel as SdkLarkChannel,
   NormalizedMessage,
   ReactionEvent,
 } from '@larksuite/channel';
 import { appConfig } from '../../config.js';
+import { chatDirName } from '../../domain/chat-files.js';
 import { accessControlStore } from './runtime-access-control.js';
 import { MessageQueue } from './queue.js';
 import type { IdentitySession } from './identity-session.js';
@@ -21,6 +26,7 @@ import {
 } from './lark-transport.js';
 import type { LarkTransport, SdkLarkTransportChannel } from './lark-transport-contracts.js';
 import { logSafeError, redactErrorForLog } from './safe-log.js';
+import type { ReplySendResult } from './reply-sender.js';
 import { processSdkMessage } from './sdk-channel-parity.js';
 import {
   type ReactionRouteDecision,
@@ -28,6 +34,7 @@ import {
   sdkReactionRouteEvent,
 } from './reaction-router.js';
 import { DisplayNameResolver, generateUserAlias } from './display-name-resolver.js';
+import { readDocComment, sendDocCommentReply, type DocCommentDestination } from './doc-comment.js';
 import { prepareInboundTurn } from './inbound-turn-pipeline.js';
 import type {
   CardActionHandler,
@@ -72,7 +79,18 @@ function passesWhitelist(senderId: string, chatId: string): boolean {
   return accessControlStore.allowsMessage(senderId, chatId);
 }
 
+function docCommentThreadKey(chatId: string, commentId: string): string {
+  return `${chatId}\u0000${commentId}`;
+}
+
 const SDK_COMMENT_CONTEXT_CAP_BYTES = 8 * 1024;
+/** How much of a document's text is kept for a comment turn. */
+const DOC_TEXT_MAX_BYTES = 2 * 1024 * 1024;
+/** How many comment threads the channel remembers where to answer. */
+const DOC_COMMENT_THREADS = 1000;
+const DOC_COMMENT_UNREADABLE_NOTE = '读不到这条评论的内容，没有办法回答。可能是应用还没有读取评论的权限，请联系机器人的管理员。';
+
+type SdkCommentSurface = SdkLarkChannel['comments'];
 
 function capUtf8Text(s: string | undefined, maxBytes: number): string | undefined {
   if (s === undefined) return undefined;
@@ -124,6 +142,9 @@ export class LarkChannel {
   private larkTransportRawClient: Lark.Client;
   private larkTransportRuntime: 'openapi' | 'sdk' = 'openapi';
   private readonly hooks: LarkChannelHooks;
+  /** The comment surface of the SDK channel that last delivered a comment, and where each thread it brought is answered. */
+  private docComments: SdkCommentSurface | null = null;
+  private docCommentThreads = new BoundedCache<string, DocCommentDestination>(DOC_COMMENT_THREADS);
 
   constructor(hooks: LarkChannelHooks = {}) {
     this.hooks = hooks;
@@ -275,6 +296,102 @@ export class LarkChannel {
     if (decision.action === 'deliver') {
       await this.enqueueReactionMessage(decision);
     }
+  }
+
+  /**
+   * A comment in a cloud document. Only one that mentions the bot, from someone who may use it, is read
+   * at all; it then goes the way of a chat message: commands first, then the conversation's queue.
+   */
+  async handleSdkCommentEvent(comment: CommentEvent, sdkChannel?: Pick<SdkLarkChannel, 'comments'>): Promise<void> {
+    const comments = sdkChannel?.comments;
+    const where = `doc=${comment.fileToken} comment=${comment.commentId}`;
+    if (!comments) return;
+    if (!comment.mentionedBot) {
+      debugLog(`[sdk-channel] Dropped comment event (${where}): the bot is not mentioned`);
+      return;
+    }
+    const senderId = comment.operator?.openId;
+    if (!senderId || senderId === this.botOpenId) {
+      debugLog(`[sdk-channel] Dropped comment event (${where}): ${senderId ? 'written by the bot itself' : 'no author'}`);
+      return;
+    }
+    if (!accessControlStore.allowsDocComment(senderId)) {
+      debugLog(`[sdk-channel] Dropped comment event (${where}): ${senderId} is not on the allowlist`);
+      return;
+    }
+
+    this.docComments = comments;
+    const inbound = await readDocComment(comment, {
+      comments,
+      docTitle: (target) => this.fetchDocTitle(target),
+      docText: (target) => this.fetchDocText(target),
+      storeDocText: (chatId, text) => this.storeDocText(chatId, text),
+    });
+    if (inbound.kind === 'unsupported') {
+      debugLog(`[sdk-channel] Dropped comment event (${where}): file type ${comment.fileType} has no comment support`);
+      return;
+    }
+    if (inbound.kind === 'unreadable') {
+      debugLog(`[sdk-channel] Comment could not be read (${where})`);
+      const result = await sendDocCommentReply(comments, { target: inbound.target, commentId: comment.commentId, isWhole: false }, DOC_COMMENT_UNREADABLE_NOTE);
+      if (result.isError) debugLog(`[sdk-channel] Could not say so in the thread (${where}): ${result.errorText ?? result.statusText}`);
+      return;
+    }
+
+    const { message, target } = inbound;
+    this.docCommentThreads.set(docCommentThreadKey(message.chatId, comment.commentId), {
+      target, commentId: comment.commentId, isWhole: message.docComment?.isWhole === true,
+    });
+    const emoji = appConfig.docCommentAckEmoji;
+    if (emoji && inbound.ackReplyId) {
+      void comments.addReaction(target, inbound.ackReplyId, emoji).catch(() => false);
+    }
+    const senderName = await this.displayNameResolver.resolveUserName(senderId).catch(() => '');
+    if (senderName) message.senderName = senderName;
+
+    const resume = async (): Promise<void> => { this.enqueueMessage(message); };
+    if (this.hooks.interceptBeforeQueue && await this.hooks.interceptBeforeQueue(message, resume)) {
+      debugLog(`[channel] Comment ${message.messageId} handled before the queue`);
+      return;
+    }
+    await resume();
+  }
+
+  /** Posts an answer in the comment thread a conversation belongs to. Never throws. */
+  async replyToDocComment(request: { chat_id: string; thread_id?: string; text: string }): Promise<ReplySendResult> {
+    const to = request.thread_id ? this.docCommentThreads.get(docCommentThreadKey(request.chat_id, request.thread_id)) : undefined;
+    if (!to || !this.docComments) {
+      return { sentCount: 0, statusText: 'unknown comment thread', isError: true, errorText: 'no comment thread is known for this conversation' };
+    }
+    return sendDocCommentReply(this.docComments, to, request.text);
+  }
+
+  private async fetchDocTitle(target: CommentTarget): Promise<string | undefined> {
+    const response = await (this.client as any).drive.v1.meta.batchQuery({
+      data: { request_docs: [{ doc_token: target.fileToken, doc_type: target.fileType }] },
+    });
+    const title = response?.data?.metas?.[0]?.title;
+    return typeof title === 'string' && title.trim() ? title.trim() : undefined;
+  }
+
+  private async fetchDocText(target: CommentTarget): Promise<string | undefined> {
+    const response = await (this.client as any).docx.v1.document.rawContent({
+      path: { document_id: target.fileToken },
+      params: { lang: 0 },
+    });
+    const content = response?.data?.content;
+    return typeof content === 'string' ? content : undefined;
+  }
+
+  /** In the conversation's own attachment directory: the place its turns may read, and no other conversation's. */
+  private async storeDocText(chatId: string, text: string): Promise<string> {
+    const dir = path.join(appConfig.inboxDir, chatDirName(chatId));
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    const file = path.join(dir, 'document.txt');
+    const staging = `${file}.${process.pid}.tmp`;
+    await fs.writeFile(staging, capUtf8Text(text, DOC_TEXT_MAX_BYTES) ?? '', { mode: 0o600 });
+    await fs.rename(staging, file);
+    return file;
   }
 
   async handleSdkCardActionEvent(event: CardActionEvent) {

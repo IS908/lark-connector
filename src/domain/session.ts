@@ -51,6 +51,9 @@ export interface ChatDefault {
   cwd?: string;
 }
 
+/** `chatType` of a conversation that is a comment thread in a cloud document, not a chat. */
+export const DOC_COMMENT_CHAT_TYPE = 'doc_comment';
+
 export function buildSessionKey(chatId: string, threadId?: string): string {
   return threadId ? `chat:${chatId}:thread:${threadId}` : `chat:${chatId}`;
 }

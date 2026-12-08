@@ -46,7 +46,17 @@ export interface MemoryLine {
   text: string;
 }
 
-const BOT_REPLY_MAX_CHARS = 500;
+/** How much of one answer is kept for the summary: its beginning and, when it is longer, its end. */
+const BOT_REPLY_MAX_CHARS = 2000;
+const BOT_REPLY_TAIL_CHARS = 500;
+const BOT_REPLY_CUT = '\n…\n';
+
+/** An answer usually opens with what it is about and closes with what it came to; the middle is what goes. */
+function clipBotReply(text: string): string {
+  if (text.length <= BOT_REPLY_MAX_CHARS) return text;
+  const head = BOT_REPLY_MAX_CHARS - BOT_REPLY_TAIL_CHARS - BOT_REPLY_CUT.length;
+  return `${text.slice(0, head)}${BOT_REPLY_CUT}${text.slice(-BOT_REPLY_TAIL_CHARS)}`;
+}
 /** A chat that never goes quiet is archived once this many turns are waiting. */
 const FLUSH_AT_MESSAGES = 200;
 /** If archiving keeps failing, the oldest waiting turns are dropped beyond this many. */
@@ -122,6 +132,12 @@ export class MemoryService {
       }
       return { summary: content.trim() };
     });
+    // What a previous process had not archived yet. Counts only: the turns themselves never go to the log.
+    const chats = this.buffer.restore();
+    if (chats > 0) {
+      const turns = this.buffer.chatIds().reduce((n, chatId) => n + this.buffer.getMessages(chatId).length, 0);
+      this.log(`[memory] restored ${turns} unarchived turns in ${chats} chat${chats === 1 ? '' : 's'} from before the restart`);
+    }
   }
 
   stop(): void {
@@ -165,7 +181,7 @@ export class MemoryService {
     this.buffer.record(chatId, {
       role: 'assistant',
       senderId: 'bot',
-      text: text.slice(0, BOT_REPLY_MAX_CHARS),
+      text: clipBotReply(text),
       timestamp: new Date(now).toISOString(),
       ...(scoped ? { threadId: scoped } : {}),
       timestampMs: now,

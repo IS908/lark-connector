@@ -57,10 +57,9 @@ await startSdkChannelRuntime(channel, {
 });
 
 assert.equal(connected, true);
-for (const eventName of ['message', 'cardAction', 'reaction', 'reject', 'error']) {
+for (const eventName of ['message', 'cardAction', 'reaction', 'comment', 'reject', 'error']) {
   assert.equal(handlers.has(eventName), true, `missing SDK ${eventName} handler`);
 }
-assert.equal(handlers.has('comment'), false, 'document-comment events are not subscribed');
 
 const cardActionResponse = await handlers.get('cardAction')!({
   messageId: 'om_cron_report',

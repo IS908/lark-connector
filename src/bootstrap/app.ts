@@ -20,10 +20,12 @@ import { AgentRegistry } from '../infra/agents/registry.js';
 import { revokeAckReactionWithTransport } from '../infra/lark/ack-reactions.js';
 import { LarkChannel } from '../infra/lark/channel.js';
 import { debugLog } from '../infra/lark/debug-log.js';
+import { isDocCommentChat } from '../infra/lark/doc-comment.js';
 import type { LarkMessage } from '../infra/lark/lark-message.js';
 import { sendFeishuReply, type ReplyRequest, type ReplySendResult } from '../infra/lark/reply-sender.js';
 import { sweepInbox } from '../infra/lark/resource-governance.js';
 import { accessControlStore, type AccessControlStore } from '../infra/lark/runtime-access-control.js';
+import { BufferJournal } from '../infra/memory/buffer-journal.js';
 import { ConversationBuffer } from '../infra/memory/buffer.js';
 import { MemoryStore } from '../infra/memory/file.js';
 import { ChatDefaultsStore } from '../infra/store/chat-defaults.js';
@@ -84,7 +86,8 @@ export async function createApp(opts: AppOptions): Promise<App> {
   let memory: App['memory'] = null;
   if (config.memoryEnabled) {
     const store = new MemoryStore(config.memoriesDir);
-    const buffer = new ConversationBuffer();
+    // Inside the memory directory, so it is kept from the agents the same way the memory files are.
+    const buffer = new ConversationBuffer({ journal: new BufferJournal(path.join(config.memoriesDir, '.buffer'), log) });
     const service = new MemoryService({ config, store, buffer, runner, registry, sessions, log });
     service.start();
     memory = { service, store, buffer };
@@ -108,13 +111,17 @@ export async function createApp(opts: AppOptions): Promise<App> {
       : {}),
   });
 
-  const sendReply = (request: ReplyRequest): Promise<ReplySendResult> => sendFeishuReply({
+  const sendChatReply = (request: ReplyRequest): Promise<ReplySendResult> => sendFeishuReply({
     client: channel.getClient(),
     transport: channel.getLarkTransport(), // read per send: it changes once the long connection is up
     ackReactions: channel.getAckReactions(),
     botMessageTracker: channel.getBotMessageTracker(),
     latestMessageTracker: channel.getLatestMessageTracker(),
   }, request);
+  // A conversation that is a comment thread in a document is answered there, as plain comments.
+  const sendReply = (request: ReplyRequest): Promise<ReplySendResult> => (
+    isDocCommentChat(request.chat_id) ? channel.replyToDocComment(request) : sendChatReply(request)
+  );
 
   let jobs: App['jobs'] = null;
   if (config.cronEnabled) {
