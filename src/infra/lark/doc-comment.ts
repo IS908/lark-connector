@@ -47,8 +47,10 @@ export type DocCommentInbound =
   | { kind: 'message'; message: LarkMessage; target: CommentTarget; /** The reply an acknowledgement goes on. */ ackReplyId?: string }
   /** A file type the comment API does not cover: there is nothing to read and nowhere to answer. */
   | { kind: 'unsupported' }
-  /** The comment could not be read, or says nothing; an answer could still be posted to `target`. */
-  | { kind: 'unreadable'; target: CommentTarget };
+  /** The comment thread could not be read at all; a note could still be posted to `target`. */
+  | { kind: 'unreadable'; target: CommentTarget }
+  /** The thread was read, but the reply the event names is not in it (a long thread, or one deleted since). */
+  | { kind: 'missing'; target: CommentTarget };
 
 function capUtf8(text: string, maxBytes: number): string {
   const buf = Buffer.from(text, 'utf8');
@@ -56,6 +58,12 @@ function capUtf8(text: string, maxBytes: number): string {
   let cut = maxBytes;
   while (cut > 0 && (buf[cut]! & 0xc0) === 0x80) cut--;
   return `${buf.subarray(0, cut).toString('utf8')} …[truncated]`;
+}
+
+/** The event's time in milliseconds. Some of the fields it is taken from count seconds; one that makes no sense is now. */
+function eventTimeMs(timestamp: number): number {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return Date.now();
+  return timestamp < 100_000_000_000 ? timestamp * 1000 : timestamp;
 }
 
 /** What a reply says: its text and links. Mentions are left out, the bot's own among them. */
@@ -98,8 +106,10 @@ export async function readDocComment(event: CommentEvent, deps: DocCommentReader
 
   // A new comment is its thread's first entry; a later one is found by its id.
   const index = event.replyId ? fetched.replies.findIndex((reply) => reply.reply_id === event.replyId) : 0;
+  if (index < 0 || !fetched.replies[index]) return { kind: 'missing', target };
+  // Empty when the comment is nothing but the mention (or holds only what is not text, an image say):
+  // still a request, about the selected text or the document.
   const body = capUtf8(replyText(fetched.replies[index]), TEXT_MAX_BYTES);
-  if (index < 0 || !body) return { kind: 'unreadable', target };
 
   const docTitle = await deps.docTitle(target).catch(() => undefined);
   let docTextPath: string | undefined;
@@ -126,7 +136,7 @@ export async function readDocComment(event: CommentEvent, deps: DocCommentReader
     text: body,
     currentUserText: body,
     messageType: DOC_COMMENT_CHAT_TYPE,
-    timestampMs: event.timestamp,
+    timestampMs: eventTimeMs(event.timestamp),
     // One comment thread is one conversation: its own agent session and its own stretch of memory.
     threadId: event.commentId,
     sessionThread: event.commentId,
@@ -138,6 +148,7 @@ export async function readDocComment(event: CommentEvent, deps: DocCommentReader
       ...(event.replyId ? { replyId: event.replyId } : {}),
       target: { fileToken: target.fileToken, fileType: target.fileType },
       isWhole: fetched.isWhole,
+      ...(body ? {} : { noText: true }),
       ...(docTitle ? { docTitle } : {}),
       ...(fetched.quote ? { selectedText: capUtf8(fetched.quote, TEXT_MAX_BYTES) } : {}),
       earlierReplies: earlierReplies(fetched.replies, index),

@@ -89,6 +89,7 @@ const DOC_TEXT_MAX_BYTES = 2 * 1024 * 1024;
 /** How many comment threads the channel remembers where to answer. */
 const DOC_COMMENT_THREADS = 1000;
 const DOC_COMMENT_UNREADABLE_NOTE = '读不到这条评论的内容，没有办法回答。可能是应用还没有读取评论的权限，请联系机器人的管理员。';
+const DOC_COMMENT_MISSING_NOTE = '在这条评论串里没有找到刚才那条评论（评论串很长，或者它已经被删除），没有办法回答。请再 @ 我一次。';
 
 type SdkCommentSurface = SdkLarkChannel['comments'];
 
@@ -331,9 +332,10 @@ export class LarkChannel {
       debugLog(`[sdk-channel] Dropped comment event (${where}): file type ${comment.fileType} has no comment support`);
       return;
     }
-    if (inbound.kind === 'unreadable') {
-      debugLog(`[sdk-channel] Comment could not be read (${where})`);
-      const result = await sendDocCommentReply(comments, { target: inbound.target, commentId: comment.commentId, isWhole: false }, DOC_COMMENT_UNREADABLE_NOTE);
+    if (inbound.kind === 'unreadable' || inbound.kind === 'missing') {
+      debugLog(`[sdk-channel] Comment ${inbound.kind === 'missing' ? 'is not in its thread' : 'could not be read'} (${where})`);
+      const note = inbound.kind === 'missing' ? DOC_COMMENT_MISSING_NOTE : DOC_COMMENT_UNREADABLE_NOTE;
+      const result = await sendDocCommentReply(comments, { target: inbound.target, commentId: comment.commentId, isWhole: false }, note);
       if (result.isError) debugLog(`[sdk-channel] Could not say so in the thread (${where}): ${result.errorText ?? result.statusText}`);
       return;
     }

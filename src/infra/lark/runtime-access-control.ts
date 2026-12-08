@@ -149,8 +149,14 @@ export class AccessControlStore implements AccessControlReader {
     return userOk || chatOk;
   }
 
+  /**
+   * A comment in a document has no chat to be listed, so only the user list can let it through. A
+   * connector restricted to certain chats is restricted: its comments are not open to everyone.
+   */
   allowsDocComment(senderId: string): boolean {
-    return this.current.allowed_user_ids.length === 0 || this.current.allowed_user_ids.includes(senderId);
+    const snapshot = this.current;
+    if (snapshot.allowed_user_ids.length === 0 && snapshot.allowed_chat_ids.length === 0) return true;
+    return snapshot.allowed_user_ids.includes(senderId);
   }
 
   allowsNoMentionChat(chatId: string): boolean {

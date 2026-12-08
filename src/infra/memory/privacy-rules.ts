@@ -62,6 +62,32 @@ const CREDENTIAL_MATERIAL_REGEX: { name: string; regex: RegExp }[] = [
     name: 'aws-access-key',
     regex: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/,
   },
+  // The classes below were added for lark-connector. Their values are ASCII without spaces: a secret
+  // looks like that, and a sentence that merely talks about a password does not.
+  {
+    // "app_secret: …", "client-secret = …", "DB_PASSWORD=…", "LARK_APP_SECRET=…", and the same inside JSON.
+    name: 'named-secret',
+    regex: /(?<![a-z0-9])(?:[a-z0-9]+[_-])*(?:secret|password|passwd|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key)(?:[_-][a-z0-9]+)*["']?\s*[:=]\s*["']?[\x21\x23-\x26\x28-\x5f\x61-\x7e]{8,}/i,
+  },
+  {
+    // "密码是 …", "口令为 …", "密钥：…"
+    name: 'secret-in-chinese',
+    regex: /(?:密码|口令|密钥|秘钥)\s*(?:是|为|[:：=])\s*["'“‘]?[\x21\x23-\x26\x28-\x5f\x61-\x7e]{6,}/,
+  },
+  {
+    // Keys that carry dashes inside, which the provider-token class above stops at: sk-ant-…, sk-proj-….
+    name: 'provider-key',
+    regex: /(?<![a-z0-9])sk-(?:[a-z0-9]+-)+[a-z0-9_]{12,}/i,
+  },
+  {
+    // scheme://user:password@host
+    name: 'url-credentials',
+    regex: /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]{3,}@[a-z0-9.-]+/i,
+  },
+  {
+    name: 'cookie-header',
+    regex: /\b(?:set-)?cookie\s*:\s*[^\s=;]+=[^\s;]{8,}/i,
+  },
   {
     name: 'account-identifier',
     regex: /\b(?:account[_ -]?(?:id|number|no)|(?:tenant|user|client|open|union|app)[_-]?id)\s*[:=]\s*["']?[a-z0-9][a-z0-9_-]{7,}/i,

@@ -46,8 +46,10 @@ function capEpisodeContent(content: string): string {
   return capUtf8Bytes(content, appConfig.maxEpisodeBytes);
 }
 
-/** How much a text that covers the whole question outweighs one that was written just now. */
+/** How much a text that covers the whole question outweighs one that covers a part of it. */
 const MATCH_WEIGHT = 2;
+/** Among summaries that match, how much the newest gains over the oldest: less than a full match is worth. */
+const MATCHED_RECENCY_WEIGHT = 0.5;
 
 export class MemoryCredentialMaterialError extends Error {
   constructor(readonly blockedClasses: string[]) {
@@ -466,12 +468,13 @@ export class MemoryStore {
         });
       }
 
-      // A summary that is about the question outranks any that is merely recent, however old it is;
-      // one that is not is still brought along while it is recent, as the latest state of the conversation.
+      // A summary that is about the question (above 1) outranks any that is merely recent (at most 1),
+      // however old it is; one that is not is still brought along while it is recent, as the latest
+      // state of the conversation.
       const covered = relevance(searchTerms(query), read.map((entry) => searchable(entry.episode.content)));
       const scored = read.map((entry, i) => ({
         episode: entry.episode,
-        score: MATCH_WEIGHT * covered[i]! + entry.recency,
+        score: covered[i]! > 0 ? 1 + MATCH_WEIGHT * covered[i]! + MATCHED_RECENCY_WEIGHT * entry.recency : entry.recency,
       }));
 
       // Sort by score descending, return top N

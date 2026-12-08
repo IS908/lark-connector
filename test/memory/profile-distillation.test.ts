@@ -85,3 +85,20 @@ test('a successful flush triggers distillation for the people who spoke, without
   assert.deepEqual((await store.listProfileLines('ou_alice', 'public')).map((l) => l.text), ['prefers short weekly reports']);
   assert.deepEqual(await store.listProfileLines('bot', 'public').catch(() => []), []);
 });
+
+test('a chat whose kind is not known, as after a restart, is treated as a private one: what was said there is not made public by default', async () => {
+  const kind = async (record?: Partial<LarkMessage>): Promise<string> => {
+    const { kit, store, memory } = await setup(async () => okRun('s', PROFILE_JSON));
+    await seedEpisodes(store, 3);
+    if (record) {
+      memory.recordUserMessage({ messageId: 'om_1', chatId: 'oc_1', senderId: 'ou_alice', text: 'hi', currentUserText: 'hi', messageType: 'text', rawContent: '', chatType: 'p2p', ...record });
+    }
+    await memory.maybeDistillProfile('ou_alice', 'oc_1');
+    return kit.adapters.a.requests[0].prompt.match(/Source chat type: (\w+)/)?.[1] ?? '(none)';
+  };
+
+  assert.equal(await kind(), 'p2p', 'never seen in this process');
+  assert.equal(await kind({ chatType: 'p2p' }), 'p2p');
+  assert.equal(await kind({ chatType: 'group' }), 'group');
+  assert.equal(await kind({ chatType: 'doc_comment' }), 'group', 'a comment is read by everyone who can open the document');
+});

@@ -249,7 +249,10 @@ export class MemoryService {
       userId,
       currentProfile: await this.store.getProfile(userId, userId),
       episodeSummaries: recent.map((episode) => episode.content),
-      chatType: this.chatTypes.get(chatId) === 'p2p' ? 'p2p' : 'group',
+      // Not known (nothing has come in from this chat since the process started, as after a restart):
+      // treated as a private chat, where facts are private unless clearly public. The other way round
+      // would publish what was said one to one.
+      chatType: (this.chatTypes.get(chatId) ?? 'p2p') === 'p2p' ? 'p2p' : 'group',
       l2Rules: await loadL2Rules(this.config.privacyRulesPath),
     }));
     if (!outcome.ok) {

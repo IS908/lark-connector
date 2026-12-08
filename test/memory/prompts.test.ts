@@ -144,3 +144,38 @@ test('a quoted interactive card that could not be loaded adds a recovery note', 
   assert.doesNotMatch(instructions(prompt), /om_text1/);
   assert.doesNotMatch(enrichmentPrompt('', loadedText, 'ou_sender', 'oc_chat', 'x'), /Quoted Message Recovery/);
 });
+
+const bytes = (text: string): number => Buffer.byteLength(text, 'utf8');
+function longConversation(turns: number, replyChars: number): BufferedMessage[] {
+  return Array.from({ length: turns }, (_, i): BufferedMessage => (i % 2 === 0
+    ? { role: 'user', senderId: 'ou_alice', text: `QUESTION-${i} 这一步怎么做？`, timestamp: '2026-07-13T00:00:00.000Z' }
+    : { role: 'assistant', senderId: 'bot', text: `ANSWER-${i} ${'答'.repeat(replyChars)} END-${i}`, timestamp: '2026-07-13T00:00:05.000Z' }));
+}
+
+test('a conversation too long to summarise in one go is shortened turn by turn before any turn is left out', () => {
+  const prompt = buildFlushPrompt('oc_chat', longConversation(200, 2000));
+
+  assert.ok(bytes(prompt) <= 200_000, `prompt is ${bytes(prompt)} bytes`);
+  for (const kept of ['QUESTION-0 ', 'QUESTION-198 ', 'ANSWER-1 ', 'END-1', 'ANSWER-199 ', 'END-199']) {
+    assert.ok(prompt.includes(kept), `missing ${kept}`);
+  }
+  assert.match(prompt, /chat oc_chat \(200 messages\)/);
+  assert.doesNotMatch(prompt, /earlier turns? (?:is|are) left out/);
+});
+
+test('when shortening is not enough, the oldest turns are left out and the prompt says how many', () => {
+  const prompt = buildFlushPrompt('oc_chat', longConversation(3000, 2000));
+
+  assert.ok(bytes(prompt) <= 200_000, `prompt is ${bytes(prompt)} bytes`);
+  assert.ok(prompt.includes('QUESTION-2998 '), 'the newest turns are the ones kept');
+  assert.ok(!prompt.includes('QUESTION-0 '));
+  const left = prompt.match(/(\d+) earlier turns are left out/);
+  assert.ok(left && Number(left[1]) > 0 && Number(left[1]) < 3000, prompt.slice(0, 600));
+  assert.ok(instructions(prompt).includes('earlier turns are left out') === false, 'the note travels with the conversation, inside the data block');
+});
+
+test('a conversation that fits is passed on word for word', () => {
+  const messages = longConversation(20, 2000);
+  const prompt = buildFlushPrompt('oc_chat', messages);
+  for (const message of messages) assert.ok(prompt.includes(message.text));
+});

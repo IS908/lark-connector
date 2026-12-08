@@ -107,11 +107,34 @@ test('a comment that cannot be read is reported with where an answer could still
   }
 });
 
-test('a comment whose reply is not among the fetched ones, or says nothing, is unreadable', async () => {
-  const missing = reader({ fetched: { commentId: 'cmt_1', replies: [reply('r_1', 'x')], isWhole: false } });
-  assert.equal((await readDocComment(event({ replyId: 'r_9' }), missing)).kind, 'unreadable');
-  const blank = reader({ fetched: { commentId: 'cmt_1', replies: [reply('r_1', { person: 'ou_bot' }, '  ')], isWhole: false } });
-  assert.equal((await readDocComment(event(), blank)).kind, 'unreadable');
+test('a reply that is not among the ones the thread returned is reported as missing, not as unreadable', async () => {
+  const deps = reader({ fetched: { commentId: 'cmt_1', replies: [reply('r_1', 'x')], isWhole: false } });
+  assert.deepEqual(await readDocComment(event({ replyId: 'r_9' }), deps), { kind: 'missing', target: { fileToken: 'dox_1', fileType: 'docx' } });
+});
+
+test('a comment that only mentions the bot is still a message: the selected text may be all there is to say', async () => {
+  const deps = reader({ fetched: { commentId: 'cmt_1', replies: [reply('r_1', { person: 'ou_bot' }, '  ')], quote: '被选中的原文', isWhole: false } });
+  const result = await readDocComment(event(), deps);
+
+  assert.equal(result.kind, 'message');
+  if (result.kind !== 'message') return;
+  assert.equal(result.message.text, '');
+  assert.equal(result.message.docComment?.noText, true);
+  assert.equal(result.message.docComment?.selectedText, '被选中的原文');
+});
+
+test('the time of a comment is in milliseconds whatever unit the event used, and now when it gave none that makes sense', async () => {
+  const at = async (timestamp: number): Promise<number | undefined> => {
+    const result = await readDocComment(event({ timestamp }), reader());
+    return result.kind === 'message' ? result.message.timestampMs : undefined;
+  };
+  assert.equal(await at(1_700_000_000_000), 1_700_000_000_000);
+  assert.equal(await at(1_700_000_000), 1_700_000_000_000, 'seconds');
+  const before = Date.now();
+  for (const odd of [0, -5, Number.NaN]) {
+    const value = await at(odd);
+    assert.ok(value !== undefined && value >= before && value <= Date.now() + 1000, `${odd} → ${value}`);
+  }
 });
 
 test('the text of a docx document is stored for the turn; other types get none, and say why', async () => {

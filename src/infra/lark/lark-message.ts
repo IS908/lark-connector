@@ -67,6 +67,8 @@ export interface LarkMessage {
     target?: { fileToken: string; fileType: string };
     /** The comment is on the whole document, not on a selection. */
     isWhole?: boolean;
+    /** The comment holds no text beyond the mention. */
+    noText?: boolean;
     docTitle?: string;
     /** The text the comment was made on. */
     selectedText?: string;

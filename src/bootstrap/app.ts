@@ -86,7 +86,8 @@ export async function createApp(opts: AppOptions): Promise<App> {
   let memory: App['memory'] = null;
   if (config.memoryEnabled) {
     const store = new MemoryStore(config.memoriesDir);
-    // Inside the memory directory, so it is kept from the agents the same way the memory files are.
+    // Inside the memory directory: protected the way the memory files are, which holds for an agent whose
+    // sandbox can deny reads and for no other.
     const buffer = new ConversationBuffer({ journal: new BufferJournal(path.join(config.memoriesDir, '.buffer'), log) });
     const service = new MemoryService({ config, store, buffer, runner, registry, sessions, log });
     service.start();

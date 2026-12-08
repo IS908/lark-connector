@@ -182,6 +182,26 @@ test('a comment that cannot be read gets a short note in its thread instead of s
   assert.equal(fake.handled.length, 0);
   assert.equal(fake.replies.length, 1);
   assert.match(fake.replies[0]!.text, /读不到这条评论/);
+  assert.match(fake.replies[0]!.text, /权限/);
+});
+
+test('a reply the thread did not return gets a note that asks to try again, not one about permissions', async () => {
+  const fake = setup();
+  await fake.channel.handleSdkCommentEvent(event({ commentId: 'cmt_missing', replyId: 'r_not_there' }), fake.sdk as any);
+  await settle();
+  assert.equal(fake.handled.length, 0);
+  assert.equal(fake.replies.length, 1);
+  assert.match(fake.replies[0]!.text, /没有找到/);
+  assert.doesNotMatch(fake.replies[0]!.text, /权限/);
+});
+
+test('a comment that only mentions the bot reaches the agent instead of being answered with a note', async () => {
+  const fake = setup({}, { replies: [{ reply_id: 'r_1', content: { elements: [{ type: 'person', person: { user_id: BOT } }] } }] });
+  await fake.channel.handleSdkCommentEvent(event({ commentId: 'cmt_mention_only' }), fake.sdk as any);
+  await until(() => fake.handled.length === 1);
+  assert.equal(fake.handled[0]!.text, '');
+  assert.equal(fake.handled[0]!.docComment?.noText, true);
+  assert.deepEqual(fake.replies, []);
 });
 
 test('a file type without comment support is dropped quietly', async () => {
@@ -190,4 +210,22 @@ test('a file type without comment support is dropped quietly', async () => {
   await fake.channel.handleSdkCommentEvent(event({ fileType: 'bitable' }), fake.sdk as any);
   await settle();
   assert.deepEqual([fake.handled.length, fake.replies.length], [0, 0]);
+});
+
+test('a list of allowed chats does not open comments to everyone: with any list in place, only listed users get through', async () => {
+  const fake = setup();
+  try {
+    accessControlStore.replaceForTest({ allowed_chat_ids: ['oc_the_only_group'] });
+    assert.equal(accessControlStore.allowsDocComment('ou_alice'), false);
+    await fake.channel.handleSdkCommentEvent(event({ commentId: 'cmt_chat_list' }), fake.sdk as any);
+    await settle();
+    assert.deepEqual([fake.handled.length, fake.replies.length, fake.reactions.length], [0, 0, 0]);
+
+    accessControlStore.replaceForTest({ allowed_chat_ids: ['oc_the_only_group'], allowed_user_ids: ['ou_alice'] });
+    assert.equal(accessControlStore.allowsDocComment('ou_alice'), true);
+    accessControlStore.replaceForTest({});
+    assert.equal(accessControlStore.allowsDocComment('ou_anyone'), true, 'no list at all: open, as chats are');
+  } finally {
+    accessControlStore.replaceForTest({});
+  }
 });

@@ -109,3 +109,60 @@ test('a skill that shares only a function word with the question is not returned
 
   assert.deepEqual(await new MemoryStore(root).searchSkills('我的发布说明在哪'), []);
 });
+
+test('words of the question that no summary contains do not push a matching summary out', async () => {
+  for (const question of ['角标的颜色', '上次角标的结论是什么', '角标那件事后来怎么样了，我想跟同事同步一下进展']) {
+    const root = tmpRoot('diluted');
+    episode(root, 'oc_1', 'old', '讨论了定时任务报告的角标：决定在角标里显示模型信息和上下文占用。', 40);
+    episode(root, 'oc_1', 'recent-1', '用户询问了周末的天气，机器人回答了晴天。', 1);
+    episode(root, 'oc_1', 'recent-2', '帮用户订了周五的会议室。', 2);
+
+    const found = await new MemoryStore(root).searchEpisodes(question, { chatId: 'oc_1' });
+
+    assert.equal(found[0]!.id, 'old.md', question);
+  }
+});
+
+test('a long question that shares two terms with the only summary still brings it in', async () => {
+  const root = tmpRoot('long-question');
+  episode(root, 'oc_1', 'old', '把数据目录从 ~/.lark-connector 改成了 ~/.lark-agent。', 60);
+
+  const found = await new MemoryStore(root).searchEpisodes('上次说的数据目录是哪个路径来着？我想备份一下', { chatId: 'oc_1' });
+
+  assert.ok(found[0]!.score! >= 0.3, `score ${found[0]!.score}`);
+});
+
+test('a summary that matches always ranks above one that does not, however recent that one is', async () => {
+  const root = tmpRoot('order');
+  episode(root, 'oc_1', 'old-weak', '讨论了沙箱配置和很多别的事情：权限、目录、日志、定时任务、记忆、卡片、角标、模型。', 300);
+  episode(root, 'oc_1', 'today', '用户询问了周末的天气，机器人回答了晴天。', 0);
+
+  const found = await new MemoryStore(root).searchEpisodes('沙箱', { chatId: 'oc_1' });
+
+  assert.deepEqual(found.map((e) => e.id), ['old-weak.md', 'today.md']);
+  assert.ok(found[0]!.score! > 1 && found[1]!.score! <= 1, `${found[0]!.score} / ${found[1]!.score}`);
+});
+
+test('a question none of whose words any summary contains matches nothing: only what is recent comes along', async () => {
+  const root = tmpRoot('nothing');
+  episode(root, 'oc_1', 'old', '讨论了定时任务报告的角标。', 90);
+  episode(root, 'oc_1', 'recent', '帮用户订了周五的会议室。', 3);
+
+  const found = await new MemoryStore(root).searchEpisodes('火星探测器的轨道参数', { chatId: 'oc_1' });
+
+  assert.deepEqual(found.map((e) => [e.id, e.score! >= 0.3]), [['recent.md', true], ['old.md', false]]);
+});
+
+test('a skill is found by a long question that contains its words among many others', async () => {
+  const root = tmpRoot('skill-long');
+  skill(root, 'release-notes', '整理发布说明：从提交记录生成更新日志');
+  skill(root, 'weather', '查询天气预报');
+
+  const found = await new MemoryStore(root).searchSkills('我们下周二要上线新版本，老板让我今天下班前把这次的发布说明整理出来发到群里，你能帮忙吗');
+
+  assert.deepEqual(found.map((s) => s.name), ['release-notes']);
+});
+
+test('very common words are not what a summary is found by', () => {
+  assert.deepEqual(searchTerms('上次那个问题现在怎么样了'), []);
+});

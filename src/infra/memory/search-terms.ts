@@ -27,6 +27,10 @@ const STOP_WORDS = new Set([
   'your', 'he', 'she', 'they', 'them', 'and', 'or', 'but', 'not', 'no',
   '什么', '怎么', '怎样', '为什么', '这个', '那个', '这些', '那些', '这样', '那样', '这里', '那里',
   '我们', '你们', '他们', '她们', '它们', '一个', '一下', '一些', '可以', '是否', '还是', '就是', '不是',
+  // Words nearly every conversation contains: finding a summary by one of them finds all of them.
+  '上次', '这次', '下次', '现在', '今天', '昨天', '明天', '刚才', '之前', '之后', '后来', '然后', '时候',
+  '问题', '事情', '东西', '情况', '知道', '需要', '觉得', '应该', '可能', '能够', '已经', '没有',
+  '因为', '所以', '但是', '如果', '怎么样', '哪个', '来着', '说的', '出来', '我想', '帮忙', '帮我', '看看',
 ]);
 
 /** Single characters that say nothing on their own; a pair containing one is not a term. */
@@ -94,14 +98,16 @@ export function searchable(text: string): SearchableText {
 
 /**
  * For each text, how much of the question it covers: 0 when it is not about it, otherwise up to 1.
- * A term that few of the texts contain counts for more than one that most of them contain.
+ * A term that few of the texts contain counts for more than one that most of them contain. A term
+ * that none of them contains says nothing about any of them and is left out: a question is longer
+ * than what it is about, and its other words must not make a text that answers it look like a miss.
  */
 export function relevance(terms: string[], texts: SearchableText[]): number[] {
   if (terms.length === 0) return texts.map(() => 0);
   const hits = texts.map((text) => terms.map((term) => text.has(term)));
   const weights = terms.map((_, i) => {
     const containing = hits.reduce((n, row) => n + (row[i] ? 1 : 0), 0);
-    return Math.log(1 + texts.length / (1 + containing));
+    return containing === 0 ? 0 : Math.log(1 + texts.length / (1 + containing));
   });
   const total = weights.reduce((sum, weight) => sum + weight, 0);
   return hits.map((row) => {
