@@ -6,6 +6,7 @@ export interface FakeAdapterOptions {
   defaultModelAliases?: Record<string, string>;
   defaultSummaryModel?: string;
   classify?: (exit: AgentExit) => AgentFailureKind;
+  readContextUsage?: AgentAdapter['readContextUsage'];
 }
 
 /** A neutral adapter for tests. It records every request it is asked to build an invocation for. */
@@ -28,5 +29,6 @@ export function fakeAdapter(id: string, opts: FakeAdapterOptions = {}): AgentAda
     createEventParser: () => ({ push: (): AgentEvent[] => [], finish: (): AgentEvent[] => [] }),
     classifyFailure: opts.classify ?? (() => 'unknown'),
     probe: async () => opts.probe ?? { available: true, version: '1.0.0' },
+    ...(opts.readContextUsage ? { readContextUsage: opts.readContextUsage } : {}),
   };
 }

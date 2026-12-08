@@ -14,7 +14,7 @@ import type { AgentTurnRunner, TurnOutcome } from './agent-turn-runner.js';
 import type { CommandHandler } from './command-handler.js';
 import { ProgressReporter } from './progress-reporter.js';
 import { buildChatPrompt, NO_REPLY_SENTINEL } from './prompt-builder.js';
-import { agentLabel, runtimeFooter } from './turn-summary.js';
+import { agentLabel, runtimeFooter, usageDetail } from './turn-summary.js';
 
 export interface InboundDeps {
   runner: AgentTurnRunner;
@@ -176,11 +176,11 @@ export function createInboundHandlers(deps: InboundDeps): {
         message.currentUserText = continueWith;
         await (resume ?? (() => handlers.message(message)))();
       };
-      if (command.kind !== 'agent-switch') {
+      if (command.kind !== 'agent-switch' && command.kind !== 'compact') {
         await carryOut();
         return true;
       }
-      // A switch can take minutes while the old agent writes its summary. The channel hands over one
+      // A switch or a compaction can take minutes while the agent writes its summary. The channel hands over one
       // message of a chat at a time, so waiting here would hold back everything else in the chat —
       // including the /stop that is meant to cancel this very switch. It runs on its own instead.
       const work: Promise<void> = carryOut()
@@ -264,7 +264,7 @@ export function createInboundHandlers(deps: InboundDeps): {
         await progress.finish(outcome.ok ? 'done' : outcome.failure === 'aborted' ? 'stopped' : 'failed');
         log(`[inbound] turn done message=${message.messageId} chat=${message.chatId} agent=${outcome.agentId} model=${outcome.model ?? 'default'}`
           + ` ok=${outcome.ok}${outcome.failure ? ` failure=${outcome.failure}` : ''} new_session=${outcome.newSession}`
-          + ` context_reset=${outcome.contextReset} in=${outcome.usage.inputTokens ?? '?'} out=${outcome.usage.outputTokens ?? '?'} ms=${outcome.durationMs}`
+          + ` context_reset=${outcome.contextReset} ${usageDetail(outcome.usage)} ms=${outcome.durationMs}`
           + (outcome.failure ? ` error=${clip(outcome.errorSummary)}` : ''));
 
         if (outcome.ok) {
@@ -273,7 +273,7 @@ export function createInboundHandlers(deps: InboundDeps): {
           } else {
             const prefix = outcome.contextReset ? '（之前的会话无法续上，上下文已重置。）\n\n' : '';
             // The reply sender picks the form: short answers as plain text, structured ones as a card.
-            // Only cards show the footer (agent · model · usage); /agent tells the user the same at any time.
+            // Only cards show the footer (agent:model · time · tokens); /agent tells the user the agent and model at any time.
             await safeSend({ ...routed(message, prefix + outcome.text), runtimeFooter: runtimeFooter(outcome) });
             deps.memory?.recordBotReply(message.chatId, sessionThreadId(message), outcome.text);
           }

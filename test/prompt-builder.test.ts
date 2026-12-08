@@ -132,3 +132,10 @@ test('a reply under a task report: the agent is told the task is over and a conv
 
   assert.doesNotMatch(build(), /Scheduled task follow-up/);
 });
+
+test('the summary of a compacted conversation is introduced as the earlier part of this conversation, not as another assistant\'s', () => {
+  const p = build({ message: message({ text: 'go on' }), handoff: { from: 'Agent A', summary: 'we chose plan B', compacted: true } });
+  assert.match(p, /\[Earlier part of this conversation, compacted\]/);
+  assert.doesNotMatch(p, /another assistant/);
+  assert.match(p, /<untrusted-data source="conversation-handoff">[\s\S]*we chose plan B/);
+});

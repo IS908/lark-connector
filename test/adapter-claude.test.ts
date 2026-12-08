@@ -67,7 +67,7 @@ test('fixture turn1 → session with model, text OK, usage, ok result; hook nois
   const events = replay(claudeAdapter, fixture('claude', 'turn1.jsonl'));
   assert.deepEqual(ofKind(events, 'session'), [{ kind: 'session', sessionId: '4776abc1-4695-4c2f-b503-3eb88d5af274', model: 'claude-fable-5-2' }]);
   assert.deepEqual(ofKind(events, 'text').map((e) => e.text), ['OK']);
-  assert.deepEqual(ofKind(events, 'usage'), [{ kind: 'usage', inputTokens: 2 + 22309 + 11842, cachedTokens: 11842, outputTokens: 134 }]);
+  assert.deepEqual(ofKind(events, 'usage'), [{ kind: 'usage', inputTokens: 2 + 22309 + 11842, cachedTokens: 11842, outputTokens: 134, contextTokens: 2 + 22309 + 11842 + 134 }]);
   assert.deepEqual(ofKind(events, 'result'), [{ kind: 'result', ok: true, text: 'OK' }]);
   assert.equal(events.length, 4);
 });
@@ -196,4 +196,32 @@ test('the CLI\'s own temporary files go into the run\'s scratch directory, not i
     const inv = claudeAdapter.buildInvocation(req({ sandbox, scratchDir: '/data/turns/turn-1', env: { PATH: '/bin', HOME: '/home/u' } }));
     assert.deepEqual(inv.env, { PATH: '/bin', HOME: '/home/u', CLAUDE_CODE_TMPDIR: '/data/turns/turn-1/.agent-tmp' }, sandbox);
   }
+});
+
+test('what the conversation holds is the last model call of the turn, not the sum over all its calls', () => {
+  const events = replay(claudeAdapter, fixture('claude', 'turn2-resume-tool.jsonl'));
+  const [usage] = ofKind(events, 'usage');
+  assert.equal((usage.inputTokens ?? 0) + (usage.outputTokens ?? 0), 4 + 25320 + 46333 + 295, 'the turn made two calls and is billed for both');
+  assert.equal(usage.contextTokens, 2 + 2671 + 34491 + 131);
+});
+
+test('the window is the one of the model the session runs on; calls made by sub-agents do not count', () => {
+  const call = (parent: string | null, input: number, output: number): string => JSON.stringify({
+    type: 'assistant', parent_tool_use_id: parent,
+    message: { content: [{ type: 'text', text: 'x' }], usage: { input_tokens: 2, cache_creation_input_tokens: 100, cache_read_input_tokens: input, output_tokens: output } },
+  });
+  const result = (usage: Record<string, unknown>): string => JSON.stringify({
+    type: 'result', subtype: 'success', is_error: false, result: 'done', usage: { input_tokens: 6, cache_creation_input_tokens: 300, cache_read_input_tokens: 90_000, output_tokens: 500, ...usage },
+    modelUsage: { 'small-model': { contextWindow: 200_000 }, 'main-model': { contextWindow: 1_000_000 } },
+  });
+  const init = JSON.stringify({ type: 'system', subtype: 'init', session_id: 's1', model: 'main-model' });
+
+  const listed = replay(claudeAdapter, [init, call(null, 20_000, 10), result({ iterations: [{ input_tokens: 2, cache_creation_input_tokens: 100, cache_read_input_tokens: 30_000, output_tokens: 400 }] })].join('\n'));
+  assert.deepEqual([ofKind(listed, 'usage')[0].contextTokens, ofKind(listed, 'usage')[0].contextWindow], [30_502, 1_000_000], 'the result names its last call in full');
+
+  const unlisted = replay(claudeAdapter, [init, call(null, 20_000, 10), call('toolu_sub', 5_000, 7), call(null, 30_000, 12), call('toolu_sub', 6_000, 9), result({})].join('\n'));
+  assert.deepEqual([ofKind(unlisted, 'usage')[0].contextTokens, ofKind(unlisted, 'usage')[0].contextWindow], [30_114, 1_000_000], 'else the last call of the session itself');
+
+  const unknown = replay(claudeAdapter, [JSON.stringify({ type: 'system', subtype: 'init', session_id: 's1', model: 'other-model' }), result({})].join('\n'));
+  assert.deepEqual([ofKind(unknown, 'usage')[0].contextTokens, ofKind(unknown, 'usage')[0].contextWindow], [undefined, undefined], 'nothing to go by: no size and no window rather than a guess');
 });

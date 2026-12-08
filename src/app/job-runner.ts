@@ -9,10 +9,15 @@ import type { Job } from '../infra/jobs/job-contracts.js';
 import { isValidJobId, mutateJob, readJob } from '../infra/jobs/job-store.js';
 import type { AgentTurnRunner, TurnOutcome } from './agent-turn-runner.js';
 import { untrustedDataBlock } from './prompt-builder.js';
+import { agentLabel, contextLabel, usageDetail } from './turn-summary.js';
 
 export interface JobReport {
   type: 'job_result' | 'error_report' | 'job_message';
   text: string;
+  /** For a report an agent run produced: `agent:model`, with the model the agent itself named when it did. */
+  ranBy?: string;
+  /** What that run's conversation holds (`📊 20.1k (2%)`), when the agent says: replies under the report continue it. */
+  context?: string;
 }
 
 export interface JobDeliveryResult {
@@ -195,6 +200,8 @@ export class JobRunner {
       if (!isPrompt) j.runtime.last_run_at = new Date(this.now()).toISOString();
       j.runtime.report = null;
       j.runtime.report_type = null;
+      j.runtime.report_ran_by = null;
+      j.runtime.report_context = null;
       j.runtime.delivery_status = null;
       j.runtime.delivery_error = null;
     });
@@ -217,6 +224,8 @@ export class JobRunner {
       j.runtime.last_error = ok ? null : report.text.slice(0, 500);
       j.runtime.report = report.text;
       j.runtime.report_type = report.type;
+      j.runtime.report_ran_by = report.ranBy ?? null;
+      j.runtime.report_context = report.context ?? null;
       j.runtime.delivery_status = 'pending';
       return undefined;
     });
@@ -256,6 +265,8 @@ export class JobRunner {
         j.runtime.last_error = 'interrupted: outcome unknown';
         j.runtime.report = report.text;
         j.runtime.report_type = report.type;
+        j.runtime.report_ran_by = null;
+        j.runtime.report_context = null;
         j.runtime.delivery_status = 'pending';
         return undefined;
       });
@@ -265,7 +276,7 @@ export class JobRunner {
     const stored = (): JobReport | null => {
       if (!job.runtime.report) return null;
       const type = job.runtime.report_type === 'error_report' || job.runtime.report_type === 'job_message' ? job.runtime.report_type : 'job_result';
-      return { type, text: job.runtime.report };
+      return { type, text: job.runtime.report, ...(job.runtime.report_ran_by ? { ranBy: job.runtime.report_ran_by } : {}), ...(job.runtime.report_context ? { context: job.runtime.report_context } : {}) };
     };
     if (job.runtime.delivery_status === 'sending') {
       const report = stored();
@@ -342,9 +353,12 @@ export class JobRunner {
     // Cut short by our own shutdown: leave it `started`, so the next start tells the chat that its outcome is unknown.
     if (this.stopping && outcome.failure === 'aborted') return { skipped: 'interrupted by shutdown' };
     const session: RunSession = { agentId, model: job.meta.model ?? null, sessionId: outcome.sessionId ?? null, cwd };
-    if (outcome.ok) return { report: { type: 'job_result', text: outcome.text }, ok: true, session };
+    const context = contextLabel(outcome.usage);
+    const by = { ranBy: agentLabel(outcome.agentId, outcome.model), ...(context ? { context } : {}) };
+    this.log(`[jobs] ${job.meta.id} run done agent=${outcome.agentId} model=${outcome.model ?? 'default'} ok=${outcome.ok} ${usageDetail(outcome.usage)} ms=${outcome.durationMs}`);
+    if (outcome.ok) return { report: { type: 'job_result', text: outcome.text, ...by }, ok: true, session };
     this.log(`[jobs] ${job.meta.id} failed: ${outcome.failure ?? 'unknown'}`);
-    return { report: errorReport(job, failureReason(outcome)), ok: false, session };
+    return { report: { ...errorReport(job, failureReason(outcome)), ...by }, ok: false, session };
   }
 
   private async deliver(jobId: string, job: Job, report: JobReport, session?: RunSession): Promise<void> {

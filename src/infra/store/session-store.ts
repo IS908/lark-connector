@@ -26,7 +26,7 @@ function normalise(key: string, raw: unknown): SessionRecord | null {
     cwd: str(obj.cwd),
     models,
     ...(handoff && typeof handoff.from === 'string' && typeof handoff.summary === 'string'
-      ? { pendingHandoff: { from: handoff.from, summary: handoff.summary, createdAt: Number(handoff.createdAt) || 0 } }
+      ? { pendingHandoff: { from: handoff.from, summary: handoff.summary, createdAt: Number(handoff.createdAt) || 0, ...(handoff.compacted === true ? { compacted: true } : {}) } }
       : {}),
     rulesInjected: obj.rulesInjected === true,
     ...(boundary && Number.isInteger(boundary.generation) && (boundary.generation as number) >= 0

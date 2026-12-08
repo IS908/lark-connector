@@ -7,6 +7,8 @@ export type Command =
   | { kind: 'model-set'; name: string }
   | { kind: 'model-reset' }
   | { kind: 'new' }
+  /** The conversation goes on in a new session of the same agent that starts from a summary of it. */
+  | { kind: 'compact' }
   | { kind: 'stop' }
   | { kind: 'help' }
   | { kind: 'access'; args: string[] }
@@ -18,7 +20,7 @@ export type Command =
 export const SWITCH_USAGE = '切换 agent：/handoff <agent> 由当前 agent 总结后交接，带着上下文；/switch <agent> 不继承上下文。agent 后面可以直接跟要问的内容，也可以写成 <agent>:<模型> 同时指定模型。';
 
 const BARE: Record<string, Command> = {
-  '/new': { kind: 'new' }, '/stop': { kind: 'stop' }, '/help': { kind: 'help' }, '/flush': { kind: 'flush' }, '/memory': { kind: 'memory-show' },
+  '/new': { kind: 'new' }, '/compact': { kind: 'compact' }, '/stop': { kind: 'stop' }, '/help': { kind: 'help' }, '/flush': { kind: 'flush' }, '/memory': { kind: 'memory-show' },
 };
 
 /**

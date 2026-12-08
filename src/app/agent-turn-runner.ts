@@ -15,9 +15,13 @@ import type { AgentAdapter, AgentCapabilities, AgentEvent, AgentFailureKind, Age
 export type TurnFailure = 'agent-unavailable' | 'timeout' | 'aborted' | 'empty-output' | 'spawn' | AgentFailureKind;
 
 export interface TurnUsage {
+  /** The tokens used as the CLI reports them: summed over every model call, for some CLIs over the whole conversation. */
   inputTokens?: number;
   cachedTokens?: number;
   outputTokens?: number;
+  /** What the conversation holds after the turn, and how much its model can hold. */
+  contextTokens?: number;
+  contextWindow?: number;
 }
 
 export interface TurnOutcome {
@@ -51,7 +55,8 @@ export interface PromptContext {
   agentId: string;
   model: string | null;
   agentDisplayName: string;
-  handoff?: { from: string; summary: string };
+  /** `compacted`: the summary is of this conversation's own earlier session, not another agent's. */
+  handoff?: { from: string; summary: string; compacted?: boolean };
   /** True when operator rules must be included (first turn of an agent session). */
   injectRules: boolean;
   imageInput: AgentCapabilities['imageInput'];
@@ -342,7 +347,9 @@ export class AgentTurnRunner {
       const firstReplyUnderReport = untouchedRun && required !== null;
       const visibilityMatches = !required || untouchedRun || (bound?.policy === required.policy && bound?.senderId === required.senderId);
       const resumeId = visibilityMatches ? resumableSessionId(record, target.agentId, target.cwd) : null;
-      const handoff = record.pendingHandoff ? { from: record.pendingHandoff.from, summary: record.pendingHandoff.summary } : undefined;
+      const handoff = record.pendingHandoff
+        ? { from: record.pendingHandoff.from, summary: record.pendingHandoff.summary, ...(record.pendingHandoff.compacted ? { compacted: true } : {}) }
+        : undefined;
 
       const scratchDir = input.scratchDir ?? target.cwd;
       const keepsDirs = adapter.capabilities.keepsAddedDirs && Boolean(input.conversationDir);
@@ -536,10 +543,19 @@ export class AgentTurnRunner {
         sessionId = event.sessionId;
         model = event.model ?? model;
       } else if (event.kind === 'usage') {
-        usage = { inputTokens: event.inputTokens, cachedTokens: event.cachedTokens, outputTokens: event.outputTokens };
+        usage = {
+          inputTokens: event.inputTokens, cachedTokens: event.cachedTokens, outputTokens: event.outputTokens,
+          ...(event.contextTokens === undefined ? {} : { contextTokens: event.contextTokens }),
+          ...(event.contextWindow === undefined ? {} : { contextWindow: event.contextWindow }),
+        };
       } else if (event.kind === 'result') {
         final = event;
       }
+    }
+    if (sessionId && usage.contextTokens === undefined && adapter.readContextUsage && !run.spawnError) {
+      // Only for the footer and the log: a size that cannot be read is left out, never a reason to fail the turn.
+      const read = await adapter.readContextUsage(sessionId, request).catch(() => null);
+      if (read) usage = { ...usage, contextTokens: read.contextTokens, ...(read.contextWindow === undefined ? {} : { contextWindow: read.contextWindow }) };
     }
     const withModel = (attempt: Attempt): Attempt => ({ ...attempt, outcome: { ...attempt.outcome, model } });
 

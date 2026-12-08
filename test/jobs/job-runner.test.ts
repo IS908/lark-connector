@@ -7,7 +7,7 @@ import { deferred, failedRun, okRun, processResult, tick } from '../helpers/runn
 import { jobKit, seedJob, until } from './kit.js';
 
 test('a prompt job runs once on its own agent and model, in a fresh session with no action channel, and its report is delivered', async () => {
-  const { kit, jobRunner, delivered } = await jobKit(async () => okRun('sid-job', '3 issues are open.'));
+  const { kit, jobRunner, delivered, logs } = await jobKit(async () => okRun('sid-job', '3 issues are open.'));
   const job = await seedJob({ meta: { agent: 'b', model: 'model-x' } });
   const result = await jobRunner.run(job.meta.id, 'schedule');
   assert.deepEqual([result.status, result.report], ['success', '3 issues are open.']);
@@ -16,8 +16,11 @@ test('a prompt job runs once on its own agent and model, in a fresh session with
     [null, 'model-x', 'workspace-write', path.join(kit.config.agentCwd, '_jobs', job.meta.id)]);
   assert.deepEqual(request.extraWritableDirs, []);
   assert.equal(Object.keys(request.env).some((k) => k.startsWith('LARK_ACTIONS')), false);
-  assert.deepEqual(delivered, [{ jobId: job.meta.id, report: { type: 'job_result', text: '3 issues are open.' } }]);
+  assert.deepEqual(delivered.map((d) => [d.jobId, d.report.type, d.report.text]), [[job.meta.id, 'job_result', '3 issues are open.']]);
+  assert.deepEqual([delivered[0].report.ranBy, delivered[0].report.context], ['b:model-x', '📊 13'], 'the report says which agent and model ran it and what its conversation holds, for whoever replies under it');
   const after = await readJob(job.meta.id);
+  assert.ok(logs.some((l) => l.includes(`${job.meta.id} run done`) && /agent=b model=model-x ok=true in=10 cached=2 out=3 ctx=13 window=\? ms=\d+/.test(l)), logs.join('\n'));
+  assert.deepEqual([after?.runtime.report_ran_by, after?.runtime.report_context], ['b:model-x', '📊 13'], 'kept with the report, for a send that has to be repeated after a restart');
   assert.deepEqual([after?.runtime.run_status, after?.runtime.delivery_status, after?.runtime.run_count, after?.runtime.last_error],
     ['success', 'sent', 1, null]);
   assert.equal(await kit.sessions.get('chat:oc_target_chat'), null, 'a job never touches a chat session');
@@ -50,6 +53,7 @@ test('a failed run, an unavailable agent, a timeout and blank output each produc
     assert.equal(delivered[0].report.type, 'error_report');
     assert.match(delivered[0].report.text, c.expect);
     assert.match(delivered[0].report.text, new RegExp(job.meta.id));
+    assert.equal(delivered[0].report.ranBy, 'a', 'an error report names the agent that was asked too');
     const after = await readJob(job.meta.id);
     assert.deepEqual([after?.meta.status, after?.runtime.run_status], ['active', 'failed']);
     assert.ok(after?.runtime.last_error);
@@ -146,10 +150,10 @@ test('recovery: a job left in "started" gets an outcome-unknown error report and
 
 test('recovery: a pending report is delivered exactly once; a send that was in flight is not repeated', async () => {
   const { jobRunner, delivered } = await jobKit(async () => okRun('s', 'x'));
-  const pending = await seedJob({ runtime: { run_status: 'success', report: 'The stored report.', report_type: 'job_result', delivery_status: 'pending' } });
+  const pending = await seedJob({ runtime: { run_status: 'success', report: 'The stored report.', report_type: 'job_result', report_ran_by: 'b:model-x', report_context: '📊 28.3k (6%)', delivery_status: 'pending' } });
   await jobRunner.recover(pending.meta.id);
   await jobRunner.recover(pending.meta.id);
-  assert.deepEqual(delivered.map((d) => d.report.text), ['The stored report.']);
+  assert.deepEqual(delivered.map((d) => [d.report.text, d.report.ranBy, d.report.context]), [['The stored report.', 'b:model-x', '📊 28.3k (6%)']]);
   assert.equal((await readJob(pending.meta.id))?.runtime.delivery_status, 'sent');
 
   const inFlight = await seedJob({ runtime: { run_status: 'success', report: 'Maybe sent.', report_type: 'job_result', delivery_status: 'sending' } });

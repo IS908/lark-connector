@@ -69,7 +69,19 @@ export type AgentEvent =
   | { kind: 'session'; sessionId: string; model?: string }
   | { kind: 'text'; text: string }
   | { kind: 'tool'; phase: 'start' | 'end'; name: string; summary?: string }
-  | { kind: 'usage'; inputTokens?: number; cachedTokens?: number; outputTokens?: number }
+  | {
+    kind: 'usage';
+    /**
+     * The tokens used, as the CLI reports them at the end of a turn: summed over every model call, and
+     * for some CLIs over the whole conversation so far when a session is resumed. Input includes the
+     * cached part. For the log only; never a measure of what the conversation holds.
+     */
+    inputTokens?: number; cachedTokens?: number; outputTokens?: number;
+    /** What the conversation holds after the turn: the input and output of its last model call. */
+    contextTokens?: number;
+    /** How much the model the conversation runs on can hold, when the CLI says. */
+    contextWindow?: number;
+  }
   | { kind: 'result'; ok: boolean; text?: string; error?: string };
 
 export interface AgentExit {
@@ -116,4 +128,9 @@ export interface AgentAdapter {
   classifyFailure(exit: AgentExit): AgentFailureKind;
   probe(command: string | null): Promise<AgentProbeResult>;
   listModels?(command: string | null): Promise<AgentModelInfo[]>;
+  /**
+   * For a CLI whose output does not say what the conversation holds (`contextTokens` of the usage
+   * event): reads it from wherever the CLI keeps it, after the turn. Null when it cannot be told.
+   */
+  readContextUsage?(sessionId: string, req: AgentTurnRequest): Promise<{ contextTokens: number; contextWindow?: number } | null>;
 }

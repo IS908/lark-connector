@@ -207,3 +207,54 @@ test('a switch without a handoff moves the conversation boundary, so the earlier
   await run('/handoff b');
   assert.equal((await kit.sessions.get('chat:oc_1'))?.boundary?.generation, 2, 'a handoff carries the conversation on');
 });
+
+test('/compact in a group sums up this conversation only: turns of a topic thread are neither used nor consumed', async () => {
+  const { kit, memory, buffer, run } = await setup(async () => okRun('sid-a', 'The group agreed on plan B.'));
+  const group = { chatId: 'oc_g', chatType: 'group' };
+  await kit.runner.runChatTurn(turn('oc_g'));
+  memory.recordUserMessage(msg({ ...group, threadId: 'omt_t1', text: 'thread talk about lunch' }));
+  const calls = kit.calls.length;
+  assert.match((await run('/compact', group)).reply, /没有压缩/, 'only another conversation of the chat has something recorded');
+  assert.deepEqual([kit.calls.length, (await kit.sessions.get('chat:oc_g'))?.sessionId, buffer.getMessages('oc_g').length], [calls, 'sid-a', 1], 'nothing ran and nothing changed');
+
+  memory.recordUserMessage(msg({ ...group, text: 'main talk: plan A or B?' }));
+  const { reply } = await run('/compact', group);
+  assert.match(reply, /已压缩/);
+  assert.match(reply, /1 条/, 'the chat is told how much of the conversation the summary was written from');
+  const prompt = kit.adapters.a.requests.at(-1)!.prompt;
+  assert.match(prompt, /plan A or B/);
+  assert.doesNotMatch(prompt, /lunch/);
+  assert.deepEqual(buffer.getMessages('oc_g').map((m) => m.threadId), ['omt_t1'], 'the thread keeps its turns');
+  const rec = await kit.sessions.get('chat:oc_g');
+  assert.deepEqual([rec?.sessionId, rec?.pendingHandoff?.summary, rec?.pendingHandoff?.compacted], [null, 'The group agreed on plan B.', true]);
+});
+
+test('/compact in a group can be stopped like any other, and has the same time limit: the conversation stays as it was', async () => {
+  let n = 0;
+  const { kit, memory, buffer, run } = await setup((opts) => new Promise((resolve) => {
+    if (++n === 1) { resolve(okRun('sid-a', 'x')); return; }
+    opts.signal?.addEventListener('abort', () => resolve({ ...okRun('s', ''), events: [], exitCode: null, aborted: true }));
+  }));
+  const group = { chatId: 'oc_g', chatType: 'group' };
+  await kit.runner.runChatTurn(turn('oc_g'));
+  memory.recordUserMessage(msg({ ...group, text: 'plan A or B?' }));
+  const compacting = run('/compact', group);
+  for (let i = 0; i < 400 && kit.calls.length < 2; i++) await tick(5);
+  assert.equal(kit.calls[1].timeoutMs, 120000);
+  assert.equal(kit.runner.isRunning('chat:oc_g'), true);
+  assert.match((await run('/stop', group)).reply, /已终止/);
+  assert.match((await compacting).reply, /已取消压缩/);
+  assert.deepEqual([(await kit.sessions.get('chat:oc_g'))?.sessionId, buffer.getMessages('oc_g').length], ['sid-a', 1], 'the session and what was said are both kept');
+});
+
+test('/compact under a task report in a group is refused: a summary of the replies would drop what the run itself did', async () => {
+  const { kit, memory, buffer, run } = await setup(async () => okRun('sid-run', 'x'));
+  const under = { chatId: 'oc_g', chatType: 'group', threadId: 'om_report' };
+  await kit.runner.runChatTurn(turn('oc_g', { threadId: 'om_report' }));
+  await kit.sessions.update('chat:oc_g:thread:om_report', 'oc_g', 'om_report', (r) => ({ ...r, job: { id: 'job-1', name: 'Daily', continued: true } }));
+  memory.recordUserMessage(msg({ chatId: 'oc_g', chatType: 'group', sessionThread: 'om_report', text: 'and yesterday?' }));
+  assert.equal(memory.hasBuffered('oc_g', 'om_report'), true);
+  const calls = kit.calls.length;
+  assert.match((await run('/compact', under)).reply, /任务报告/);
+  assert.deepEqual([kit.calls.length, (await kit.sessions.get('chat:oc_g:thread:om_report'))?.sessionId, buffer.getMessages('oc_g').length], [calls, 'sid-run', 1]);
+});

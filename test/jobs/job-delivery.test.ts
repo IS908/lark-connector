@@ -20,12 +20,23 @@ function setup(results: Array<Partial<ReplySendResult> | Error>) {
   return { delivery, sent, sleeps };
 }
 
-test('a result is a card to the target chat with the source-task footer, not a reply to anything', async () => {
+test('a result is a card to the target chat, not a reply to anything; its footer names who ran it, the task it came from and what the conversation of the run holds', async () => {
   const { delivery, sent } = setup([{}]);
-  const job = await seedJob({ meta: { name: 'Weekly report', target_chat_id: 'oc_team_chat' } });
-  const r = await delivery.deliver(job, { type: 'job_result', text: '3 issues are open.' });
+  const job = await seedJob({ meta: { name: 'Weekly report', target_chat_id: 'oc_team_chat', agent: 'b', model: 'model-x' } });
+  const r = await delivery.deliver(job, { type: 'job_result', text: '3 issues are open.', ranBy: 'b:model-real', context: '📊 28.3k (6%)' });
   assert.equal(r.status, 'sent');
-  assert.deepEqual(sent, [{ chat_id: 'oc_team_chat', text: '3 issues are open.', format: 'card', footer: `Source task: Weekly report · ${job.meta.id}`, routing: 'standalone' }]);
+  assert.deepEqual(sent, [{ chat_id: 'oc_team_chat', text: '3 issues are open.', format: 'card', footer: `b:model-real · Weekly report · ${job.meta.id} · 📊 28.3k (6%)`, routing: 'standalone' }]);
+});
+
+test('a report that does not say who ran it is labelled from the task itself', async () => {
+  const { delivery, sent } = setup([{}]);
+  const named = await seedJob({ meta: { name: 'Weekly report', agent: 'b', model: 'model-x' } });
+  const plain = await seedJob({ meta: { name: 'Daily', agent: 'a' } });
+  await delivery.deliver(named, { type: 'error_report', text: 'Interrupted.' });
+  await delivery.deliver(plain, { type: 'job_result', text: 'Done.' });
+  await delivery.deliver(plain, { type: 'job_message', text: 'Stand-up in 5 minutes.', ranBy: 'never shown' });
+  assert.deepEqual(sent.map((s) => s.footer), [`b:model-x · Weekly report · ${named.meta.id}`, `a · Daily · ${plain.meta.id}`, undefined]);
+  assert.equal('footer' in sent[2], false, 'a fixed message is plain text: no agent ran and there is no footer');
 });
 
 test('an error report is a card with the footer too; a fixed message is plain text without one', async () => {

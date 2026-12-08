@@ -14,8 +14,11 @@ export interface SessionRecord {
   cwd: string | null;
   /** Model chosen with /model, per agent, stored exactly as the user typed it. */
   models: Record<string, string>;
-  /** Summary written by the previous agent, consumed by the next turn. */
-  pendingHandoff?: { from: string; summary: string; createdAt: number };
+  /**
+   * Summary of the conversation so far, consumed by the next turn: written by the previous agent on a
+   * handoff, or — `compacted` — of this agent's own session, which /compact replaced by a new one.
+   */
+  pendingHandoff?: { from: string; summary: string; createdAt: number; compacted?: boolean };
   /** Whether the operator rules were already injected into the current agent session. */
   rulesInjected: boolean;
   /**

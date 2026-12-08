@@ -10,7 +10,7 @@ test('first turn stores session id and agent', async () => {
   const kit = await makeKit({ spawn: async () => okRun('sid-1', 'hi there') });
   const out = await kit.runner.runChatTurn(turn());
   assert.deepEqual([out.ok, out.text, out.agentId, out.newSession, out.contextReset], [true, 'hi there', 'a', true, false]);
-  assert.deepEqual(out.usage, { inputTokens: 10, cachedTokens: 2, outputTokens: 3 });
+  assert.deepEqual(out.usage, { inputTokens: 10, cachedTokens: 2, outputTokens: 3, contextTokens: 13 });
   const rec = await kit.sessions.get('chat:oc_1');
   assert.deepEqual([rec?.sessionId, rec?.sessionAgent, rec?.cwd], ['sid-1', 'a', path.join(kit.config.agentCwd, 'oc_1')]);
   assert.equal(kit.adapters.a.requests[0].resumeSessionId, null);
@@ -513,4 +513,31 @@ test('an agent that loads the user\'s own settings is not reported as kept from 
   const inheriting = await makeKit({ env: { LARK_AGENT_A_INHERIT_USER_CONFIG: 'true' }, spawn: async () => okRun('s', 'ok') });
   assert.equal(inheriting.registry.status('a')?.readDeny, 'none');
   assert.equal(inheriting.registry.status('b')?.readDeny, 'enforced');
+});
+
+test('an agent whose output does not say what the conversation holds is asked for it after the turn', async () => {
+  const asked: string[] = [];
+  const bare = (): ReturnType<typeof okRun> => {
+    const run = okRun('sid-ctx', 'done');
+    return { ...run, events: run.events.map((e) => (e.kind === 'usage' ? { kind: 'usage' as const, inputTokens: 80_625, cachedTokens: 67_200, outputTokens: 80 } : e)) };
+  };
+  const kit = await makeKit({
+    spawn: async () => bare(),
+    agents: { a: { readContextUsage: async (sessionId) => { asked.push(sessionId); return { contextTokens: 26_973, contextWindow: 475_000 }; } }, b: { readContextUsage: async () => { throw new Error('unreadable'); } }, c: {} },
+  });
+  const out = await kit.runner.runChatTurn(turn());
+  assert.deepEqual(asked, ['sid-ctx']);
+  assert.deepEqual(out.usage, { inputTokens: 80_625, cachedTokens: 67_200, outputTokens: 80, contextTokens: 26_973, contextWindow: 475_000 });
+
+  const once = await kit.runner.runOnce({ agentId: 'b', model: null, prompt: 'p', sandbox: 'read-only', cwd: kit.config.agentCwd });
+  assert.deepEqual([once.ok, once.usage], [true, { inputTokens: 80_625, cachedTokens: 67_200, outputTokens: 80 }], 'a size that cannot be read is left out; the turn is not failed for it');
+  const plain = await kit.runner.runOnce({ agentId: 'c', model: null, prompt: 'p', sandbox: 'read-only', cwd: kit.config.agentCwd });
+  assert.deepEqual(plain.usage, { inputTokens: 80_625, cachedTokens: 67_200, outputTokens: 80 });
+});
+
+test('a size the agent reported itself is not looked up again', async () => {
+  let asked = 0;
+  const kit = await makeKit({ spawn: async () => okRun('sid-1', 'hi'), agents: { a: { readContextUsage: async () => { asked++; return { contextTokens: 1 }; } } } });
+  const out = await kit.runner.runChatTurn(turn());
+  assert.deepEqual([asked, out.usage.contextTokens], [0, 13]);
 });

@@ -2,6 +2,7 @@ import type { Job } from '../infra/jobs/job-contracts.js';
 import { getFeishuApiCode } from '../infra/lark/feishu-retry.js';
 import type { ReplyRequest, ReplySendResult } from '../infra/lark/reply-sender.js';
 import type { JobDelivery, JobDeliveryResult, JobReport } from './job-runner.js';
+import { agentLabel } from './turn-summary.js';
 
 const MAX_ATTEMPTS = 5;
 const FIRST_RETRY_DELAY_MS = 30_000;
@@ -26,9 +27,15 @@ function classify(err: unknown): Failure {
 }
 
 function requestFor(job: Job, report: JobReport): ReplyRequest {
+  // `agent:model · task name · task id · 📊 context`. A report that does not say who ran it (one written
+  // after an interrupted run) is labelled from the task's own definition and has no context size.
+  const footer = [
+    report.ranBy ?? agentLabel(job.meta.agent, job.meta.model || null), job.meta.name, job.meta.id,
+    ...(report.context ? [report.context] : []),
+  ].join(' · ');
   const base: ReplyRequest = report.type === 'job_message'
     ? { chat_id: job.meta.target_chat_id, text: report.text, format: 'text', routing: 'standalone' }
-    : { chat_id: job.meta.target_chat_id, text: report.text, format: 'card', footer: `Source task: ${job.meta.name} · ${job.meta.id}`, routing: 'standalone' };
+    : { chat_id: job.meta.target_chat_id, text: report.text, format: 'card', footer, routing: 'standalone' };
   // One key per run: if the same report is ever sent twice, Feishu drops the second copy.
   return job.runtime.run_id ? { ...base, idempotencyKey: `job:${job.meta.id}:${job.runtime.run_id}` } : base;
 }

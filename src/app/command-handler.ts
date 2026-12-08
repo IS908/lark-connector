@@ -31,8 +31,11 @@ export interface CommandContext {
 /** The memory operations the commands need. Absent when memory is turned off. */
 export interface MemoryCommands {
   hasBuffered(chatId: string, threadId?: string): boolean;
-  flush(chatId: string, opts: { threadId?: string; reason: 'manual' | 'new_session' | 'agent_switch'; summaryOverride?: string; mainOnly?: boolean; forHandoff?: boolean }):
-    Promise<{ status: 'flushed' | 'empty' | 'busy' | 'failed'; summary?: string; messageCount?: number; reason?: string }>;
+  flush(chatId: string, opts: {
+    threadId?: string; reason: 'manual' | 'new_session' | 'agent_switch'; summaryOverride?: string; mainOnly?: boolean; forHandoff?: boolean;
+    /** The summary run counts as a turn of this session (so /stop reaches it) and has this time limit. */
+    sessionKey?: string; timeoutMs?: number;
+  }): Promise<{ status: 'flushed' | 'empty' | 'busy' | 'failed'; summary?: string; messageCount?: number; reason?: string; aborted?: boolean }>;
   resetInjection(chatId: string, threadId?: string): void;
   listOwnMemory(userId: string, includePrivate: boolean): Promise<Array<{ tier: 'public' | 'private'; hash: string; text: string }>>;
   forget(userId: string, tier: 'public' | 'private', hash: string, promoteToRule: boolean): Promise<{ removed: boolean; ruleAdded: boolean; warning?: string }>;
@@ -44,6 +47,14 @@ export const HANDOFF_PROMPT = [
   'Write a handoff summary for that assistant, in the language the user has been using.',
   'Cover: what the user wants, what has been done so far, decisions and constraints that still apply, files or resources involved, and what is still open.',
   'Keep it under 1500 characters. Output only the summary itself, with no preamble and no tool use.',
+].join('\n');
+
+/** Fixed instruction given to the agent when its own session is to be replaced by a summary of it. */
+export const COMPACT_PROMPT = [
+  'This conversation has grown long. It is about to be continued in a fresh session that starts with nothing but a summary of it.',
+  'Write that summary, in the language the user has been using.',
+  'Cover: what the user wants, what has been done so far, decisions and constraints that still apply, files or resources involved, and what is still open.',
+  'Keep it under 3000 characters. Output only the summary itself, with no preamble and no tool use.',
 ].join('\n');
 
 const HANDOFF_MAX_CHARS = 4000;
@@ -69,6 +80,7 @@ const HELP = [
   '/model — 查看当前模型和别名',
   '/model <名字> — 设定当前 agent 的模型；/model reset 恢复默认',
   '/new — 归档当前对话并开新会话，摘要会带给新会话',
+  '/compact — 压缩上下文：写一份摘要，换一个从摘要开始的新会话，agent 和模型不变',
   '/flush — 把当前对话立即归档进记忆，会话不变',
   '/memory — 查看机器人记住的关于你的内容',
   '/forget <编号> — 删除一条记忆；加 --private 删私密层的，加 --rule 同时加入隐私规则',
@@ -141,6 +153,11 @@ export class CommandHandler {
       }
       case 'model-set': return { reply: busy ? BUSY : await this.setModel(cmd.name, ctx, key) };
       case 'model-reset': return { reply: busy ? BUSY : await this.setModel(null, ctx, key) };
+      case 'compact': {
+        if (busy) return { reply: BUSY };
+        // Held as a turn of this session, like a switch: a message that arrives meanwhile waits for the new session.
+        return { reply: await this.runner.withSessionLock(key, () => this.compact(ctx, key)) };
+      }
       case 'new': {
         if (busy) return { reply: BUSY };
         // Held as a turn of this session: a message that arrives while the old conversation is being
@@ -313,6 +330,72 @@ export class CommandHandler {
     if (keptEarlier) return switched(`已切换到 ${to}。之前写好的那份交接摘要还没用上，${carried}`);
     if (handoffFailed) return switched(`已切换到 ${to}。交接失败（没能得到摘要），新会话不继承之前的上下文。`);
     return switched(`已切换到 ${to}。新会话不继承之前的上下文。`);
+  }
+
+  /**
+   * /compact: the conversation goes on with the same agent and model in a new session that starts from a
+   * summary of the old one. Without a summary nothing is changed: a conversation is never emptied by it.
+   */
+  private async compact(ctx: CommandContext, key: string): Promise<string> {
+    const { record, target } = await this.target(ctx, key);
+    const agentId = target.agentId;
+    const resumeId = resumableSessionId(record, agentId, target.cwd);
+    // As for a handoff: in a group the agent session may hold one member's private profile lines, so
+    // its own summary must not reach the next speaker. There the summary is written from the chat itself.
+    const shared = ctx.chatType !== 'p2p' || Boolean(record.memoryVisibility);
+
+    let summary: string | null = null;
+    let fromChat = false;
+    let coveredMessages = 0;
+    if (!shared) {
+      if (resumeId === null) return '当前没有可以压缩的会话。';
+      const tiers = this.registry.get(agentId)?.capabilities.sandboxLevels ?? [];
+      await ctx.notify?.(`正在让 ${this.name(agentId)} 总结这段对话，最长约 ${Math.round(this.config.handoffTimeoutMs / 60000) || 1} 分钟。期间可以用 /stop 取消。`).catch(() => undefined);
+      const outcome = await this.runner.runOnce({
+        sessionKey: key, // makes the session busy: /stop can cancel it, other commands wait
+        agentId, model: target.modelName, prompt: COMPACT_PROMPT, cwd: target.cwd, resumeSessionId: resumeId,
+        sandbox: tiers.includes('read-only') ? 'read-only' : this.registry.effectiveSandbox(agentId),
+        timeoutMs: this.config.handoffTimeoutMs,
+      });
+      if (outcome.failure === 'aborted') return '已取消压缩，会话保持不变。';
+      if (!outcome.ok) return `压缩失败（没能得到摘要：${(outcome.errorSummary ?? outcome.failure ?? '原因未知').replace(/\s+/g, ' ').slice(0, 200)}），会话保持不变。`;
+      summary = outcome.text.slice(0, HANDOFF_MAX_CHARS);
+    } else {
+      if (!this.memory) return '没有压缩：群聊里的摘要要从记忆里的对话记录来写，而记忆功能未开启。会话保持不变；要丢掉上下文重新开始，用 /new。';
+      if (resumeId === null) return '当前没有可以压缩的会话。';
+      // Under a task report the session holds what the run itself looked up; the chat only has the replies.
+      if (record.job) return '没有压缩：群里任务报告下的追问，摘要只能从聊天记录来写，会丢掉那次运行本身查到的内容。会话保持不变。';
+      const nothingRecorded = '没有压缩：记忆里还没有这段对话的记录，写不出摘要。会话保持不变。';
+      if (!this.memory.hasBuffered(ctx.chatId, ctx.threadId)) return nothingRecorded;
+      await ctx.notify?.(`正在根据聊天记录整理这段对话的摘要，最长约 ${Math.round(this.config.handoffTimeoutMs / 60000) || 1} 分钟。期间可以用 /stop 取消。`).catch(() => undefined);
+      // What the new session starts from, so it is written like a handoff: on the default model. Only this
+      // conversation's turns: a topic thread of the same chat is another conversation and keeps its own.
+      const archived = await this.memory.flush(ctx.chatId, {
+        threadId: ctx.threadId, reason: 'new_session', forHandoff: true, ...(ctx.threadId ? {} : { mainOnly: true }),
+        sessionKey: key, timeoutMs: this.config.handoffTimeoutMs,
+      });
+      if (archived.aborted) return '已取消压缩，会话保持不变。';
+      if (archived.status === 'empty') return nothingRecorded;
+      if (archived.status !== 'flushed' || !archived.summary) {
+        const why = archived.status === 'failed' ? (archived.reason ?? '原因未知').replace(/\s+/g, ' ').slice(0, 200) : '没能得到摘要';
+        return `压缩失败（${why}），会话保持不变。`;
+      }
+      summary = archived.summary.slice(0, HANDOFF_MAX_CHARS);
+      fromChat = true;
+      coveredMessages = archived.messageCount ?? 0;
+    }
+
+    const from = fromChat ? '之前的对话' : this.name(agentId);
+    await this.update(ctx, key, (r) => ({ ...clearHandoff(withNewSession(r)), pendingHandoff: { from, summary, createdAt: Date.now(), compacted: true } }));
+    if (this.memory) {
+      // The agent's own summary doubles as the stored summary of this stretch: no second run.
+      if (!fromChat) await this.memory.flush(ctx.chatId, { threadId: ctx.threadId, reason: 'new_session', summaryOverride: summary, ...(ctx.threadId ? {} : { mainOnly: true }) });
+      this.memory.resetInjection(ctx.chatId, ctx.threadId);
+    }
+    // Said as it is: this summary covers what the memory still had of the chat, not the agent's whole session.
+    return fromChat
+      ? `已压缩：摘要是根据聊天记录里最近的 ${coveredMessages} 条消息整理的（更早已归档的内容不在摘要里，仍在记忆中）。下一条消息起换成从摘要开始的新会话，agent 和模型不变。`
+      : `已压缩：${this.name(agentId)} 写好了这段对话的摘要，下一条消息起换成从摘要开始的新会话，agent 和模型不变。`;
   }
 
   /** /new: archive what was said, then start over; the summary travels to the new session. */

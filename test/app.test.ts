@@ -153,14 +153,14 @@ test('housekeeping removes stale turn directories and old inbox files', async ()
   assert.deepEqual([fs.existsSync(staleTurn), fs.existsSync(oldFile), fs.existsSync(staleCopy)], [false, false, false]);
 });
 
-test('a structured answer is sent as a card whose footer gives the time taken and the usage', async () => {
+test('a structured answer is sent as a card whose footer gives the agent, the time taken and the tokens used', async () => {
   const { app, calls } = await makeApp(async () => okRun('sid-card', '## Result\n\n- first point\n- second point\n\n```\ncode\n```'));
   const m = sdkMessage({ chatId: 'oc_card', content: 'explain' });
   await app.channel.handleSdkMessageEvent(m);
   await until(() => calls.some((c) => c.method === 'message.reply'), 'card reply');
   const reply = calls.find((c) => c.method === 'message.reply');
   assert.equal(reply?.args?.data?.msg_type, 'interactive');
-  assert.match(String(reply?.args?.data?.content), /\"content\":\"⏱\d+s · 📊 I10\(C2\) O3 T13\"/);
+  assert.match(String(reply?.args?.data?.content), /\"content\":\"a · ⏱\d+s · 📊 13\"/);
 });
 
 test('a file the agent creates in its per-turn scratch directory can be sent to the chat', async () => {

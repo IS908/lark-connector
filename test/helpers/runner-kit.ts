@@ -20,7 +20,7 @@ export function okRun(sessionId: string, text: string): AgentProcessResult {
   const events: AgentEvent[] = [
     { kind: 'session', sessionId },
     { kind: 'text', text },
-    { kind: 'usage', inputTokens: 10, cachedTokens: 2, outputTokens: 3 },
+    { kind: 'usage', inputTokens: 10, cachedTokens: 2, outputTokens: 3, contextTokens: 13 },
     { kind: 'result', ok: true, text },
   ];
   return processResult({ events });

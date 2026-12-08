@@ -91,6 +91,12 @@ function buildInvocation(req: AgentTurnRequest): AgentInvocation {
 function createEventParser(): AgentEventParser {
   const toolNames = new Map<string, string>();
   let sawResult = false;
+  let sessionModel: string | undefined;
+  /** The latest model call of the session itself: calls a sub-agent makes are another conversation. */
+  let lastCall: Record<string, unknown> | null = null;
+  // One model call: what went in (fresh, written to the cache, read from it) and what came out.
+  const callSize = (usage: Record<string, unknown>): number =>
+    (asNumber(usage.input_tokens) ?? 0) + (asNumber(usage.cache_creation_input_tokens) ?? 0) + (asNumber(usage.cache_read_input_tokens) ?? 0) + (asNumber(usage.output_tokens) ?? 0);
 
   const contentBlocks = (event: Record<string, unknown>): Record<string, unknown>[] => {
     const content = asObject(event.message)?.content;
@@ -106,11 +112,14 @@ function createEventParser(): AgentEventParser {
 
       if (type === 'system' && event.subtype === 'init') {
         const sessionId = asString(event.session_id);
-        return sessionId ? [{ kind: 'session', sessionId, model: asString(event.model) }] : [];
+        sessionModel = asString(event.model);
+        return sessionId ? [{ kind: 'session', sessionId, model: sessionModel }] : [];
       }
 
       if (type === 'assistant') {
         const out: AgentEvent[] = [];
+        const callUsage = asObject(asObject(event.message)?.usage);
+        if (callUsage && !event.parent_tool_use_id) lastCall = callUsage;
         for (const block of contentBlocks(event)) {
           if (block.type === 'text') {
             const text = asString(block.text);
@@ -143,7 +152,16 @@ function createEventParser(): AgentEventParser {
           const fresh = asNumber(usage.input_tokens) ?? 0;
           const created = asNumber(usage.cache_creation_input_tokens) ?? 0;
           const cached = asNumber(usage.cache_read_input_tokens) ?? 0;
-          out.push({ kind: 'usage', inputTokens: fresh + created + cached, cachedTokens: cached, outputTokens: asNumber(usage.output_tokens) });
+          // The result lists its last model call in full (`iterations`); the calls seen on the way only
+          // carry the output count they started with, so they are the second choice.
+          const iterations = Array.isArray(usage.iterations) ? usage.iterations.map(asObject).filter((i): i is Record<string, unknown> => i !== null) : [];
+          const last = iterations.at(-1) ?? lastCall;
+          const window = sessionModel ? asNumber(asObject(asObject(event.modelUsage)?.[sessionModel])?.contextWindow) : undefined;
+          out.push({
+            kind: 'usage', inputTokens: fresh + created + cached, cachedTokens: cached, outputTokens: asNumber(usage.output_tokens),
+            ...(last ? { contextTokens: callSize(last) } : {}),
+            ...(window ? { contextWindow: window } : {}),
+          });
         }
         if (event.is_error === true) {
           const errors = Array.isArray(event.errors) ? event.errors.filter((e): e is string => typeof e === 'string').join(' | ') : '';

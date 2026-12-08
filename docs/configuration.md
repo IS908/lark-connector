@@ -22,7 +22,7 @@
 | `LARK_AGENT_TIMEOUT_MS` | `600000` | 单轮 agent 运行的超时（毫秒）。 |
 | `LARK_MAX_CONCURRENT_TURNS` | `4` | 同时运行的 agent 进程总数上限。 |
 | `LARK_AGENT_MAX_CONCURRENT` | `2` | 每种 agent 同时运行的进程数上限。 |
-| `LARK_HANDOFF_TIMEOUT_MS` | `120000` | 交接总结的超时（毫秒），超时后退回直接切。 |
+| `LARK_HANDOFF_TIMEOUT_MS` | `120000` | 交接总结的超时（毫秒），超时后退回直接切。/compact 写摘要也用这个时限，超时则不压缩。 |
 | `LARK_AGENT_CWD` | <home>/workdir | 工作目录根：每个会话在它下面有自己的子目录。要用一个只给 connector 用的目录。 |
 | `LARK_AGENT_RULES_FILE` | ~/.claude/CLAUDE.md | 规则文件：内容在每个新会话开头注入给所有 agent。留空关闭。 |
 

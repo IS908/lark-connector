@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { codexAdapter } from '../src/infra/agents/codex.js';
 import { fixture, ofKind, replay, req } from './helpers/adapter.js';
@@ -90,4 +93,32 @@ test('classifyFailure', () => {
   assert.equal(c('Not logged in. Run codex login'), 'auth');
   assert.equal(c('429 Too Many Requests: rate limit reached'), 'rate-limit');
   assert.equal(c('segfault'), 'unknown');
+});
+
+function codexHome(sessionId: string, lines: string[], day = '2026/12/08'): string {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-home-'));
+  const dir = path.join(home, 'sessions', day);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `rollout-2026-12-08T13-17-49-${sessionId}.jsonl`), lines.join('\n') + '\n');
+  return home;
+}
+const tokenCount = (last: number, window: number | null): string => JSON.stringify({
+  timestamp: 't', type: 'event_msg',
+  payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 80_625, output_tokens: 80, total_tokens: 80_705 }, last_token_usage: { input_tokens: last - 8, cached_input_tokens: 26_752, output_tokens: 8, total_tokens: last }, model_context_window: window } },
+});
+
+test('the output only has the running total of the session: what the conversation holds is read from the session\'s own file', async () => {
+  const id = '019b0000-aaaa-7bbb-8ccc-000000000001';
+  const home = codexHome(id, ['{"type":"session_meta"}', tokenCount(26_825, 475_000), '{"type":"response_item","payload":{"type":"message"}}', tokenCount(26_973, 475_000), 'x'.repeat(5000), '{"type":"event_msg","payload":{"type":"agent_message"}}']);
+  assert.deepEqual(await codexAdapter.readContextUsage?.(id, req({ env: { CODEX_HOME: home } })), { contextTokens: 26_973, contextWindow: 475_000 }, 'the last call recorded, and the window recorded with it');
+  assert.deepEqual(await codexAdapter.readContextUsage?.(id, req({ env: { CODEX_HOME: codexHome(id, [tokenCount(900, null)], '2025/01/02') } })), { contextTokens: 900 }, 'a session begun on another day; no window recorded');
+});
+
+test('a session file that is missing, empty or not understood gives nothing rather than a wrong number', async () => {
+  const id = '019b0000-aaaa-7bbb-8ccc-000000000002';
+  const read = (home: string, sessionId = id) => codexAdapter.readContextUsage?.(sessionId, req({ env: { CODEX_HOME: home } }));
+  assert.equal(await read(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-empty-'))), null, 'no sessions directory');
+  assert.equal(await read(codexHome('019b0000-aaaa-7bbb-8ccc-00000000ffff', [tokenCount(5, 10)])), null, 'another session\'s file');
+  assert.equal(await read(codexHome(id, ['not json', '{"type":"event_msg","payload":{"type":"token_count","info":null}}'])), null);
+  assert.equal(await read(codexHome(id, [tokenCount(5, 10)]), '../../etc'), null, 'an id that is not an id is not looked for');
 });

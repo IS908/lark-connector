@@ -52,13 +52,13 @@ test('sessionThreadId: only real topic threads split a chat into separate sessio
   assert.equal(sessionThreadId({}), undefined);
 });
 
-test('a plain message is answered as a reply to it, with the time taken and the usage in the footer', async () => {
+test('a plain message is answered as a reply to it, with the agent and model, the time taken and the tokens used in the footer', async () => {
   const { sent, message } = await setup(echoAgent, { env: { LARK_AGENT_A_MODEL: 'model-x' } });
   const m = msg({ threadId: 'omt_t1' });
   await message(m);
   assert.equal(sent.length, 1);
   assert.deepEqual([sent[0].chat_id, sent[0].reply_to, sent[0].thread_id, sent[0].text], ['oc_1', m.messageId, 'omt_t1', 'reply from fake-a']);
-  assert.match(sent[0].runtimeFooter ?? '', /^⏱\d+s · 📊 I10\(C2\) O3 T13$/);
+  assert.match(sent[0].runtimeFooter ?? '', /^a:model-x · ⏱\d+s · 📊 13$/);
   assert.equal(sent[0].format, undefined, 'the reply sender decides: short answers go out as plain text, structured ones as cards');
   assert.equal(sent[0].routing, undefined);
 });
@@ -126,7 +126,8 @@ test('/agent, /model, /new during a running turn are refused', async () => {
   const gate = deferred();
   const { sent, kit, intercept, message } = await setup(async () => { await gate.promise; return okRun('sid', 'done'); });
   const running = message(msg());
-  await tick(20);
+  // Not a fixed pause: on a loaded machine the turn may take longer than that to start.
+  for (let i = 0; i < 400 && !kit.runner.isRunning('chat:oc_1'); i++) await tick(5);
   for (const text of ['/handoff b', '/model m', '/new']) await intercept(msg({ text }));
   assert.equal(sent.length, 3);
   assert.ok(sent.every((s) => /\/stop/.test(s.text)));
@@ -698,6 +699,7 @@ test('every finished turn leaves one log line with agent, model, outcome and dur
   assert.ok(line, logs.join('\n'));
   assert.match(line!, /agent=a/);
   assert.match(line!, /model=model-x/);
+  assert.match(line!, /in=10 cached=2 out=3 ctx=13 window=\? /, 'the footer shows what the conversation holds; what the turn used is here');
   assert.match(line!, /ok=true/);
   assert.match(line!, /new_session=true/);
   assert.match(line!, /ms=\d+/);
@@ -724,4 +726,40 @@ test('a chat reads its own attachment directory on every turn once it exists, ne
   assert.ok((first.allowedReadPaths ?? []).includes(own));
   assert.ok(!(first.allowedReadPaths ?? []).some((p) => p.includes('oc_other')));
   assert.deepEqual(handled[0].ownDirs, [path.join(kit.config.agentCwd, 'oc_1'), first.extraWritableDirs[0], own]);
+});
+
+test('/compact does not hold up the chat while the agent writes its summary: /stop still reaches it', async () => {
+  const summary = deferred<void>();
+  const { kit, sent, interceptNow, message, settled } = await setup((opts) => new Promise((resolve) => {
+    if (kit.calls.length === 1) { resolve(okRun('sid-a', 'reply from a')); return; }
+    opts.signal?.addEventListener('abort', () => resolve(processResult({ aborted: true, exitCode: null })));
+    summary.resolve();
+  }));
+  await message(msg({ text: 'the build is red' }));
+  assert.equal(await interceptNow(msg({ text: '/compact' })), true, 'taken care of at once, so the channel can deliver the next message');
+  await summary.promise;
+  assert.equal(await interceptNow(msg({ text: '/stop' })), true);
+  await settled();
+  assert.ok(sent.some((s) => /已取消压缩/.test(s.text)), sent.map((s) => s.text).join(' | '));
+  assert.equal((await kit.sessions.get('chat:oc_1'))?.sessionId, 'sid-a', 'the conversation stays as it was');
+});
+
+test('a message that arrives while /compact is summarising waits, and is then answered in the new session with the summary', async () => {
+  const gate = deferred<void>();
+  const { kit, interceptNow, message, settled } = await setup(async (opts) => {
+    if (/starts with nothing but a summary/i.test(String(opts.invocation.stdin ?? ''))) { await gate.promise; return okRun('sid-a', 'SUMMARY'); }
+    return okRun('sid-a2', 'reply');
+  });
+  await message(msg({ text: 'first' }));
+  assert.equal(await interceptNow(msg({ text: '/compact' })), true);
+  for (let i = 0; i < 400 && kit.calls.length < 2; i++) await tick(5);
+  const late = message(msg({ text: 'sent during the summary' }));
+  await tick(30);
+  assert.equal(kit.adapters.a.requests.length, 2, 'it was not given to the session that is being summed up');
+  gate.resolve();
+  await Promise.all([late, settled()]);
+  const answered = kit.adapters.a.requests[2];
+  assert.equal(answered.resumeSessionId, null, 'a new session');
+  assert.match(answered.prompt, /sent during the summary/);
+  assert.match(answered.prompt, /SUMMARY/);
 });

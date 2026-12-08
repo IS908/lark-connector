@@ -75,7 +75,7 @@ lark-connector 是一个独立常驻进程：收飞书消息，按会话选一�
 
 ### 新增一种 agent
 
-1. 新建 `src/infra/agents/<id>.ts`，实现 `AgentAdapter`。先用真实 CLI 摸清：非交互运行方式、事件流格式、续会话参数、权限参数、能否不加载用户全局配置、能否禁止读取指定路径。
+1. 新建 `src/infra/agents/<id>.ts`，实现 `AgentAdapter`。先用真实 CLI 摸清：非交互运行方式、事件流格式、续会话参数、权限参数、能否不加载用户全局配置、能否禁止读取指定路径。还有一轮结束时会话的上下文占用从哪里拿：输出里有就放进 `usage` 事件的 `contextTokens`（一轮用掉的 token 是每次模型调用的总和，不是它），输出里没有就实现 `readContextUsage`，都拿不到就不给，角标里不显示这一项。
 2. 在 `src/infra/agents/registry.ts` 的 `builtin()` 和 `src/infra/agents/ids.ts` 里登记。
 3. 录一份该 CLI 的事件流样本放进 `test/fixtures/<id>/`，照着已有的 `test/adapter-*.test.ts` 写适配测试。
 4. `npm run smoke -- <id>` 对真实 CLI 跑首轮加续会话。

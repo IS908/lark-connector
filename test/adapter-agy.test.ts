@@ -49,7 +49,7 @@ test('fixture turn1 → session, one text OK, usage, ok result', () => {
   const events = replay(agyAdapter, fixture('agy', 'turn1.jsonl'));
   assert.deepEqual(ofKind(events, 'session'), [{ kind: 'session', sessionId: '830c81b0-cbcc-4420-8ee2-79ee2239c3a2', model: undefined }]);
   assert.deepEqual(ofKind(events, 'text').map((e) => e.text), ['OK']);
-  assert.deepEqual(ofKind(events, 'usage'), [{ kind: 'usage', inputTokens: 15239, cachedTokens: 0, outputTokens: 38 }]);
+  assert.deepEqual(ofKind(events, 'usage'), [{ kind: 'usage', inputTokens: 15239, cachedTokens: 0, outputTokens: 38, contextTokens: 15239 + 38 }]);
   assert.deepEqual(ofKind(events, 'result'), [{ kind: 'result', ok: true, text: 'OK' }]);
 });
 
@@ -99,4 +99,10 @@ test('at full access no directory is added: the agent can reach everything anywa
   assert.equal(inv.args.includes('--add-dir'), false);
   const sandboxed = agyAdapter.buildInvocation(req({ sandbox: 'workspace-write', extraWritableDirs: ['/w'], extraReadableDirs: ['/r'] }));
   assert.deepEqual(sandboxed.args.filter((a, i) => sandboxed.args[i - 1] === '--add-dir'), ['/w', '/r']);
+});
+
+test('what the conversation holds is the last model call of the turn, not the sum over all its calls', () => {
+  const [usage] = ofKind(replay(agyAdapter, fixture('agy', 'turn2-resume-tool.jsonl')), 'usage');
+  assert.equal((usage.inputTokens ?? 0) + (usage.outputTokens ?? 0), 33154 + 13547 + 216, 'the CLI reports the running total of the conversation: this turn\'s two calls and the turn before it');
+  assert.equal(usage.contextTokens, 2319 + 13547 + 60);
 });

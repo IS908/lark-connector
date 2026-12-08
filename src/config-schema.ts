@@ -57,7 +57,7 @@ export const GLOBAL_CONFIG_ITEMS: readonly ConfigItem[] = [
   item({ env: 'LARK_AGENT_MAX_CONCURRENT', field: 'agentMaxConcurrent', kind: 'int', min: 1, group: 'Agents', default: 2,
     zh: '每种 agent 同时运行的进程数上限。', en: 'Maximum concurrent processes per agent.' }),
   item({ env: 'LARK_HANDOFF_TIMEOUT_MS', field: 'handoffTimeoutMs', kind: 'int', min: 1000, group: 'Agents', default: 120_000,
-    zh: '交接总结的超时（毫秒），超时后退回直接切。', en: 'Timeout for the handoff summary run.' }),
+    zh: '交接总结的超时（毫秒），超时后退回直接切。/compact 写摘要也用这个时限，超时则不压缩。', en: 'Timeout for the handoff summary run, and for the summary run of /compact.' }),
   item({ env: 'LARK_AGENT_CWD', field: 'agentCwd', kind: 'string', group: 'Agents',
     default: (ctx: ConfigContext) => path.join(ctx.home, 'workdir'), defaultDisplay: '<home>/workdir',
     zh: '工作目录根：每个会话在它下面有自己的子目录。要用一个只给 connector 用的目录。',

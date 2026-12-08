@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { CommandHandler, HANDOFF_PROMPT, type AccessControl } from '../src/app/command-handler.js';
+import { COMPACT_PROMPT, CommandHandler, HANDOFF_PROMPT, type AccessControl } from '../src/app/command-handler.js';
 import { parseCommand } from '../src/domain/commands.js';
 import { deferred, failedRun, makeKit, okRun, processResult, tick, turn, type Kit, type SpawnFn } from './helpers/runner-kit.js';
 
@@ -45,6 +45,9 @@ test('parseCommand', () => {
   assert.deepEqual(parseCommand('/model reset'), { kind: 'model-reset' });
   assert.deepEqual(parseCommand('/model my model "x"; $(id)'), { kind: 'model-set', name: 'my model "x"; $(id)' });
   assert.deepEqual(parseCommand('/new'), { kind: 'new' });
+  assert.deepEqual(parseCommand('/compact'), { kind: 'compact' });
+  assert.deepEqual(parseCommand('@_user_1 /Compact '), { kind: 'compact' });
+  assert.equal(parseCommand('/compact the report'), null, 'with more behind it, it is a sentence for the agent');
   assert.deepEqual(parseCommand('/stop'), { kind: 'stop' });
   assert.deepEqual(parseCommand('/help'), { kind: 'help' });
   assert.deepEqual(parseCommand('/access add user ou_1'), { kind: 'access', args: ['add', 'user', 'ou_1'] });
@@ -171,7 +174,7 @@ test('commands are refused while a turn is running, except /stop', async () => {
   }));
   const running = kit.runner.runChatTurn(turn());
   await tick(15);
-  for (const text of ['/handoff b', '/switch b', '/model x', '/model reset', '/new']) {
+  for (const text of ['/handoff b', '/switch b', '/model x', '/model reset', '/new', '/compact']) {
     assert.match((await run(text)).reply, /\/stop/, text);
   }
   assert.equal((await session(kit))?.agent ?? null, null);
@@ -362,4 +365,97 @@ test('details of naming the agent: either width of colon, any case, and never an
   assert.deepEqual(parseCommand('/b /etc/hosts 里有什么', ids), { kind: 'agent-switch', agentId: 'b', fresh: false, message: '/etc/hosts 里有什么' });
   // Paths and file names that begin like an agent are ordinary text.
   for (const text of ['/alpha/src/x.ts', '/alpha.md', '/b帮我看']) assert.equal(parseCommand(text, ids), null, text);
+});
+
+test('/compact: the agent sums up its own session, which is then replaced by a new one of the same agent that starts from the summary', async () => {
+  let n = 0;
+  const { kit, run } = await setup(async () => (++n === 1 ? okRun('sid-a', 'chat reply') : okRun('sid-a', 'we discussed X and decided Y')), { LARK_AGENT_A_MODEL: 'model-x' });
+  await kit.runner.runChatTurn(turn());
+  const { reply } = await run('/compact');
+  const summaryRequest = kit.adapters.a.requests[1];
+  assert.deepEqual([summaryRequest.resumeSessionId, summaryRequest.sandbox, summaryRequest.prompt, summaryRequest.model], ['sid-a', 'read-only', COMPACT_PROMPT, 'model-x']);
+  assert.equal(kit.calls[1].timeoutMs, 120000);
+  const rec = await session(kit);
+  assert.deepEqual([rec?.agent ?? null, rec?.sessionId, rec?.sessionAgent], [null, null, null], 'the same agent, no session yet');
+  assert.deepEqual([rec?.pendingHandoff?.summary, rec?.pendingHandoff?.compacted], ['we discussed X and decided Y', true]);
+  assert.match(reply, /已压缩/);
+  assert.match(reply, /Fake a/);
+
+  let handoff: unknown;
+  const next = await kit.runner.runChatTurn(turn('oc_1', { buildPrompt: (ctx) => { handoff = ctx.handoff; return 'p'; } }));
+  assert.deepEqual([next.agentId, next.newSession, kit.adapters.a.requests[2].resumeSessionId], ['a', true, null]);
+  assert.deepEqual(handoff, { from: 'Fake a', summary: 'we discussed X and decided Y', compacted: true }, 'the next turn is told it continues a compacted conversation');
+  assert.equal((await session(kit))?.pendingHandoff, undefined, 'used once');
+});
+
+test('/compact that gets no summary leaves the conversation exactly as it was', async () => {
+  for (const second of [() => failedRun('boom'), () => processResult({ timedOut: true, exitCode: null }), () => okRun('sid-a', '   ')]) {
+    let n = 0;
+    const { kit, run } = await setup(async () => (++n === 1 ? okRun('sid-a', 'x') : second()));
+    await kit.runner.runChatTurn(turn());
+    const { reply } = await run('/compact');
+    const rec = await session(kit);
+    assert.deepEqual([rec?.sessionId, rec?.sessionAgent, rec?.pendingHandoff], ['sid-a', 'a', undefined]);
+    assert.match(reply, /压缩失败/);
+    assert.match(reply, /保持不变/);
+  }
+});
+
+test('/compact with no session to sum up does nothing and says so', async () => {
+  const { kit, run } = await setup(async () => okRun('sid-a', 'x'));
+  assert.match((await run('/compact')).reply, /没有可以压缩的/);
+  assert.equal(kit.calls.length, 0);
+  assert.equal(await session(kit), null);
+});
+
+test('/compact: the user is told at once, the session is busy meanwhile, and /stop cancels it', async () => {
+  let n = 0;
+  const { kit, handler } = await setup((opts) => new Promise((resolve) => {
+    if (++n === 1) { resolve(okRun('sid-a', 'x')); return; }
+    opts.signal?.addEventListener('abort', () => resolve(processResult({ aborted: true, exitCode: null })));
+  }));
+  await kit.runner.runChatTurn(turn());
+  const notes: string[] = [];
+  const ctx = { chatId: 'oc_1', senderId: 'ou_user', chatType: 'p2p', notify: async (text: string) => { notes.push(text); } };
+  const compacting = handler.handle(parseCommand('/compact')!, ctx);
+  for (let i = 0; i < 400 && notes.length === 0; i++) await tick(5);
+  assert.match(notes[0], /总结/);
+  assert.match(notes[0], /\/stop/);
+  assert.equal(kit.runner.isRunning('chat:oc_1'), true);
+  assert.match((await handler.handle(parseCommand('/compact')!, ctx)).reply, /\/stop/, 'a second one is refused while the first is summarising');
+  assert.match((await handler.handle(parseCommand('/stop')!, ctx)).reply, /已终止/);
+  assert.match((await compacting).reply, /已取消压缩/);
+  const rec = await session(kit);
+  assert.deepEqual([rec?.sessionId, rec?.pendingHandoff], ['sid-a', undefined]);
+});
+
+test('/compact in a group never asks the agent session, which may hold one member\'s private lines: the summary is written from what was said in the chat', async () => {
+  const { kit } = await setup(async () => okRun('sid-a', 'x'));
+  const flushes: unknown[] = [];
+  const memory = (buffered: boolean, outcome: { status: 'flushed' | 'failed'; summary?: string }) => ({
+    hasBuffered: () => buffered,
+    flush: async (_chat: string, opts: unknown) => { flushes.push(opts); return outcome; },
+    resetInjection: () => {}, listOwnMemory: async () => [], forget: async () => ({ removed: false, ruleAdded: false }),
+  });
+  const handlerWith = (m?: ReturnType<typeof memory>) => new CommandHandler({
+    runner: kit.runner, registry: kit.registry, sessions: kit.sessions, chatDefaults: kit.chatDefaults, config: kit.config, access: fakeAccess(), ...(m ? { memory: m } : {}),
+  });
+  const compact = (h: CommandHandler, chatId: string) => h.handle(parseCommand('/compact')!, { chatId, senderId: 'ou_user', chatType: 'group' });
+
+  await kit.runner.runChatTurn(turn('oc_g1'));
+  const calls = kit.calls.length;
+  assert.match((await compact(handlerWith(memory(true, { status: 'flushed', summary: 'The group agreed on plan B.' })), 'oc_g1')).reply, /已压缩/);
+  assert.equal(kit.calls.length, calls, 'no run in the old session');
+  assert.deepEqual(flushes, [{ threadId: undefined, reason: 'new_session', forHandoff: true, mainOnly: true, sessionKey: 'chat:oc_g1', timeoutMs: 120000 }],
+    'this conversation only, as a turn of its session (so /stop reaches it), with the time limit of a handoff');
+  const rec = await kit.sessions.get('chat:oc_g1');
+  assert.deepEqual([rec?.sessionId, rec?.pendingHandoff?.summary, rec?.pendingHandoff?.compacted], [null, 'The group agreed on plan B.', true]);
+
+  await kit.runner.runChatTurn(turn('oc_g2'));
+  for (const h of [handlerWith(), handlerWith(memory(false, { status: 'flushed' })), handlerWith(memory(true, { status: 'failed' }))]) {
+    const { reply } = await compact(h, 'oc_g2');
+    assert.match(reply, /没有压缩|压缩失败/);
+    assert.equal((await kit.sessions.get('chat:oc_g2'))?.sessionId, 'sid-a', 'unchanged');
+  }
+  assert.equal(kit.calls.length, calls + 1);
 });

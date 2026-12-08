@@ -39,6 +39,8 @@ function buildInvocation(req: AgentTurnRequest): AgentInvocation {
 function createEventParser(): AgentEventParser {
   const stepText = new Map<number, string>();
   let sawResult = false;
+  /** The usage of the latest model call: the result only has the sum over all of them. */
+  let lastCall: Record<string, unknown> | null = null;
 
   return {
     push(line: string): AgentEvent[] {
@@ -54,6 +56,8 @@ function createEventParser(): AgentEventParser {
       if (kind === 'step_update') {
         const step = asObject(event.step_update);
         if (!step) return [];
+        const stepUsage = asObject(step.usage);
+        if (stepUsage) lastCall = stepUsage;
         const index = asNumber(step.step_index) ?? -1;
         const state = asString(step.state);
         const stepType = asString(step.step_type);
@@ -87,7 +91,14 @@ function createEventParser(): AgentEventParser {
         const usage = asObject(result.usage);
         if (usage) {
           const cached = asNumber(usage.cache_read_tokens) ?? 0;
-          out.push({ kind: 'usage', inputTokens: (asNumber(usage.input_tokens) ?? 0) + cached, cachedTokens: cached, outputTokens: asNumber(usage.output_tokens) });
+          // `input_tokens` leaves out what was read from the cache, here and in each step.
+          const context = lastCall
+            ? (asNumber(lastCall.input_tokens) ?? 0) + (asNumber(lastCall.cache_read_tokens) ?? 0) + (asNumber(lastCall.output_tokens) ?? 0)
+            : undefined;
+          out.push({
+            kind: 'usage', inputTokens: (asNumber(usage.input_tokens) ?? 0) + cached, cachedTokens: cached, outputTokens: asNumber(usage.output_tokens),
+            ...(context === undefined ? {} : { contextTokens: context }),
+          });
         }
         out.push({ kind: 'result', ok: true, text: (asString(result.response) ?? '').trimEnd() });
         return out;

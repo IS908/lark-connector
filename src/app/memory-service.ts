@@ -22,6 +22,13 @@ export interface FlushOutcome {
   messageCount?: number;
   /** Why a flush failed. */
   reason?: string;
+  /** The flush failed because its summary run was stopped. */
+  aborted?: boolean;
+}
+
+/** A summary run that did not produce a summary; `aborted` when it was stopped on purpose. */
+class SummaryRunError extends Error {
+  constructor(message: string, readonly aborted: boolean) { super(message); }
 }
 
 type MemoryConfig = Pick<AppConfig, 'memoryEnabled' | 'memoryAgent' | 'agentCwd' | 'memoryDedupWindowMs' | 'privacyRulesPath' | 'memoriesDir'
@@ -65,6 +72,8 @@ export class MemoryService {
   private readonly deduper: MemoryContextDeduper;
   /** Chats whose flush in progress writes a summary for another agent to start from. */
   private readonly handoffFlushes = new Set<string>();
+  /** For the flush in progress, per chat: the session its summary run counts as a turn of, and its time limit. */
+  private readonly runLimits = new Map<string, { sessionKey?: string; timeoutMs?: number }>();
   /** Summary supplied by the caller for the flush in progress, per chat. */
   private readonly overrides = new Map<string, string>();
   /** Last known type of each chat ('p2p' or 'group'), for profile distillation. */
@@ -92,7 +101,7 @@ export class MemoryService {
     if (!this.enabled) return;
     this.buffer.setFlushHandler(async ({ chatId, threadId, messages }) => {
       const override = this.overrides.get(chatId);
-      const raw = override ?? await this.summarise(chatId, threadId, messages, !this.handoffFlushes.has(chatId));
+      const raw = override ?? await this.summarise(chatId, threadId, messages, !this.handoffFlushes.has(chatId), this.runLimits.get(chatId));
       const { content, blockedClasses } = filterCredentialMaterial(raw);
       if (!content.trim()) {
         // Nothing safe to keep. Dropping the turns is better than retrying the same summary forever.
@@ -169,10 +178,14 @@ export class MemoryService {
     threadId?: string; reason: ConversationFlushReason; summaryOverride?: string; mainOnly?: boolean;
     /** The summary is what another agent will start from: write it on the default model, not the summary model. */
     forHandoff?: boolean;
+    /** The summary run counts as a turn of this session, so /stop reaches it; and may take at most this long. */
+    sessionKey?: string;
+    timeoutMs?: number;
   }): Promise<FlushOutcome> {
     if (!this.enabled) return { status: 'empty' };
     if (opts.summaryOverride !== undefined) this.overrides.set(chatId, opts.summaryOverride);
     if (opts.forHandoff) this.handoffFlushes.add(chatId);
+    if (opts.sessionKey || opts.timeoutMs) this.runLimits.set(chatId, { ...(opts.sessionKey ? { sessionKey: opts.sessionKey } : {}), ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}) });
     try {
       const result = await this.buffer.flushNow(chatId, {
         ...(opts.threadId ? { threadId: opts.threadId } : {}), ...(opts.mainOnly ? { mainOnly: true } : {}), reason: opts.reason,
@@ -182,10 +195,11 @@ export class MemoryService {
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       this.log(`[memory] flush failed (${opts.reason}): ${reason}`);
-      return { status: 'failed', reason };
+      return { status: 'failed', reason, ...(err instanceof SummaryRunError && err.aborted ? { aborted: true } : {}) };
     } finally {
       this.overrides.delete(chatId);
       this.handoffFlushes.delete(chatId);
+      this.runLimits.delete(chatId);
     }
   }
 
@@ -360,7 +374,7 @@ export class MemoryService {
    * (a name the CLI no longer knows, say) must not stop memory from working, so that run is repeated
    * once on the agent's default model.
    */
-  private async runMemoryPrompt(prompt: string, useSummaryModel = true): Promise<TurnOutcome> {
+  private async runMemoryPrompt(prompt: string, useSummaryModel = true, limits: { sessionKey?: string; timeoutMs?: number } = {}): Promise<TurnOutcome> {
     const agentId = this.config.memoryAgent;
     const tiers = this.registry.get(agentId)?.capabilities.sandboxLevels ?? [];
     const run = (model: string | null): Promise<TurnOutcome> => this.runner.runOnce({
@@ -369,6 +383,7 @@ export class MemoryService {
       model,
       sandbox: tiers.includes('read-only') ? 'read-only' : this.registry.effectiveSandbox(agentId),
       cwd: path.join(this.config.agentCwd, MEMORY_WORKDIR),
+      ...limits,
     });
     const summaryModel = useSummaryModel ? this.registry.summaryModel(agentId) : null;
     const outcome = await run(summaryModel);
@@ -381,9 +396,12 @@ export class MemoryService {
     return run(null);
   }
 
-  private async summarise(chatId: string, threadId: string | undefined, messages: Parameters<typeof buildFlushPrompt>[1], useSummaryModel: boolean): Promise<string> {
-    const outcome = await this.runMemoryPrompt(buildFlushPrompt(chatId, messages, threadId), useSummaryModel);
-    if (!outcome.ok) throw new Error(`${outcome.agentDisplayName}: ${outcome.failure ?? 'failed'}${outcome.errorSummary ? ` (${outcome.errorSummary})` : ''}`);
+  private async summarise(
+    chatId: string, threadId: string | undefined, messages: Parameters<typeof buildFlushPrompt>[1], useSummaryModel: boolean,
+    limits: { sessionKey?: string; timeoutMs?: number } = {},
+  ): Promise<string> {
+    const outcome = await this.runMemoryPrompt(buildFlushPrompt(chatId, messages, threadId), useSummaryModel, limits);
+    if (!outcome.ok) throw new SummaryRunError(`${outcome.agentDisplayName}: ${outcome.failure ?? 'failed'}${outcome.errorSummary ? ` (${outcome.errorSummary})` : ''}`, outcome.failure === 'aborted');
     return outcome.text;
   }
 }

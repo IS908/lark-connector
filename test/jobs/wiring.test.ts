@@ -56,7 +56,7 @@ test('an agent creates a job for the sender; the connector confirms it; when it 
   const report = sent.find((s) => s.content.includes('Nothing changed overnight.'));
   assert.ok(report, 'report delivered');
   assert.deepEqual([report.method, report.chatId], ['create', 'oc_jobs_dm']);
-  assert.match(report.content, new RegExp(`Source task: Morning digest · ${job.meta.id}`));
+  assert.match(report.content, new RegExp(`"a · Morning digest · ${job.meta.id} · 📊 13"`));
   assert.match(a.requests[1].prompt, /Summarise what changed\./);
   assert.equal(a.requests[1].resumeSessionId, null, 'the job did not continue the chat session');
   assert.equal((await readJob(job.meta.id))?.runtime.delivery_status, 'sent');

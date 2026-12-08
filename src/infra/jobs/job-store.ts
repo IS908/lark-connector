@@ -30,6 +30,8 @@ export function createInitialJobRuntime(nextRunAt: string): JobRuntime {
     delivery_status: null,
     report: null,
     report_type: null,
+    report_ran_by: null,
+    report_context: null,
     delivery_error: null,
     diagnostics: null,
   };
@@ -352,6 +354,8 @@ export function backfillJob(job: Job): Job {
     delivery_status: job.runtime.delivery_status ?? null,
     report: job.runtime.report ?? null,
     report_type: job.runtime.report_type ?? null,
+    report_ran_by: job.runtime.report_ran_by ?? null,
+    report_context: job.runtime.report_context ?? null,
     delivery_error: job.runtime.delivery_error ?? null,
     diagnostics: job.runtime.diagnostics ?? null,
   };

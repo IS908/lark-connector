@@ -45,6 +45,10 @@ export interface JobRuntime {
   report?: string | null;
   /** Latest report category, e.g. job_result or error_report. */
   report_type?: string | null;
+  /** Who ran the latest report, as `agent:model` with the model the agent itself named. */
+  report_ran_by?: string | null;
+  /** What the conversation of the run behind the latest report holds, as shown in the report's footer. */
+  report_context?: string | null;
   /** Latest delivery error, kept separate from execution last_error. */
   delivery_error?: string | null;
   /** Latest structured cronjob execution diagnostics. */
