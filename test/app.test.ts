@@ -82,6 +82,34 @@ test('a group message that does not @mention the bot is ignored; one that does i
   await until(() => texts().length === 1, 'group reply');
 });
 
+test('in a group where the bot hears everything, a message it leaves unanswered gets no reaction; one it works on gets one', async () => {
+  // Set after each app is made: making one reads the lists from disk.
+  const listenIn = (): void => accessControlStore.replaceForTest({ group_no_mention_chat_ids: ['oc_listening'] });
+  try {
+    const silent = await makeApp(async () => okRun('sid', '[LARK_NO_REPLY]'));
+    listenIn();
+    // A question, so that the channel passes it on at all; plain chatter between people never reaches the agent.
+    await silent.app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_listening', chatType: 'group', content: 'why did the build fail?' } as any));
+    let ran = false;
+    await until(() => { void silent.app.sessions.get('chat:oc_listening').then((record) => { ran = ran || Boolean(record?.sessionId); }); return ran; }, 'the agent ran');
+    await tick(30);
+    assert.deepEqual(silent.calls.map((c) => c.method), [], 'nothing put on the message, so nothing taken off it');
+
+    const working = await makeApp(async (opts) => {
+      opts.onEvent?.({ kind: 'tool', phase: 'start', name: 'shell' });
+      await tick(30);
+      return okRun('sid', 'here is what I found');
+    });
+    listenIn();
+    await working.app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_listening', chatType: 'group', content: 'can someone check why the build failed?' } as any));
+    await until(() => working.texts().some((t) => t.includes('here is what I found')), 'the answer');
+    assert.equal(working.calls.filter((c) => c.method === 'reaction.create').length, 1);
+    assert.ok(working.calls.findIndex((c) => c.method === 'reaction.create') < working.calls.findIndex((c) => c.method.startsWith('message.')), 'before the answer, while the agent is at work');
+  } finally {
+    accessControlStore.replaceForTest({});
+  }
+});
+
 test('/agent switches the chat to another agent; the next message is answered by it', async () => {
   const { app, texts } = await makeApp(replyAgent);
   await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_switch', content: '/switch b' }));

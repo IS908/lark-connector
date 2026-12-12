@@ -35,7 +35,7 @@ import {
 } from './reaction-router.js';
 import { DisplayNameResolver, generateUserAlias } from './display-name-resolver.js';
 import { readDocComment, sendDocCommentReply, type DocCommentDestination } from './doc-comment.js';
-import { prepareInboundTurn } from './inbound-turn-pipeline.js';
+import { acknowledgeInboundMessage, prepareInboundTurn } from './inbound-turn-pipeline.js';
 import type {
   CardActionHandler,
   ControlMessageHandler,
@@ -246,6 +246,11 @@ export class LarkChannel {
 
   isIdle(): boolean {
     return this.queue.isIdle();
+  }
+
+  /** Puts the "working on it" reaction on a message that did not get one when it arrived. */
+  acknowledge(message: LarkMessage): void {
+    acknowledgeInboundMessage(message, this.inboundTurnDeps());
   }
 
   async handleSdkMessageEvent(

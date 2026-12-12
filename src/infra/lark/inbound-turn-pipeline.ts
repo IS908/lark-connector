@@ -49,7 +49,10 @@ export async function prepareInboundTurn(
   });
   deps.ackReactions.recordInbound(message.messageId);
 
-  addAckReaction(message, deps);
+  // Changed for lark-connector: a group message that did not mention the bot may well get no answer.
+  // A reaction put on it now would be taken off again a moment later, in front of everybody. It is
+  // acknowledged later, if the agent gets to work on it: see `acknowledgeInboundMessage`.
+  if (!message.unmentionedGroupTrigger) addAckReaction(message, deps);
 
   await addSdkImageDownloads(message, source.resources ?? [], source.sdkChannel);
   await addSdkFileDownloads(message, source.resources ?? [], source.sdkChannel);
@@ -62,6 +65,19 @@ export async function prepareInboundTurn(
   if (message.chatType === 'p2p' || message.chatType === 'group') {
     deps.chatTypeCache.set(message.chatId, message.chatType);
   }
+}
+
+/**
+ * Acknowledges a message that was not acknowledged when it arrived. The reaction is tracked like one
+ * added on arrival, so the reply, or the decision not to reply, takes it off again.
+ */
+export function acknowledgeInboundMessage(
+  message: LarkMessage,
+  deps: Pick<PrepareInboundTurnDeps, 'ackReactions' | 'larkTransport'>,
+): void {
+  // The tracker only keeps reactions of messages it has seen recently; this one may have come in a while ago.
+  deps.ackReactions.recordInbound(message.messageId);
+  addAckReaction(message, deps);
 }
 
 function addAckReaction(

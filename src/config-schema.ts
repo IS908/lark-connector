@@ -82,7 +82,7 @@ export const GLOBAL_CONFIG_ITEMS: readonly ConfigItem[] = [
 
   // Keys below keep the names and defaults of codex-lark-plugin v2.22.0 because the ported channel code reads them.
   item({ env: 'LARK_ACK_EMOJI', field: 'ackEmoji', kind: 'string', group: 'Messaging', default: 'MeMeMe', emptyAllowed: true,
-    zh: '群里收到消息时加的确认表情。留空关闭。', en: 'Acknowledgement reaction added on receive in groups. Empty disables it.' }),
+    zh: '群里收到消息时加的确认表情，答复发出后撤掉。没有 @ 机器人的群消息（群在免 @ 名单里时）不在收到时加，等 agent 开始调用工具才加。留空关闭。', en: 'Acknowledgement reaction added on receive in groups and removed once the reply is out. A group message that did not mention the bot gets it only when the agent starts a tool call. Empty disables it.' }),
   item({ env: 'LARK_DOC_COMMENT_ACK_EMOJI', field: 'docCommentAckEmoji', kind: 'string', group: 'Messaging', default: 'THUMBSUP', emptyAllowed: true,
     zh: '文档评论里 @ 机器人后，加在那条评论上的确认表情。留空关闭。', en: 'Acknowledgement reaction added to a document comment that mentions the bot. Empty disables it.' }),
   item({ env: 'LARK_TEXT_CHUNK_LIMIT', field: 'textChunkLimit', kind: 'int', min: 1, group: 'Messaging', default: 4_000,

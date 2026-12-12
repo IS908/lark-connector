@@ -22,6 +22,8 @@ async function setup(spawn: SpawnFn, opts: { env?: Record<string, string>; agent
   const kit = await makeKit({ spawn, agents: opts.agents ?? { a: {}, b: {}, c: {} }, env: { LARK_AGENT_RULES_FILE: '', LARK_OWNER_OPEN_ID: 'ou_owner', ...opts.env } });
   const sent: ReplyRequest[] = [];
   const revoked: string[] = [];
+  /** Messages the handler asked to have acknowledged after the fact. */
+  const acknowledged: string[] = [];
   /** Everything that reached the chat, in order: new messages and rewrites of earlier ones. */
   const timeline: string[] = [];
   const access = { snapshot: () => ({ allowed_user_ids: [], allowed_chat_ids: [], group_no_mention_chat_ids: [] }), mutate: async () => ({ changed: false, snapshot: access.snapshot() }) };
@@ -35,6 +37,7 @@ async function setup(spawn: SpawnFn, opts: { env?: Record<string, string>; agent
     },
     ...(opts.noEdit ? {} : { editMessage: async (messageId: string, text: string) => { timeline.push(`edit ${messageId}: ${text}`); if (opts.hangEdit) await new Promise(() => {}); } }),
     revokeAck: (messageId) => { revoked.push(messageId); },
+    acknowledge: (m) => { acknowledged.push(m.messageId); },
     ...(opts.progressCard ? { progressCard: opts.progressCard } : {}),
   });
   // As the channel does it: a command that carries a message sends the message on itself once it has acted.
@@ -44,7 +47,7 @@ async function setup(spawn: SpawnFn, opts: { env?: Record<string, string>; agent
     await handlers.settled();
     return consumed;
   };
-  return { kit, sent, revoked, timeline, ...handlers, intercept, interceptNow: handlers.intercept };
+  return { kit, sent, revoked, acknowledged, timeline, ...handlers, intercept, interceptNow: handlers.intercept };
 }
 /** Fake process: answers with the adapter's own marker so cross-talk would show. */
 const echoAgent: SpawnFn = async (opts) => okRun(`sid-${opts.invocation.command}`, `reply from ${opts.invocation.command}`);
@@ -891,4 +894,39 @@ test('a reaction turn puts up no progress card either', async () => {
   const { message } = await setup(async (opts) => { opts.onEvent?.(step('shell')); await tick(5); return okRun('sid', 'ok'); }, { env: fastProgress, progressCard: card.stub });
   await message(msg({ messageType: 'reaction', text: '[Reaction Event]', reaction: { emojiType: 'THUMBSUP', operatorId: 'ou_user', targetMessageId: 'om_bot', source: 'sdk' } }));
   assert.equal(card.opened.length, 0);
+});
+
+test('a group message that did not mention the bot is acknowledged only once the agent gets to work on it', async () => {
+  const unmentioned = (): LarkMessage => msg({ chatType: 'group', chatId: 'oc_group', unmentionedGroupTrigger: true });
+
+  const silent = await setup(async () => okRun('sid', '[LARK_NO_REPLY]'));
+  await silent.message(unmentioned());
+  assert.deepEqual(silent.acknowledged, [], 'no reply, no work: nothing to put on the message and take off again');
+  assert.equal(silent.sent.length, 0);
+
+  const direct = await setup(async () => okRun('sid', 'a quick answer'));
+  await direct.message(unmentioned());
+  assert.deepEqual(direct.acknowledged, [], 'an answer without any work arrives before an acknowledgement would mean anything');
+  assert.deepEqual(direct.sent.map((s) => s.text), ['a quick answer']);
+
+  const working = await setup(async (opts) => {
+    opts.onEvent?.({ kind: 'text', text: 'let me look' });
+    opts.onEvent?.(step('shell'));
+    opts.onEvent?.({ kind: 'tool', phase: 'end', name: 'shell' });
+    opts.onEvent?.(step('read'));
+    await tick(5);
+    return okRun('sid', 'here is what I found');
+  });
+  const m = unmentioned();
+  await working.message(m);
+  assert.deepEqual(working.acknowledged, [m.messageId], 'once, at the first tool call');
+});
+
+test('messages that were acknowledged on arrival are not acknowledged again', async () => {
+  const run: SpawnFn = async (opts) => { opts.onEvent?.(step('shell')); await tick(5); return okRun('sid', 'done'); };
+  for (const m of [msg({ chatType: 'p2p' }), msg({ chatType: 'group', chatId: 'oc_group' })]) {
+    const { acknowledged, message } = await setup(run);
+    await message(m);
+    assert.deepEqual(acknowledged, []);
+  }
 });

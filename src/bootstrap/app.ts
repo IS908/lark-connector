@@ -178,6 +178,7 @@ export async function createApp(opts: AppOptions): Promise<App> {
     editMessage: (messageId, text) => channel.getLarkTransport().editMessage({ messageId, text }),
     ...(progressCards ? { progressCard: { open: (target, view) => progressCards.open(target, view), update: (id, view) => progressCards.update(id, view) } } : {}),
     revokeAck: (messageId) => revokeAckReactionWithTransport(channel.getLarkTransport(), channel.getAckReactions(), messageId, 'no-reply'),
+    acknowledge: (message) => channel.acknowledge(message),
     ...(memory ? { memory: memory.service } : {}),
     actionHandlers: [sendMessageHandler({
       sendReply,

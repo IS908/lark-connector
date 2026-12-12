@@ -41,6 +41,11 @@ export interface InboundDeps {
   };
   /** Removes the "working on it" reaction from a message that will get no reply. */
   revokeAck: (messageId: string) => void;
+  /**
+   * Puts the "working on it" reaction on a message that did not get one when it arrived: a group
+   * message that did not mention the bot, once it turns out the agent is working on it.
+   */
+  acknowledge?: (message: LarkMessage) => void;
   actionHandlers: ActionHandler[];
   log?: (line: string) => void;
 }
@@ -284,6 +289,7 @@ export function createInboundHandlers(deps: InboundDeps): {
         const inboxDirs = await chatInboxDirs(message.chatId);
         progress.start();
         let turnAgent: string | null = null;
+        let lateAck = message.unmentionedGroupTrigger === true;
         const outcome = await deps.runner.runChatTurn({
           chatId: message.chatId,
           threadId: sessionThreadId(message),
@@ -310,6 +316,13 @@ export function createInboundHandlers(deps: InboundDeps): {
           env: actionChannel.env,
           scratchDir: actionChannel.dir,
           onEvent: (event) => {
+            // A message nobody addressed to the bot was not acknowledged on arrival. The first tool call
+            // is the first sign that it will be answered: an agent that stays silent, or answers at once,
+            // never makes one.
+            if (lateAck && event.kind === 'tool' && event.phase === 'start') {
+              lateAck = false;
+              deps.acknowledge?.(message);
+            }
             // The agent names the model it really runs on, which also tells what "default" was.
             if (event.kind === 'session' && event.model && turnAgent) progress.setLabel(agentLabel(turnAgent, event.model));
             progress.onEvent(event);

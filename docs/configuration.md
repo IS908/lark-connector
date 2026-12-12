@@ -35,7 +35,7 @@
 | `LARK_PROGRESS_MIN_INTERVAL_MS` | `15000` | 进度退回文本消息时，头两次写入的间隔（毫秒）。之后每次间隔比上一次长三成。进度卡片固定为有新步骤时最快 3 秒刷新一次。 |
 | `LARK_PROGRESS_CARD` | `true` | 进度用卡片展示：一行状态，步骤收在可展开的面板里。需要应用有 cardkit:card:write 权限；建不了卡片时自动退回文本消息。设 false 一直用文本消息。 |
 | `LARK_PROGRESS_STEP_DETAIL` | `auto` | 进度卡片的步骤显示到什么程度。names：只显示工具名；commands：执行命令的步骤另外显示用了哪些程序（如 git status、npm test），参数全部不显示；detail：显示命令、路径、搜索词等摘要，显示前去掉识别得出的凭据（识别靠写法，不保证干净）。auto：单聊用 detail，群聊用 commands。 可选值：`auto`、`names`、`commands`、`detail`。 |
-| `LARK_ACK_EMOJI` | `MeMeMe` | 群里收到消息时加的确认表情。留空关闭。 |
+| `LARK_ACK_EMOJI` | `MeMeMe` | 群里收到消息时加的确认表情，答复发出后撤掉。没有 @ 机器人的群消息（群在免 @ 名单里时）不在收到时加，等 agent 开始调用工具才加。留空关闭。 |
 | `LARK_DOC_COMMENT_ACK_EMOJI` | `THUMBSUP` | 文档评论里 @ 机器人后，加在那条评论上的确认表情。留空关闭。 |
 | `LARK_TEXT_CHUNK_LIMIT` | `4000` | 单条文本消息的最大字符数，超出自动分段。 |
 
