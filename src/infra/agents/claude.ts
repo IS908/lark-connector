@@ -3,7 +3,7 @@ import type {
   AgentAdapter, AgentEvent, AgentEventParser, AgentExit, AgentFailureKind, AgentInvocation, AgentTurnRequest, SandboxLevel,
 } from '../../ports/agent.js';
 import { asNumber, asObject, asString, clip, failureText, haystack, parseJsonObject, probeCli } from './cli-support.js';
-import { toolDetail } from './tool-detail.js';
+import { detailFields } from './tool-detail.js';
 
 const DEFAULT_COMMAND = 'claude';
 
@@ -129,8 +129,7 @@ function createEventParser(): AgentEventParser {
             const name = asString(block.name) ?? 'tool';
             const id = asString(block.id);
             if (id) toolNames.set(id, name);
-            const detail = toolDetail(block.input);
-            out.push({ kind: 'tool', phase: 'start', name, summary: clip(JSON.stringify(block.input ?? {})), ...(detail ? { detail } : {}) });
+            out.push({ kind: 'tool', phase: 'start', name, summary: clip(JSON.stringify(block.input ?? {})), ...detailFields(block.input) });
           }
         }
         return out;

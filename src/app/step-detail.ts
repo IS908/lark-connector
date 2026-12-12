@@ -74,3 +74,53 @@ export function displayStepDetail(detail: string, opts: { home?: string }): stri
   text = text.replace(/`/g, "'");
   return clip(text, MAX_CHARS);
 }
+
+/** Tools whose first argument says what they do: shown as "git status", not just "git". */
+const SUBCOMMAND_TOOLS = new Set([
+  'git', 'gh', 'npm', 'pnpm', 'yarn', 'npx', 'bun', 'deno', 'cargo', 'go', 'pip', 'pip3', 'uv', 'brew', 'apt', 'apt-get',
+  'make', 'docker', 'kubectl', 'helm', 'terraform', 'systemctl', 'launchctl', 'lark-cli',
+]);
+/** Words that stand in front of the program they run. */
+const PREFIX_WORDS = new Set(['sudo', 'env', 'time', 'nohup', 'exec', 'command', 'nice', 'then', 'do', 'else', 'if', 'while', '!']);
+/** Shell built-ins that say nothing about what is done. */
+const SILENT_WORDS = new Set(['cd', 'export', 'set', 'unset', 'source', '.', 'true', ':', 'pushd', 'popd', 'for', 'done', 'fi', 'case', 'esac', 'function', 'until', 'select']);
+const MAX_BRIEF_INPUT_CHARS = 2000;
+const MAX_PROGRAMS = 4;
+/** Stands where something quoted or substituted was. Not a character a program name can have. */
+const HIDDEN = '§';
+
+/**
+ * Which programs a shell command runs, and nothing they are run on: "npm test, git status".
+ * For where everybody reads along. Arguments, paths, addresses, variables and whatever stands in
+ * quotes are left out as a whole, so there is nothing in them to recognise or to miss. Empty when
+ * no program name can be told.
+ */
+export function commandBrief(command: string): string {
+  let text = command.slice(0, MAX_BRIEF_INPUT_CHARS);
+  // What is quoted or substituted is data, however much it looks like a command.
+  text = text
+    .replace(/\$'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|'[^']*'|`[^`]*`/g, HIDDEN);
+  for (let i = 0; i < 3; i++) text = text.replace(/\$\([^()]*\)/g, HIDDEN);
+  // A quote that is opened and never closed, or a here-document: what follows is data too.
+  text = text.replace(/["'`][\s\S]*$|<<[\s\S]*$/, HIDDEN);
+
+  const programs: string[] = [];
+  for (const segment of text.split(/\|\||&&|[;|&\n]/)) {
+    const words = segment.trim().split(/\s+/).filter(Boolean);
+    let i = 0;
+    while (i < words.length) {
+      const word = words[i]!;
+      const afterPrefix = i > 0 && PREFIX_WORDS.has(words[i - 1]!) && word.startsWith('-');
+      if (PREFIX_WORDS.has(word) || afterPrefix || /^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) i++;
+      else break;
+    }
+    const first = words[i];
+    if (!first) continue;
+    const program = first.slice(first.lastIndexOf('/') + 1);
+    if (!/^[A-Za-z0-9][A-Za-z0-9._+-]{0,29}$/.test(program) || SILENT_WORDS.has(program)) continue;
+    const next = words[i + 1];
+    const shown = SUBCOMMAND_TOOLS.has(program) && next && /^[a-z][a-z0-9-]{0,19}$/.test(next) ? `${program} ${next}` : program;
+    if (programs.at(-1) !== shown) programs.push(shown);
+  }
+  return programs.length > MAX_PROGRAMS ? `${programs.slice(0, MAX_PROGRAMS).join(', ')}, …` : programs.join(', ');
+}

@@ -501,3 +501,28 @@ test('a tool name is shown as one short line, whatever the agent called its tool
   await advance(1000);
   assert.deepEqual(views[0].steps.map((step) => step.name), ['weird name with breaks', `${'x'.repeat(39)}…`, 'tool']);
 });
+
+test('the caller is told when a detail is a shell command, and identical steps in a row are one line', async () => {
+  const seen: Array<[string, string | undefined]> = [];
+  const c = clock();
+  const views: ProgressView[] = [];
+  const reporter = new ProgressReporter({
+    firstDelayMs: 1000, maxUpdates: 15, minIntervalMs: 0,
+    detailOf: (detail, kind) => { seen.push([detail, kind]); return kind === 'command' ? detail.split(' ')[0]! : ''; },
+    send: async (view) => { views.push(view); return { id: 'card_1', unlimited: true }; },
+    edit: async () => {},
+    now: c.now, setTimer: c.setTimer, clearTimer: c.clearTimer,
+  });
+  reporter.start();
+  reporter.onEvent({ kind: 'tool', phase: 'start', name: 'run', detail: 'git status', detailKind: 'command' });
+  reporter.onEvent({ kind: 'tool', phase: 'start', name: 'run', detail: 'git log', detailKind: 'command' });
+  reporter.onEvent({ kind: 'tool', phase: 'start', name: 'run', detail: 'npm test', detailKind: 'command' });
+  reporter.onEvent({ kind: 'tool', phase: 'start', name: 'read', detail: '/work/a.ts' });
+  reporter.onEvent({ kind: 'tool', phase: 'start', name: 'read', detail: '/work/b.ts' });
+  c.advance(1000);
+  await settle();
+
+  assert.deepEqual(seen, [['git status', 'command'], ['git log', 'command'], ['npm test', 'command'], ['/work/a.ts', undefined], ['/work/b.ts', undefined]]);
+  assert.deepEqual(views[0].steps, [{ name: 'run', count: 2, detail: 'git' }, { name: 'run', count: 1, detail: 'npm' }, { name: 'read', count: 2 }]);
+  assert.match(views[0].status, /^Working · 5steps/);
+});

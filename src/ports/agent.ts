@@ -77,6 +77,8 @@ export type AgentEvent =
      * the file touched, the address fetched. Never the input as a whole. Absent when no such field exists.
      */
     detail?: string;
+    /** Set when `detail` is a shell command, of which the programs can be named without their arguments. */
+    detailKind?: 'command';
   }
   | {
     kind: 'usage';

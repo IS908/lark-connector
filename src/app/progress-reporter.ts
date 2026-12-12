@@ -44,9 +44,10 @@ export interface ProgressReporterOptions {
   edit: (id: string, view: ProgressView) => Promise<void>;
   /**
    * Given when a step may show what it was run on: turns the detail an adapter passed on into what
-   * is shown (secrets taken out, shortened), or '' to show none. Without it only tool names are shown.
+   * is shown (secrets taken out, shortened), or '' to show none. `kind` is 'command' when the detail
+   * is a shell command. Without this only tool names are shown.
    */
-  detailOf?: (detail: string) => string;
+  detailOf?: (detail: string, kind: 'command' | undefined) => string;
   /** How long `finish()` lets the answer wait for the closing view. */
   closeTimeoutMs?: number;
   /** A send or rewrite that takes longer than this is given up. */
@@ -124,7 +125,7 @@ export class ProgressReporter {
   private startedAt: number | null = null;
   private lastWrittenAt: number | null = null;
   private written = 0;
-  /** Tool calls in order. Calls of the same tool in a row are one entry, unless a call shows what it was run on. */
+  /** Tool calls in order. Calls in a row that show the same are one entry. */
   private steps: ProgressStep[] = [];
   /** Steps no longer in `steps`. */
   private omitted = 0;
@@ -201,11 +202,11 @@ export class ProgressReporter {
   onEvent(event: AgentEvent): void {
     if (this.stopped || event.kind !== 'tool' || event.phase !== 'start') return;
     const name = tidyName(event.name);
-    const detail = event.detail && this.opts.detailOf ? this.opts.detailOf(event.detail) : '';
+    const detail = event.detail && this.opts.detailOf ? this.opts.detailOf(event.detail, event.detailKind) : '';
     const last = this.steps.at(-1);
-    if (detail) this.steps.push({ name, count: 1, detail });
-    else if (last && last.name === name && last.detail === undefined) last.count++;
-    else this.steps.push({ name, count: 1 });
+    // The same thing again is one line with a count: the same tool, showing the same or showing nothing.
+    if (last && last.name === name && (last.detail ?? '') === detail) last.count++;
+    else this.steps.push({ name, count: 1, ...(detail ? { detail } : {}) });
     while (this.steps.length > MAX_STEPS) this.omitted += this.steps.shift()!.count;
     this.total++;
     this.dirty = true;

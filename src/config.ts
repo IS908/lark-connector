@@ -51,7 +51,7 @@ export interface AppConfig {
   progressMaxUpdates: number;
   progressMinIntervalMs: number;
   progressCard: boolean;
-  progressStepDetail: 'auto' | 'names' | 'detail';
+  progressStepDetail: 'auto' | 'names' | 'commands' | 'detail';
 
   ackEmoji: string;
   docCommentAckEmoji: string;

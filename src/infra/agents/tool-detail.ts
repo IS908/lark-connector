@@ -37,6 +37,18 @@ function asText(value: unknown): string | undefined {
 }
 
 export function toolDetail(input: unknown): string | undefined {
+  return describeToolInput(input)?.detail;
+}
+
+/** The fields to spread into a tool event for an input: the detail, and that it is a command when it is one. */
+export function detailFields(input: unknown): { detail?: string; detailKind?: 'command' } {
+  const described = describeToolInput(input);
+  if (!described) return {};
+  return { detail: described.detail, ...(described.isCommand ? { detailKind: 'command' as const } : {}) };
+}
+
+/** The detail of a tool call's input, and whether it is a shell command (the first kind of field). */
+export function describeToolInput(input: unknown): { detail: string; isCommand: boolean } | undefined {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
   const byName = new Map<string, unknown>();
   for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
@@ -46,7 +58,7 @@ export function toolDetail(input: unknown): string | undefined {
   for (const names of FIELDS) {
     for (const name of names) {
       const text = asText(byName.get(name));
-      if (text) return text;
+      if (text) return { detail: text, isCommand: names === FIELDS[0] };
     }
   }
   return undefined;

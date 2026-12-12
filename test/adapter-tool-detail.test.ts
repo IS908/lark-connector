@@ -46,3 +46,19 @@ test('a tool call with nothing to pick has no detail at all', () => {
   const [todo] = starts(claudeAdapter, line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'TodoWrite', input: { todos: [{ content: 'x' }] } }] } }));
   assert.equal('detail' in todo, false);
 });
+
+test('each adapter says when the detail is a shell command, and only then', () => {
+  assert.deepEqual(starts(claudeAdapter, fixture('claude', 'turn2-resume-tool.jsonl')).map((t) => t.detailKind), ['command']);
+  assert.deepEqual(starts(agyAdapter, fixture('agy', 'turn2-resume-tool.jsonl')).map((t) => t.detailKind), ['command']);
+  assert.deepEqual(starts(codexAdapter, fixture('codex', 'turn2-resume-tool.jsonl')).map((t) => t.detailKind), ['command']);
+
+  const [read] = starts(claudeAdapter, line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Read', input: { file_path: '/work/a.ts' } }] } }));
+  assert.equal('detailKind' in read, false);
+  const [search] = starts(agyAdapter, line({ event: 'step_update', step_update: { step_index: 1, state: 'ACTIVE', step_type: 'tool', tool_name: 'search_web', tool_info: { parameters: { query: 'x' } } } }));
+  assert.equal('detailKind' in search, false);
+  const others = starts(codexAdapter, [
+    { type: 'item.started', item: { id: 'i1', type: 'web_search', query: 'q' } },
+    { type: 'item.started', item: { id: 'i2', type: 'file_change', changes: [{ path: '/work/a.ts' }] } },
+  ].map(line).join(''));
+  assert.deepEqual(others.map((t) => 'detailKind' in t), [false, false]);
+});

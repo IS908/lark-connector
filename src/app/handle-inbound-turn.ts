@@ -14,7 +14,7 @@ import { readOperatorRules } from './operator-rules.js';
 import type { AgentTurnRunner, TurnOutcome } from './agent-turn-runner.js';
 import type { CommandHandler } from './command-handler.js';
 import { ProgressReporter, renderProgressText, type ProgressHandle, type ProgressView } from './progress-reporter.js';
-import { displayStepDetail } from './step-detail.js';
+import { commandBrief, displayStepDetail } from './step-detail.js';
 import { buildChatPrompt, NO_REPLY_SENTINEL } from './prompt-builder.js';
 import { agentLabel, runtimeFooter, usageDetail } from './turn-summary.js';
 
@@ -228,10 +228,16 @@ export function createInboundHandlers(deps: InboundDeps): {
       const rules = await readRules();
       let channel: ActionChannel | null = null;
       // What a step ran on is for the person who asked. In a group everybody reads along, and what is
-      // taken out of a command is only what looks like a secret.
-      const stepDetail = deps.config.progressStepDetail;
-      const showDetail = stepDetail === 'detail' || (stepDetail === 'auto' && message.chatType === 'p2p');
+      // taken out of a command is only what looks like a secret: there a command is shown as the
+      // programs it runs, and nothing else of a step.
+      const configured = deps.config.progressStepDetail;
+      const level = configured === 'auto' ? (message.chatType === 'p2p' ? 'detail' : 'commands') : configured;
       const home = os.homedir();
+      const detailOf = level === 'detail'
+        ? (detail: string): string => displayStepDetail(detail, { home })
+        : level === 'commands'
+          ? (detail: string, kind: 'command' | undefined): string => (kind === 'command' ? commandBrief(detail) : '')
+          : null;
       /** The progress message is a card, not a text message. */
       let onCard = false;
       const progress = new ProgressReporter({
@@ -239,7 +245,7 @@ export function createInboundHandlers(deps: InboundDeps): {
         // A comment thread is no place for a status line: every update would be one more comment.
         maxUpdates: isReaction || isDocComment(message) ? 0 : deps.config.progressMaxUpdates,
         minIntervalMs: deps.config.progressMinIntervalMs,
-        ...(showDetail ? { detailOf: (detail: string) => displayStepDetail(detail, { home }) } : {}),
+        ...(detailOf ? { detailOf } : {}),
         send: async (view) => {
           // A plain reply to the message, as the first message of a text answer is. No thread id: with one, a
           // raw message is sent "in thread", which under a quote-reply in an ordinary chat would open a topic.

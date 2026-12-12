@@ -85,6 +85,11 @@ test('everything that came from outside is plain text: nothing in a command can 
   assert.ok(texts(card).some((t) => t.includes('<at id=all>')), 'shown as written, as text');
 });
 
+test('a step that ran the same thing several times in a row says how often', () => {
+  const card = buildProgressCard(view({ steps: [{ name: 'run_command', count: 3, detail: 'git status' }, { name: 'search_web', count: 2 }] })) as any;
+  assert.equal(card.body.elements[1].elements[0].text.content, '· run_command · git status ×3\n· search_web ×2');
+});
+
 test('without a label the panel is just "Steps"; steps that were dropped are counted; no steps at all still makes a card', () => {
   const card = buildProgressCard(view({ label: null, omitted: 140, steps: [{ name: 't199', count: 1 }] })) as any;
   assert.equal(card.body.elements[1].header.title.content, 'Steps');

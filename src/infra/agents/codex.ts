@@ -138,7 +138,11 @@ function createEventParser(): AgentEventParser {
       if (NON_TOOL_ITEMS.has(itemType)) return [];
       const summary = clip(asString(item.command) ?? asString(item.query) ?? JSON.stringify(item));
       const detail = type === 'item.started' ? itemDetail(item) : undefined;
-      return [{ kind: 'tool', phase: type === 'item.started' ? 'start' : 'end', name: itemType, summary, ...(detail ? { detail } : {}) }];
+      const isCommand = asString(item.command) !== undefined;
+      return [{
+        kind: 'tool', phase: type === 'item.started' ? 'start' : 'end', name: itemType, summary,
+        ...(detail ? { detail, ...(isCommand ? { detailKind: 'command' as const } : {}) } : {}),
+      }];
     },
 
     finish(exit: AgentExit): AgentEvent[] {

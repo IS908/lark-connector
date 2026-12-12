@@ -76,9 +76,9 @@ export const GLOBAL_CONFIG_ITEMS: readonly ConfigItem[] = [
   item({ env: 'LARK_PROGRESS_CARD', field: 'progressCard', kind: 'bool', group: 'Messaging', default: true,
     zh: '进度用卡片展示：一行状态，步骤收在可展开的面板里。需要应用有 cardkit:card:write 权限；建不了卡片时自动退回文本消息。设 false 一直用文本消息。',
     en: 'Show progress as a card with a collapsible step list. Needs the cardkit:card:write permission; falls back to a text message when a card cannot be created.' }),
-  item({ env: 'LARK_PROGRESS_STEP_DETAIL', field: 'progressStepDetail', kind: 'choice', choices: ['auto', 'names', 'detail'], group: 'Messaging', default: 'auto',
-    zh: '进度卡片的步骤里是否显示命令、路径等摘要。auto：只在单聊显示，群聊只显示工具名；names：都只显示工具名；detail：群聊也显示。摘要显示前会去掉识别得出的凭据，但识别靠写法，不保证干净。',
-    en: 'Whether steps in the progress card show what they ran on. auto: direct chats only; names: never; detail: in groups too. Recognised secrets are removed first, by pattern only.' }),
+  item({ env: 'LARK_PROGRESS_STEP_DETAIL', field: 'progressStepDetail', kind: 'choice', choices: ['auto', 'names', 'commands', 'detail'], group: 'Messaging', default: 'auto',
+    zh: '进度卡片的步骤显示到什么程度。names：只显示工具名；commands：执行命令的步骤另外显示用了哪些程序（如 git status、npm test），参数全部不显示；detail：显示命令、路径、搜索词等摘要，显示前去掉识别得出的凭据（识别靠写法，不保证干净）。auto：单聊用 detail，群聊用 commands。',
+    en: 'How much a step in the progress card shows. names: the tool only; commands: also which programs a shell command runs, never their arguments; detail: the command, path or query, with recognised secrets removed (by pattern only). auto: detail in direct chats, commands elsewhere.' }),
 
   // Keys below keep the names and defaults of codex-lark-plugin v2.22.0 because the ported channel code reads them.
   item({ env: 'LARK_ACK_EMOJI', field: 'ackEmoji', kind: 'string', group: 'Messaging', default: 'MeMeMe', emptyAllowed: true,

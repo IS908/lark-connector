@@ -45,8 +45,8 @@ function plain(elementId: string, content: string, size?: string): object {
 
 function stepsText(view: ProgressView): string {
   const lines = view.steps.map((step) => {
-    if (step.detail) return `· ${step.name} · ${step.detail}`;
-    return step.count > 1 ? `· ${step.name} ×${step.count}` : `· ${step.name}`;
+    const line = step.detail ? `· ${step.name} · ${step.detail}` : `· ${step.name}`;
+    return step.count > 1 ? `${line} ×${step.count}` : line;
   });
   if (view.omitted > 0) lines.unshift(`(${view.omitted} earlier steps not shown)`);
   return lines.length ? lines.join('\n') : '(no steps)';

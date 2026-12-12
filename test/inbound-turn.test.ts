@@ -777,7 +777,7 @@ function cardStub(available = true) {
   };
   return { stub, opened, updated };
 }
-const detailStep = (name: string, detail: string) => ({ kind: 'tool', phase: 'start', name, detail } as const);
+const detailStep = (name: string, detail: string, command = true) => ({ kind: 'tool', phase: 'start', name, detail, ...(command ? { detailKind: 'command' as const } : {}) } as const);
 
 test('progress goes to a card when there is one: opened where the answer goes, closed with the steps kept, and no text message beside it', async () => {
   const card = cardStub();
@@ -802,22 +802,36 @@ test('progress goes to a card when there is one: opened where the answer goes, c
   assert.equal(timeline.some((line) => line.startsWith('edit')), false, 'the text message is not edited when a card is in use');
 });
 
-test('what a step ran on is shown in a direct chat, with secrets taken out; in a group only the tool is named', async () => {
+test('in a direct chat a step shows what it ran on, with secrets taken out; in a group, which program a command ran and nothing else', async () => {
   const run: SpawnFn = async (opts) => {
     opts.onEvent?.(detailStep('shell', 'LARK_APP_SECRET=abcdefgh12345678 npm start'));
-    opts.onEvent?.(detailStep('shell', 'npm test'));
+    opts.onEvent?.(detailStep('shell', 'npm test -- --grep "secret thing"'));
+    opts.onEvent?.(detailStep('read', '/work/private/notes.md', false));
+    opts.onEvent?.(detailStep('read', '/work/private/plan.md', false));
     await tick(5);
     return okRun('sid', 'done');
   };
   const direct = cardStub();
   await (await setup(run, { env: fastProgress, progressCard: direct.stub })).message(msg({ chatType: 'p2p' }));
-  assert.deepEqual(direct.updated.at(-1)!.view.steps, [{ name: 'shell', count: 1, detail: 'LARK_APP_SECRET=*** npm start' }, { name: 'shell', count: 1, detail: 'npm test' }]);
+  assert.deepEqual(direct.updated.at(-1)!.view.steps, [
+    { name: 'shell', count: 1, detail: 'LARK_APP_SECRET=*** npm start' }, { name: 'shell', count: 1, detail: 'npm test -- --grep "secret thing"' },
+    { name: 'read', count: 1, detail: '/work/private/notes.md' }, { name: 'read', count: 1, detail: '/work/private/plan.md' },
+  ]);
   assert.doesNotMatch(JSON.stringify([direct.opened, direct.updated]), /abcdefgh12345678/);
 
   const group = cardStub();
   await (await setup(run, { env: fastProgress, progressCard: group.stub })).message(msg({ chatType: 'group', chatId: 'oc_group' }));
-  assert.deepEqual(group.updated.at(-1)!.view.steps, [{ name: 'shell', count: 2 }]);
-  assert.doesNotMatch(JSON.stringify([group.opened, group.updated]), /npm (test|start)/);
+  assert.deepEqual(group.updated.at(-1)!.view.steps, [
+    { name: 'shell', count: 1, detail: 'npm start' }, { name: 'shell', count: 1, detail: 'npm test' }, { name: 'read', count: 2 },
+  ]);
+  assert.doesNotMatch(JSON.stringify([group.opened, group.updated]), /abcdefgh12345678|secret thing|private|grep/);
+});
+
+test('LARK_PROGRESS_STEP_DETAIL=commands shows only the programs in a direct chat too', async () => {
+  const run: SpawnFn = async (opts) => { opts.onEvent?.(detailStep('shell', 'cat /work/private/notes.md | head -3')); await tick(5); return okRun('sid', 'done'); };
+  const card = cardStub();
+  await (await setup(run, { env: { ...fastProgress, LARK_PROGRESS_STEP_DETAIL: 'commands' }, progressCard: card.stub })).message(msg({ chatType: 'p2p' }));
+  assert.deepEqual(card.updated.at(-1)!.view.steps, [{ name: 'shell', count: 1, detail: 'cat, head' }]);
 });
 
 test('LARK_PROGRESS_STEP_DETAIL decides it for every chat: names hides the details everywhere, detail shows them in groups too', async () => {
