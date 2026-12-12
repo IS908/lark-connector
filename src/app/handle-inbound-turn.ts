@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import type { AppConfig } from '../config.js';
 import { chatDirName } from '../domain/chat-files.js';
@@ -12,14 +13,15 @@ import type { ReplyRequest, ReplySendResult } from '../infra/lark/reply-sender.j
 import { readOperatorRules } from './operator-rules.js';
 import type { AgentTurnRunner, TurnOutcome } from './agent-turn-runner.js';
 import type { CommandHandler } from './command-handler.js';
-import { ProgressReporter } from './progress-reporter.js';
+import { ProgressReporter, renderProgressText, type ProgressHandle, type ProgressView } from './progress-reporter.js';
+import { displayStepDetail } from './step-detail.js';
 import { buildChatPrompt, NO_REPLY_SENTINEL } from './prompt-builder.js';
 import { agentLabel, runtimeFooter, usageDetail } from './turn-summary.js';
 
 export interface InboundDeps {
   runner: AgentTurnRunner;
   commands: CommandHandler;
-  config: Pick<AppConfig, 'turnsDir' | 'inboxDir' | 'agentRulesFile' | 'progressFirstDelayMs' | 'progressMaxUpdates' | 'progressMinIntervalMs'>;
+  config: Pick<AppConfig, 'turnsDir' | 'inboxDir' | 'agentRulesFile' | 'progressFirstDelayMs' | 'progressMaxUpdates' | 'progressMinIntervalMs' | 'progressStepDetail'>;
   /** Present when memory is on: lets the handler record agent answers and reset what counts as already sent. */
   memory?: {
     recordBotReply(chatId: string, threadId: string | undefined, text: string): void;
@@ -29,6 +31,14 @@ export interface InboundDeps {
   sendReply: (request: ReplyRequest) => Promise<ReplySendResult>;
   /** Rewrites a text message the bot sent earlier. Without it the progress message is sent once and left as it is. */
   editMessage?: (messageId: string, text: string) => Promise<void>;
+  /**
+   * Shows progress as a card that can be rewritten any number of times. `open` resolves with null when
+   * no card is on screen; progress is then a text message, as it is when this is absent.
+   */
+  progressCard?: {
+    open(target: { chat_id: string; reply_to?: string; thread_id?: string }, view: ProgressView): Promise<ProgressHandle | null>;
+    update(id: string, view: ProgressView): Promise<void>;
+  };
   /** Removes the "working on it" reaction from a message that will get no reply. */
   revokeAck: (messageId: string) => void;
   actionHandlers: ActionHandler[];
@@ -217,19 +227,40 @@ export function createInboundHandlers(deps: InboundDeps): {
 
       const rules = await readRules();
       let channel: ActionChannel | null = null;
+      // What a step ran on is for the person who asked. In a group everybody reads along, and what is
+      // taken out of a command is only what looks like a secret.
+      const stepDetail = deps.config.progressStepDetail;
+      const showDetail = stepDetail === 'detail' || (stepDetail === 'auto' && message.chatType === 'p2p');
+      const home = os.homedir();
+      /** The progress message is a card, not a text message. */
+      let onCard = false;
       const progress = new ProgressReporter({
         firstDelayMs: deps.config.progressFirstDelayMs,
         // A comment thread is no place for a status line: every update would be one more comment.
         maxUpdates: isReaction || isDocComment(message) ? 0 : deps.config.progressMaxUpdates,
         minIntervalMs: deps.config.progressMinIntervalMs,
-        // Plain text on purpose: that is the form that can be rewritten in place afterwards.
-        send: async (text) => {
-          const ids = await sendForIds({ ...routed(message, text), routing: 'standalone', format: 'text' });
-          return deps.editMessage ? ids?.[0] ?? null : null;
+        ...(showDetail ? { detailOf: (detail: string) => displayStepDetail(detail, { home }) } : {}),
+        send: async (view) => {
+          // A plain reply to the message, as the first message of a text answer is. No thread id: with one, a
+          // raw message is sent "in thread", which under a quote-reply in an ordinary chat would open a topic.
+          // A reply to a message that is in a topic stays in that topic by itself.
+          const { chat_id, reply_to } = routed(message, '');
+          const card = deps.progressCard
+            ? await deps.progressCard.open({ chat_id, ...(reply_to ? { reply_to } : {}) }, view).catch(() => null)
+            : null;
+          if (card) {
+            onCard = true;
+            return card;
+          }
+          // Plain text on purpose: that is the form that can be rewritten in place afterwards.
+          const ids = await sendForIds({ ...routed(message, renderProgressText(view)), routing: 'standalone', format: 'text' });
+          const id = deps.editMessage ? ids?.[0] ?? null : null;
+          return id ? { id, unlimited: false } : null;
         },
-        edit: async (messageId, text) => {
+        edit: async (id, view) => {
           try {
-            await deps.editMessage?.(messageId, text);
+            if (onCard) await deps.progressCard?.update(id, view);
+            else await deps.editMessage?.(id, renderProgressText(view));
           } catch (err) {
             log(`[inbound] progress update failed: ${err instanceof Error ? err.message : String(err)}`);
             throw err;

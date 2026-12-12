@@ -68,7 +68,16 @@ export interface AgentInvocation {
 export type AgentEvent =
   | { kind: 'session'; sessionId: string; model?: string }
   | { kind: 'text'; text: string }
-  | { kind: 'tool'; phase: 'start' | 'end'; name: string; summary?: string }
+  | {
+    kind: 'tool'; phase: 'start' | 'end'; name: string;
+    /** The input in brief, for logs. */
+    summary?: string;
+    /**
+     * One field of the input, for people to see while the turn runs: the command, what is searched for,
+     * the file touched, the address fetched. Never the input as a whole. Absent when no such field exists.
+     */
+    detail?: string;
+  }
   | {
     kind: 'usage';
     /**

@@ -21,6 +21,7 @@ import { revokeAckReactionWithTransport } from '../infra/lark/ack-reactions.js';
 import { LarkChannel } from '../infra/lark/channel.js';
 import { debugLog } from '../infra/lark/debug-log.js';
 import { isDocCommentChat } from '../infra/lark/doc-comment.js';
+import { ProgressCards, type ProgressCardClient } from '../infra/lark/progress-card.js';
 import type { LarkMessage } from '../infra/lark/lark-message.js';
 import { sendFeishuReply, type ReplyRequest, type ReplySendResult } from '../infra/lark/reply-sender.js';
 import { sweepInbox } from '../infra/lark/resource-governance.js';
@@ -159,12 +160,23 @@ export async function createApp(opts: AppOptions): Promise<App> {
       })
     : [];
 
+  const progressCards = config.progressCard
+    ? new ProgressCards({
+        client: () => channel.getClient() as unknown as ProgressCardClient,
+        sendReply,
+        // For an app that may not create card entities: the card of an ordinary card message is replaced.
+        patchCard: (messageId, card) => channel.getLarkTransport().updateCard({ messageId, card }),
+        log,
+      })
+    : null;
+
   const handlers = createInboundHandlers({
     runner,
     commands,
     config,
     sendReply,
     editMessage: (messageId, text) => channel.getLarkTransport().editMessage({ messageId, text }),
+    ...(progressCards ? { progressCard: { open: (target, view) => progressCards.open(target, view), update: (id, view) => progressCards.update(id, view) } } : {}),
     revokeAck: (messageId) => revokeAckReactionWithTransport(channel.getLarkTransport(), channel.getAckReactions(), messageId, 'no-reply'),
     ...(memory ? { memory: memory.service } : {}),
     actionHandlers: [sendMessageHandler({

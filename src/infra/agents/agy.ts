@@ -2,6 +2,7 @@ import type {
   AgentAdapter, AgentEvent, AgentEventParser, AgentExit, AgentFailureKind, AgentInvocation, AgentModelInfo, AgentTurnRequest, SandboxLevel,
 } from '../../ports/agent.js';
 import { asNumber, asObject, asString, clip, failureText, haystack, parseJsonObject, probeCli, runCli } from './cli-support.js';
+import { toolDetail } from './tool-detail.js';
 
 const DEFAULT_COMMAND = 'agy';
 const MAX_PROMPT_BYTES = 256 * 1024;
@@ -73,7 +74,9 @@ function createEventParser(): AgentEventParser {
         if (stepType === 'tool') {
           const name = asString(step.tool_name) ?? 'tool';
           if (state === 'ACTIVE') {
-            return [{ kind: 'tool', phase: 'start', name, summary: clip(JSON.stringify(asObject(step.tool_info)?.parameters ?? {})) }];
+            const parameters = asObject(step.tool_info)?.parameters;
+            const detail = toolDetail(parameters);
+            return [{ kind: 'tool', phase: 'start', name, summary: clip(JSON.stringify(parameters ?? {})), ...(detail ? { detail } : {}) }];
           }
           if (state === 'DONE') return [{ kind: 'tool', phase: 'end', name }];
         }

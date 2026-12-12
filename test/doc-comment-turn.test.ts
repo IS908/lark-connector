@@ -26,7 +26,7 @@ const comment = (over: Partial<LarkMessage> & { doc?: Partial<NonNullable<LarkMe
   };
 };
 
-async function setup(spawn: SpawnFn, opts: { env?: Record<string, string>; actionHandlers?: ActionHandler[] } = {}) {
+async function setup(spawn: SpawnFn, opts: { env?: Record<string, string>; actionHandlers?: ActionHandler[]; onCardOpen?: (target: unknown) => void } = {}) {
   const kit = await makeKit({ spawn, agents: { a: {}, b: {} }, env: { LARK_AGENT_RULES_FILE: '', LARK_OWNER_OPEN_ID: 'ou_owner', ...opts.env } });
   const sent: ReplyRequest[] = [];
   const access = { snapshot: () => ({ allowed_user_ids: [], allowed_chat_ids: [], group_no_mention_chat_ids: [] }), mutate: async () => ({ changed: false, snapshot: access.snapshot() }) };
@@ -36,6 +36,7 @@ async function setup(spawn: SpawnFn, opts: { env?: Record<string, string>; actio
     sendReply: async (request) => { sent.push(request); return { sentCount: 1, statusText: 'sent', messageIds: [] }; },
     editMessage: async () => {},
     revokeAck: () => {},
+    progressCard: { open: async (target) => { opts.onCardOpen?.(target); return { id: 'card_1', unlimited: true }; }, update: async () => {} },
   });
   const intercept = async (m: LarkMessage): Promise<boolean> => {
     const consumed = await handlers.intercept(m, () => handlers.message(m));
@@ -115,15 +116,17 @@ test('a comment turn reads the document text from the conversation\'s own attach
 });
 
 test('a comment turn sends no progress messages', async () => {
+  const cardsOpened: unknown[] = [];
   const { sent, message } = await setup(async (opts) => {
     opts.onEvent?.({ kind: 'tool', phase: 'start', name: 'shell' });
     await tick(5);
     opts.onEvent?.({ kind: 'tool', phase: 'start', name: 'read' });
     await tick(5);
     return okRun('sid', 'the answer');
-  }, { env: { LARK_PROGRESS_FIRST_DELAY_MS: '0', LARK_PROGRESS_MIN_INTERVAL_MS: '0' } });
+  }, { env: { LARK_PROGRESS_FIRST_DELAY_MS: '0', LARK_PROGRESS_MIN_INTERVAL_MS: '0' }, onCardOpen: (target) => { cardsOpened.push(target); } });
   await message(comment());
   assert.deepEqual(sent.map((s) => s.text), ['the answer']);
+  assert.deepEqual(cardsOpened, [], 'and no progress card');
 });
 
 test('actions that need a chat are neither offered nor carried out in a comment turn; the others are', async () => {

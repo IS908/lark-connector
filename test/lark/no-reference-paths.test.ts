@@ -19,8 +19,11 @@ test('no file under src/infra/lark refers to a .codex path', () => {
   assert.deepEqual(offenders, []);
 });
 
+/** Modules written for this project, with nothing taken over from the reference. */
+const OWN = new Set(['progress-card.ts']);
+
 test('every ported file starts with its source line', () => {
-  const offenders = files.filter((name) => {
+  const offenders = files.filter((name) => !OWN.has(name)).filter((name) => {
     const firstLine = fs.readFileSync(path.join(larkDir, name), 'utf8').split('\n', 1)[0];
     return !PORT_HEADER.test(firstLine);
   });

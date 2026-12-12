@@ -50,6 +50,8 @@ export interface AppConfig {
   progressFirstDelayMs: number;
   progressMaxUpdates: number;
   progressMinIntervalMs: number;
+  progressCard: boolean;
+  progressStepDetail: 'auto' | 'names' | 'detail';
 
   ackEmoji: string;
   docCommentAckEmoji: string;

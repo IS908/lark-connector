@@ -4,6 +4,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { CommandHandler } from '../src/app/command-handler.js';
 import { createInboundHandlers, sessionThreadId } from '../src/app/handle-inbound-turn.js';
+import type { ProgressView } from '../src/app/progress-reporter.js';
 import type { ActionContext, ActionHandler } from '../src/infra/actions/action-channel.js';
 import type { LarkMessage } from '../src/infra/lark/lark-message.js';
 import type { ReplyRequest } from '../src/infra/lark/reply-sender.js';
@@ -16,7 +17,8 @@ const msg = (over: Partial<LarkMessage> = {}): LarkMessage => ({
   messageType: 'text', rawContent: '', ...over,
 });
 
-async function setup(spawn: SpawnFn, opts: { env?: Record<string, string>; agents?: Record<string, FakeAdapterOptions>; actionHandlers?: ActionHandler[]; noEdit?: boolean; hangEdit?: boolean } = {}) {
+type CardStub = NonNullable<Parameters<typeof createInboundHandlers>[0]['progressCard']>;
+async function setup(spawn: SpawnFn, opts: { env?: Record<string, string>; agents?: Record<string, FakeAdapterOptions>; actionHandlers?: ActionHandler[]; noEdit?: boolean; hangEdit?: boolean; progressCard?: CardStub } = {}) {
   const kit = await makeKit({ spawn, agents: opts.agents ?? { a: {}, b: {}, c: {} }, env: { LARK_AGENT_RULES_FILE: '', LARK_OWNER_OPEN_ID: 'ou_owner', ...opts.env } });
   const sent: ReplyRequest[] = [];
   const revoked: string[] = [];
@@ -33,6 +35,7 @@ async function setup(spawn: SpawnFn, opts: { env?: Record<string, string>; agent
     },
     ...(opts.noEdit ? {} : { editMessage: async (messageId: string, text: string) => { timeline.push(`edit ${messageId}: ${text}`); if (opts.hangEdit) await new Promise(() => {}); } }),
     revokeAck: (messageId) => { revoked.push(messageId); },
+    ...(opts.progressCard ? { progressCard: opts.progressCard } : {}),
   });
   // As the channel does it: a command that carries a message sends the message on itself once it has acted.
   // Awaiting `settled` makes a switch, which runs in the background, look synchronous to a test.
@@ -501,10 +504,10 @@ test('progress takes one message: sent once, rewritten for later steps, closed b
     return okRun('sid', 'the answer');
   }, { env: fastProgress });
   await message(msg());
-  assert.deepEqual(timeline.map((line) => line.replace(/用时 .*/, '用时 T')), [
-    'send om_reply_1: 处理中 · a · 已执行 1 步\n· shell',
-    'edit om_reply_1: 处理中 · a · 已执行 2 步\n· shell\n· read',
-    'edit om_reply_1: 已完成 · a · 共 2 步 · 用时 T',
+  assert.deepEqual(timeline.map((line) => line.replace(/⏱️\d+s/, '⏱️T')), [
+    'send om_reply_1: Working · a · 1step · ⏱️T\n· shell',
+    'edit om_reply_1: Working · a · 2steps · ⏱️T\n· shell\n· read',
+    'edit om_reply_1: Completed · 2steps · ⏱️T · a',
     'send om_reply_2: the answer',
   ]);
   assert.equal(sent[0].routing, 'standalone');
@@ -514,7 +517,7 @@ test('progress takes one message: sent once, rewritten for later steps, closed b
 test('progress closes as stopped or unfinished when the turn does not end normally', async () => {
   const failing = await setup(async (opts) => { opts.onEvent?.(step('shell')); await tick(5); return failedRun('boom', 'kaboom'); }, { env: fastProgress });
   await failing.message(msg());
-  assert.match(failing.timeline[1], /^edit om_reply_1: 未完成 · a · 共 1 步/);
+  assert.match(failing.timeline[1], /^edit om_reply_1: Failed · 1step · ⏱️\d+s · a$/);
 
   const gate = deferred<void>();
   const stopped = await setup(async (opts) => {
@@ -526,7 +529,7 @@ test('progress closes as stopped or unfinished when the turn does not end normal
   await tick(5);
   assert.equal(await stopped.intercept(msg({ text: '/stop' })), true);
   await running;
-  assert.ok(stopped.timeline.some((line) => /^edit om_reply_1: 已停止 · a · 共 1 步/.test(line)), stopped.timeline.join(' | '));
+  assert.ok(stopped.timeline.some((line) => /^edit om_reply_1: Stopped · 1step · ⏱️\d+s · a$/.test(line)), stopped.timeline.join(' | '));
 });
 
 test('a progress update that hangs does not hold back the answer', async () => {
@@ -552,7 +555,7 @@ test('without a way to rewrite messages, progress is one message and stays as se
     return okRun('sid', 'the answer');
   }, { env: fastProgress, noEdit: true });
   await message(msg());
-  assert.deepEqual(timeline, ['send om_reply_1: 处理中 · a · 已执行 1 步\n· shell', 'send om_reply_2: the answer']);
+  assert.deepEqual(timeline.map((line) => line.replace(/⏱️\d+s/, '⏱️T')), ['send om_reply_1: Working · a · 1step · ⏱️T\n· shell', 'send om_reply_2: the answer']);
 });
 
 test('the prompt carries rules on a new session only, attachments, and action instructions', async () => {
@@ -762,4 +765,116 @@ test('a message that arrives while /compact is summarising waits, and is then an
   assert.equal(answered.resumeSessionId, null, 'a new session');
   assert.match(answered.prompt, /sent during the summary/);
   assert.match(answered.prompt, /SUMMARY/);
+});
+
+/** A card surface that records what it is given. `available: false` behaves like an app without the card permission. */
+function cardStub(available = true) {
+  const opened: Array<{ target: Record<string, unknown>; view: ProgressView }> = [];
+  const updated: Array<{ id: string; view: ProgressView }> = [];
+  const stub: CardStub = {
+    open: async (target, view) => { opened.push({ target, view }); return available ? { id: 'card_1', unlimited: true } : null; },
+    update: async (id, view) => { updated.push({ id, view }); },
+  };
+  return { stub, opened, updated };
+}
+const detailStep = (name: string, detail: string) => ({ kind: 'tool', phase: 'start', name, detail } as const);
+
+test('progress goes to a card when there is one: opened where the answer goes, closed with the steps kept, and no text message beside it', async () => {
+  const card = cardStub();
+  const { sent, timeline, message } = await setup(async (opts) => {
+    opts.onEvent?.(detailStep('shell', 'npm test'));
+    await tick(5);
+    return okRun('sid', 'the answer');
+  }, { env: { ...fastProgress, LARK_AGENT_A_MODEL: 'model-x' }, progressCard: card.stub });
+  const m = msg({ threadId: 'omt_t1' });
+  await message(m);
+
+  assert.equal(card.opened.length, 1);
+  assert.deepEqual(card.opened[0].target, { chat_id: 'oc_1', reply_to: m.messageId },
+    'a plain reply, like the first message of a text answer: a reply to a message in a topic stays in the topic, and a quote-reply does not open one');
+  assert.match(card.opened[0].view.status, /^Working · a:model-x · 1step · ⏱️\d+s$/);
+  const closing = card.updated.at(-1)!;
+  assert.equal(closing.id, 'card_1');
+  assert.match(closing.view.status, /^Completed · 1step · ⏱️\d+s$/);
+  assert.deepEqual([closing.view.ended, closing.view.label], [true, 'a:model-x']);
+  assert.deepEqual(closing.view.steps, [{ name: 'shell', count: 1, detail: 'npm test' }]);
+  assert.deepEqual(sent.map((s) => s.text), ['the answer']);
+  assert.equal(timeline.some((line) => line.startsWith('edit')), false, 'the text message is not edited when a card is in use');
+});
+
+test('what a step ran on is shown in a direct chat, with secrets taken out; in a group only the tool is named', async () => {
+  const run: SpawnFn = async (opts) => {
+    opts.onEvent?.(detailStep('shell', 'LARK_APP_SECRET=abcdefgh12345678 npm start'));
+    opts.onEvent?.(detailStep('shell', 'npm test'));
+    await tick(5);
+    return okRun('sid', 'done');
+  };
+  const direct = cardStub();
+  await (await setup(run, { env: fastProgress, progressCard: direct.stub })).message(msg({ chatType: 'p2p' }));
+  assert.deepEqual(direct.updated.at(-1)!.view.steps, [{ name: 'shell', count: 1, detail: 'LARK_APP_SECRET=*** npm start' }, { name: 'shell', count: 1, detail: 'npm test' }]);
+  assert.doesNotMatch(JSON.stringify([direct.opened, direct.updated]), /abcdefgh12345678/);
+
+  const group = cardStub();
+  await (await setup(run, { env: fastProgress, progressCard: group.stub })).message(msg({ chatType: 'group', chatId: 'oc_group' }));
+  assert.deepEqual(group.updated.at(-1)!.view.steps, [{ name: 'shell', count: 2 }]);
+  assert.doesNotMatch(JSON.stringify([group.opened, group.updated]), /npm (test|start)/);
+});
+
+test('LARK_PROGRESS_STEP_DETAIL decides it for every chat: names hides the details everywhere, detail shows them in groups too', async () => {
+  const run: SpawnFn = async (opts) => { opts.onEvent?.(detailStep('shell', 'npm test')); await tick(5); return okRun('sid', 'done'); };
+  const names = cardStub();
+  await (await setup(run, { env: { ...fastProgress, LARK_PROGRESS_STEP_DETAIL: 'names' }, progressCard: names.stub })).message(msg({ chatType: 'p2p' }));
+  assert.deepEqual(names.updated.at(-1)!.view.steps, [{ name: 'shell', count: 1 }]);
+
+  const detail = cardStub();
+  await (await setup(run, { env: { ...fastProgress, LARK_PROGRESS_STEP_DETAIL: 'detail' }, progressCard: detail.stub })).message(msg({ chatType: 'group', chatId: 'oc_group' }));
+  assert.deepEqual(detail.updated.at(-1)!.view.steps, [{ name: 'shell', count: 1, detail: 'npm test' }]);
+});
+
+test('when no card can be put up, progress falls back to the text message, named tools only', async () => {
+  const card = cardStub(false);
+  const { timeline, message } = await setup(async (opts) => {
+    opts.onEvent?.(detailStep('shell', 'npm test'));
+    opts.onEvent?.(detailStep('shell', 'npm run build'));
+    await tick(5);
+    return okRun('sid', 'the answer');
+  }, { env: fastProgress, progressCard: card.stub });
+  await message(msg());
+
+  assert.equal(card.opened.length, 1);
+  assert.equal(card.updated.length, 0);
+  assert.deepEqual(timeline.map((line) => line.replace(/⏱️\d+s/, '⏱️T')), [
+    'send om_reply_1: Working · a · 1step · ⏱️T\n· shell',
+    'edit om_reply_1: Working · a · 2steps · ⏱️T\n· shell ×2',
+    'edit om_reply_1: Completed · 2steps · ⏱️T · a',
+    'send om_reply_2: the answer',
+  ]);
+  assert.doesNotMatch(timeline.join('\n'), /npm/, 'a text message names the tools and nothing else');
+});
+
+test('a card surface that throws is treated like one that is not there', async () => {
+  const { timeline, message } = await setup(async (opts) => { opts.onEvent?.(step('shell')); await tick(5); return okRun('sid', 'the answer'); }, {
+    env: fastProgress,
+    progressCard: { open: async () => { throw new Error('boom'); }, update: async () => {} },
+  });
+  await message(msg());
+  assert.equal(timeline.at(-1), 'send om_reply_2: the answer');
+  assert.match(timeline[0], /^send om_reply_1: Working/);
+});
+
+test('LARK_PROGRESS_MAX_UPDATES=0 turns progress off for cards as well', async () => {
+  const card = cardStub();
+  const { sent, message } = await setup(async (opts) => { opts.onEvent?.(step('shell')); await tick(5); return okRun('sid', 'the answer'); }, {
+    env: { ...fastProgress, LARK_PROGRESS_MAX_UPDATES: '0' }, progressCard: card.stub,
+  });
+  await message(msg());
+  assert.equal(card.opened.length, 0);
+  assert.deepEqual(sent.map((s) => s.text), ['the answer']);
+});
+
+test('a reaction turn puts up no progress card either', async () => {
+  const card = cardStub();
+  const { message } = await setup(async (opts) => { opts.onEvent?.(step('shell')); await tick(5); return okRun('sid', 'ok'); }, { env: fastProgress, progressCard: card.stub });
+  await message(msg({ messageType: 'reaction', text: '[Reaction Event]', reaction: { emojiType: 'THUMBSUP', operatorId: 'ou_user', targetMessageId: 'om_bot', source: 'sdk' } }));
+  assert.equal(card.opened.length, 0);
 });

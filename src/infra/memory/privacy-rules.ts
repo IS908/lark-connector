@@ -44,7 +44,7 @@ export const L1_BLACKLIST_REGEX: { name: string; regex: RegExp }[] = [
 const CREDENTIAL_MATERIAL_REGEX: { name: string; regex: RegExp }[] = [
   {
     name: 'private-key',
-    regex: /-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/i,
+    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i,
   },
   {
     name: 'authorization-header',
@@ -93,6 +93,22 @@ const CREDENTIAL_MATERIAL_REGEX: { name: string; regex: RegExp }[] = [
     regex: /\b(?:account[_ -]?(?:id|number|no)|(?:tenant|user|client|open|union|app)[_-]?id)\s*[:=]\s*["']?[a-z0-9][a-z0-9_-]{7,}/i,
   },
 ];
+
+/**
+ * The same text with every piece of credential material replaced by `***`. A private key takes the
+ * whole text with it: what follows its header is the key.
+ */
+export function redactCredentialMaterial(content: string): string {
+  let text = content;
+  for (const { name, regex } of CREDENTIAL_MATERIAL_REGEX) {
+    if (name === 'private-key') {
+      if (regex.test(text)) return '***';
+      continue;
+    }
+    text = text.replace(new RegExp(regex.source, regex.flags.includes('g') ? regex.flags : `${regex.flags}g`), '***');
+  }
+  return text;
+}
 
 /** Return deterministic credential classes without retaining matched values. */
 export function detectCredentialMaterial(content: string): string[] {

@@ -5,6 +5,7 @@ import type {
   AgentAdapter, AgentEvent, AgentEventParser, AgentExit, AgentFailureKind, AgentInvocation, AgentTurnRequest, SandboxLevel,
 } from '../../ports/agent.js';
 import { asNumber, asObject, asString, clip, failureText, haystack, parseJsonObject, probeCli } from './cli-support.js';
+import { clipDetail, toolDetail } from './tool-detail.js';
 
 const DEFAULT_COMMAND = 'codex';
 
@@ -136,7 +137,8 @@ function createEventParser(): AgentEventParser {
       }
       if (NON_TOOL_ITEMS.has(itemType)) return [];
       const summary = clip(asString(item.command) ?? asString(item.query) ?? JSON.stringify(item));
-      return [{ kind: 'tool', phase: type === 'item.started' ? 'start' : 'end', name: itemType, summary }];
+      const detail = type === 'item.started' ? itemDetail(item) : undefined;
+      return [{ kind: 'tool', phase: type === 'item.started' ? 'start' : 'end', name: itemType, summary, ...(detail ? { detail } : {}) }];
     },
 
     finish(exit: AgentExit): AgentEvent[] {
@@ -152,6 +154,25 @@ function classifyFailure(exit: AgentExit): AgentFailureKind {
   if (/\b401\b|unauthorized|not logged in|codex login/i.test(text)) return 'auth';
   if (/\b429\b|rate limit/i.test(text)) return 'rate-limit';
   return 'unknown';
+}
+
+/** The shell the CLI runs a command through: `/bin/zsh -lc '…'`. What is inside is the command. */
+const SHELL_WRAPPER = /^(?:\S*\/)?(?:zsh|bash|sh)\s+-l?c\s+(['"])([\s\S]*)\1$/;
+
+/** What an item is about, in one field: its command, its query, the files it changes, the tool it calls. */
+function itemDetail(item: Record<string, unknown>): string | undefined {
+  const command = asString(item.command);
+  // Looked at only as far as it could be shown: the CLI passes on commands of any length.
+  if (command) return clipDetail(SHELL_WRAPPER.exec(command.slice(0, 8000).trim())?.[2] ?? command);
+  const query = asString(item.query);
+  if (query) return clipDetail(query);
+  if (Array.isArray(item.changes)) {
+    const paths = item.changes.slice(0, 20).map((change) => asString(asObject(change)?.path)).filter((p): p is string => Boolean(p));
+    if (paths.length) return clipDetail(paths.join(' '));
+  }
+  // A call to an external tool is named, its arguments are not shown: nothing says which of them may be seen.
+  const tool = [asString(item.server), asString(item.tool)].filter(Boolean).join(' ');
+  return (tool && clipDetail(tool)) || toolDetail(item);
 }
 
 export const codexAdapter: AgentAdapter = {

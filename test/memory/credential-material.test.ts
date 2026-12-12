@@ -13,6 +13,8 @@ test('the forms the reference already caught are still caught', () => {
     'ghp_abcdefghijklmnopqrstuvwxyz0123',
     'AKIAABCDEFGHIJKLMNOP',
     '-----BEGIN RSA PRIVATE KEY-----',
+    '-----BEGIN ENCRYPTED PRIVATE KEY-----',
+    '-----BEGIN DSA PRIVATE KEY-----',
   ]) assert.equal(detected(text), true, text);
 });
 
