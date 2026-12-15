@@ -207,3 +207,23 @@ test('the parts of one report expire together, by the age of the conversation', 
   assert.equal(await followUpThread(kit.sessions, { chatId: 'oc_1', rootMessageId: 'om_p1' }), undefined);
   assert.equal(await followUpThread(kit.sessions, { chatId: 'oc_1', rootMessageId: 'om_other' }), 'om_other', 'another task\'s reports are left alone');
 });
+
+test('the sessions of agents asked on the side under a report go when the conversation under that report goes', async () => {
+  const kit = await makeKit({ spawn: async () => okRun('s', 'ok') });
+  const { removeJobFollowUps, sweepJobFollowUps } = await import('../src/app/job-follow-up.js');
+  const { buildSideSessionKey } = await import('../src/domain/session.js');
+  const names = (): string[] => fs.readdirSync(kit.config.sessionsDir).map((name) => Buffer.from(name.replace(/\.json$/, ''), 'base64url').toString('utf8')).sort();
+  const seed = async (thread: string, jobId: string): Promise<void> => {
+    await kit.sessions.update(`chat:oc_1:thread:${thread}`, 'oc_1', thread, (r) => ({ ...r, job: { id: jobId, name: jobId, continued: true } }));
+    await kit.sessions.updateSide('oc_1', thread, 'b', (r) => ({ ...r, sessionId: 'sid-b', sessionAgent: 'b' }));
+  };
+  await seed('om_report_1', 'weekly-report');
+  await seed('om_report_2', 'other-task');
+  await kit.sessions.updateSide('oc_1', undefined, 'b', (r) => ({ ...r, sessionId: 'sid-main-b', sessionAgent: 'b' }));
+
+  assert.equal(await removeJobFollowUps(kit.config.sessionsDir, 'weekly-report'), 1);
+  assert.deepEqual(names(), ['chat:oc_1:agent:b', 'chat:oc_1:thread:om_report_2', buildSideSessionKey('oc_1', 'om_report_2', 'b')].sort());
+
+  assert.equal(await sweepJobFollowUps(kit.config.sessionsDir, 1000, Date.now() + 60_000), 1);
+  assert.deepEqual(names(), ['chat:oc_1:agent:b'], 'a side session of an ordinary conversation is not a report\'s and stays');
+});

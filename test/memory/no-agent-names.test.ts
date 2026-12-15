@@ -25,7 +25,7 @@ const PORTED = [
   'recent-thread-context.ts',
 ];
 /** Modules written for this project. */
-const OWN = ['buffer-journal.ts', 'search-terms.ts'];
+const OWN = ['buffer-journal.ts', 'credential-material.ts', 'search-terms.ts'];
 
 test('the memory directory holds the ported modules and the ones written here, flat', () => {
   assert.deepEqual(files, [...PORTED, ...OWN].sort());

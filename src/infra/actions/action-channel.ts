@@ -15,6 +15,8 @@ export interface ActionType {
   usage: string;
   /** The action only makes sense in a chat (it sends there, or reports there later): a comment thread in a document does not get it. */
   chatOnly?: boolean;
+  /** The action belongs to the agent a conversation is with (a task keeps running on it): an agent asked on the side does not get it. */
+  conversationAgentOnly?: boolean;
 }
 
 export interface ActionChannel {

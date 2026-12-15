@@ -1,7 +1,7 @@
 import type { AppConfig } from '../config.js';
-import type { Command } from '../domain/commands.js';
+import { ASK_USAGE, type Command } from '../domain/commands.js';
 import { isSafeModelName, MAX_MODEL_NAME_LENGTH } from '../domain/model-name.js';
-import { buildSessionKey, emptySession, resumableSessionId, withNewSession, type SessionRecord } from '../domain/session.js';
+import { buildSessionKey, emptySession, resumableSessionId, withNewSession, type SessionRecord, buildSideSessionKey } from '../domain/session.js';
 import type { AgentRegistry, AgentStatus } from '../infra/agents/registry.js';
 import type { ChatDefaultsStore } from '../infra/store/chat-defaults.js';
 import type { FileSessionStore } from '../infra/store/session-store.js';
@@ -76,6 +76,7 @@ const HELP = [
   '/switch <agent> — 切换 agent，不继承上下文',
   '/handoff <agent> <内容>、/switch <agent> <内容> — 切换后直接把内容交给新 agent',
   '/<agent> <内容> — /handoff <agent> <内容> 的简写：斜杠后面直接写 agent 的 id',
+  '/ask <agent> <内容> — 只问这个 agent 一次，会话仍由当前 agent 负责；可以一次问几个（/ask a,b 内容）',
   '以上三种写法里，agent 都可以写成 <agent>:<模型> 同时指定模型',
   '/model — 查看当前模型和别名',
   '/model <名字> — 设定当前 agent 的模型；/model reset 恢复默认',
@@ -158,6 +159,8 @@ export class CommandHandler {
         // Held as a turn of this session, like a switch: a message that arrives meanwhile waits for the new session.
         return { reply: await this.runner.withSessionLock(key, () => this.compact(ctx, key)) };
       }
+      // Carried out where messages are: it is a question to an agent, not a change to the conversation.
+      case 'ask': return { reply: ASK_USAGE };
       case 'new': {
         if (busy) return { reply: BUSY };
         // Held as a turn of this session: a message that arrives while the old conversation is being
@@ -296,6 +299,10 @@ export class CommandHandler {
       else handoffFailed = archived.status === 'failed';
     }
 
+    // Without a handoff the cut is as clean as /new makes it: nothing said before it, to any agent of the
+    // conversation or by one, reaches an agent after it.
+    if (!handoffWanted) await this.forgetSideState(ctx, key);
+
     // A summary that was written for an agent which then never got to use it (its first turn failed, say)
     // is still the best account of the conversation: it travels on when no newer one could be written.
     let keptEarlier = false;
@@ -408,6 +415,7 @@ export class CommandHandler {
       summary = outcome.status === 'flushed' ? outcome.summary : undefined;
       if (!summary) note = outcome.status === 'failed' ? `归档失败（${(outcome.reason ?? '原因未知').replace(/\s+/g, ' ').slice(0, 300)}），没有带上之前的摘要；对话内容已保留，稍后会再试归档。` : '没有带上之前的摘要。';
     }
+    await this.forgetSideState(ctx, key);
     await this.update(ctx, key, (r) => {
       const next = clearHandoff(withNewSession(r));
       return {
@@ -423,6 +431,15 @@ export class CommandHandler {
     this.memory?.resetInjection(ctx.chatId, ctx.threadId);
     if (summary) return '已开始新会话，并带上了上一段对话的摘要。';
     return note ? `已开始新会话。${note}` : '已开始新会话，之前的上下文不再带入。';
+  }
+
+  /**
+   * Every agent of the conversation starts over, not only the one it is with: the sessions of agents
+   * that were asked on the side go, and so does what they answered and what was last said.
+   */
+  private async forgetSideState(ctx: CommandContext, key: string): Promise<void> {
+    await Promise.all(this.registry.ids().map((agentId) => this.sessions.delete(buildSideSessionKey(ctx.chatId, ctx.threadId, agentId))));
+    this.runner.forgetExchanges(key);
   }
 
   private async flushNow(ctx: CommandContext): Promise<string> {

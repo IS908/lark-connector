@@ -110,6 +110,24 @@ test('in a group where the bot hears everything, a message it leaves unanswered 
   }
 });
 
+test('/ask through the real channel: the named agent answers under its name, and the chat stays with its own agent', async () => {
+  const { app, texts } = await makeApp(replyAgent);
+  await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_ask', content: 'draft a plan' }));
+  await until(() => texts().some((t) => t.includes('answer from fake-a')), 'the conversation\'s agent');
+  await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_ask', content: '/ask b review the plan' }));
+  await until(() => texts().some((t) => t.includes('answer from fake-b')), 'the asked agent');
+
+  const asked = texts().find((t) => t.includes('answer from fake-b'))!;
+  assert.match(JSON.parse(asked).text, /^\[b\]\nanswer from fake-b$/);
+  const main = await app.sessions.get('chat:oc_ask');
+  assert.deepEqual([main?.agent, main?.sessionAgent], [null, 'a']);
+  assert.equal(app.runner.pendingConsultations('chat:oc_ask').length, 1, 'waiting for the conversation\'s agent to be told');
+  assert.equal((await app.sessions.get('chat:oc_ask:agent:b'))?.sessionAgent, 'b');
+  // What memory keeps of the exchange is the question as asked and the answer with its author.
+  const kept = app.memory!.buffer.getMessages('oc_ask').map((m) => `${m.role}: ${m.text}`);
+  assert.deepEqual(kept.slice(-2), ['user: review the plan', 'assistant: [b] answer from fake-b']);
+});
+
 test('/agent switches the chat to another agent; the next message is answered by it', async () => {
   const { app, texts } = await makeApp(replyAgent);
   await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_switch', content: '/switch b' }));

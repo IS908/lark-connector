@@ -1,8 +1,11 @@
+import { isSafeModelName } from './model-name.js';
 /** In-chat control commands. They are handled by the channel core and never reach an agent. */
 export type Command =
   | { kind: 'agent-show' }
   /** `message`: what the person wants to ask the new agent, given in the same line as the switch. */
   | { kind: 'agent-switch'; agentId: string; fresh: boolean; model?: string; message?: string }
+  /** One question to one or several agents, each answering on its own; the conversation stays with its agent. */
+  | { kind: 'ask'; targets: Array<{ agentId: string; model?: string }>; message: string }
   | { kind: 'model-show' }
   | { kind: 'model-set'; name: string }
   | { kind: 'model-reset' }
@@ -18,6 +21,35 @@ export type Command =
   | { kind: 'invalid'; message: string };
 
 export const SWITCH_USAGE = '切换 agent：/handoff <agent> 由当前 agent 总结后交接，带着上下文；/switch <agent> 不继承上下文。agent 后面可以直接跟要问的内容，也可以写成 <agent>:<模型> 同时指定模型。';
+
+export const ASK_USAGE = '用法：/ask <agent> <要问的内容>。只问这一次，会话仍由当前的 agent 负责。可以一次问几个（/ask a,b 问题），也可以带模型（/ask a:模型 问题）。';
+/** More than this many agents in one /ask is taken for a mistake. */
+const MAX_ASK_TARGETS = 4;
+
+/** "a,b:model question" → who is asked and what. */
+function askTargets(rest: string, agentIds: readonly string[]): Command {
+  // The names up to the first word that is not joined to them by a comma; spaces around the commas are fine.
+  const list = /^[^\s,，]+(?:\s*[,，]\s*[^\s,，]+)*/.exec(rest)?.[0] ?? '';
+  const message = rest.slice(list.length).trim();
+  if (!list) return { kind: 'invalid', message: ASK_USAGE };
+  const targets: Array<{ agentId: string; model?: string }> = [];
+  for (const name of list.split(/\s*[,，]\s*/)) {
+    const colon = firstColon(name);
+    const typedId = colon < 0 ? name : name.slice(0, colon);
+    const model = colon < 0 ? undefined : name.slice(colon + 1);
+    if (!typedId || model === '') return { kind: 'invalid', message: ASK_USAGE };
+    const agentId = agentIds.find((id) => id.toLowerCase() === typedId.toLowerCase());
+    if (!agentId) return { kind: 'invalid', message: `没有叫 ${typedId.slice(0, 40)} 的 agent。可以问的有：${agentIds.join('、') || '（无）'}。` };
+    if (targets.some((t) => t.agentId === agentId)) return { kind: 'invalid', message: `${agentId} 重复了。同一个 agent 一次只问一遍。` };
+    // Said here rather than dropped later: a name that cannot be used would silently become the default model.
+    if (model !== undefined && !isSafeModelName(model)) return { kind: 'invalid', message: `模型名 ${model.slice(0, 40)} 不能用：不能以 - 开头，不能有控制字符，最长 128 个字符。` };
+    targets.push({ agentId, ...(model ? { model } : {}) });
+  }
+  if (targets.length > MAX_ASK_TARGETS) return { kind: 'invalid', message: `一次最多问 ${MAX_ASK_TARGETS} 个 agent。` };
+  if (!message) return { kind: 'invalid', message: `/ask 后面还要写要问的内容。${ASK_USAGE}` };
+  if (parseCommand(message, agentIds)) return { kind: 'invalid', message: '/ask 后面跟的是另一条指令，不是要问的内容。请分两条发。' };
+  return { kind: 'ask', targets, message };
+}
 
 const BARE: Record<string, Command> = {
   '/new': { kind: 'new' }, '/compact': { kind: 'compact' }, '/stop': { kind: 'stop' }, '/help': { kind: 'help' }, '/flush': { kind: 'flush' }, '/memory': { kind: 'memory-show' },
@@ -71,6 +103,8 @@ export function parseCommand(text: string, agentIds: readonly string[] = []): Co
 
   // Whether a switch carries the context over is said by the command itself, never by a flag or a default.
   if (word === '/handoff' || word === '/switch') return switchTarget(rest, word === '/switch', agentIds);
+
+  if (word === '/ask') return askTargets(rest, agentIds);
 
   if (word === '/agent') {
     if (!rest) return { kind: 'agent-show' };

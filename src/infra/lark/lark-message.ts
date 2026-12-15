@@ -38,6 +38,11 @@ export interface LarkMessage {
   mentions?: Array<{ id: string; name: string }>;
   /** True when this bot's open_id appears in mentions. Forwarded to the agent as meta.bot_mentioned. */
   botMentioned?: boolean;
+  /**
+   * Set when the message is a question to one or several agents on the side (/ask): who is asked. The
+   * conversation stays with its own agent. `text` is then the question alone.
+   */
+  askAgents?: Array<{ agentId: string; model?: string }>;
   /** True when a trusted group allowlist let a non-@mention message reach the agent. */
   unmentionedGroupTrigger?: boolean;
   attachments?: Array<{ fileKey: string; fileName: string; fileType: string }>;

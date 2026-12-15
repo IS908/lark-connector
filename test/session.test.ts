@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { parseCommand } from '../src/domain/commands.js';
 import {
   buildSessionKey, emptySession, resolveAgent, resolveCwd, resumableSessionId, withNewSession, type SessionRecord,
 } from '../src/domain/session.js';
@@ -143,4 +144,40 @@ test('withNewSession keeps the conversation boundary and drops the memory visibi
   const r = withNewSession(rec({ sessionId: 'sid', sessionAgent: 'a', boundary: { generation: 2 }, memoryVisibility: { policy: 'p', senderId: 'ou_1' } }));
   assert.deepEqual(r.boundary, { generation: 2 });
   assert.equal(r.memoryVisibility, undefined);
+});
+
+test('/ask names one or several agents and carries the question; the conversation is not switched', () => {
+  const ids = ['alpha', 'beta', 'gamma'];
+  assert.deepEqual(parseCommand('/ask beta what is wrong with this code', ids), { kind: 'ask', targets: [{ agentId: 'beta' }], message: 'what is wrong with this code' });
+  assert.deepEqual(parseCommand('/ask alpha,beta is this plan sound?', ids), { kind: 'ask', targets: [{ agentId: 'alpha' }, { agentId: 'beta' }], message: 'is this plan sound?' });
+  assert.deepEqual(parseCommand('/ask Beta:fast-model，gamma 评审一下\n第二行', ids),
+    { kind: 'ask', targets: [{ agentId: 'beta', model: 'fast-model' }, { agentId: 'gamma' }], message: '评审一下\n第二行' }, 'a full-width comma, any case, a model after a colon, the message with its line breaks');
+  assert.deepEqual(parseCommand('@_user_1 /ask beta hi', ids), { kind: 'ask', targets: [{ agentId: 'beta' }], message: 'hi' });
+});
+
+test('/ask says what is wrong when it cannot be carried out as written', () => {
+  const ids = ['alpha', 'beta'];
+  const invalid = (text: string): string => {
+    const command = parseCommand(text, ids);
+    assert.equal(command?.kind, 'invalid', text);
+    return command?.kind === 'invalid' ? command.message : '';
+  };
+  assert.match(invalid('/ask'), /用法/);
+  assert.match(invalid('/ask beta'), /要问的内容/);
+  assert.match(invalid('/ask delta what now'), /delta/);
+  assert.match(invalid('/ask alpha,delta what now'), /delta/);
+  assert.match(invalid('/ask beta,beta twice'), /重复/);
+  assert.match(invalid('/ask beta: what'), /用法/);
+  assert.match(invalid('/ask beta /stop'), /另一条指令/);
+  assert.match(invalid('/ask alpha,beta,alpha2,x,y,z q'), /alpha2|x/);
+});
+
+test('/ask accepts spaces around the commas, and refuses a model name that could be read as an option', () => {
+  const ids = ['alpha', 'beta'];
+  assert.deepEqual(parseCommand('/ask alpha, beta is this sound?', ids), { kind: 'ask', targets: [{ agentId: 'alpha' }, { agentId: 'beta' }], message: 'is this sound?' });
+  assert.deepEqual(parseCommand('/ask alpha ,beta is this sound?', ids), { kind: 'ask', targets: [{ agentId: 'alpha' }, { agentId: 'beta' }], message: 'is this sound?' });
+  assert.deepEqual(parseCommand('/ask alpha ， beta:m1 q', ids), { kind: 'ask', targets: [{ agentId: 'alpha' }, { agentId: 'beta', model: 'm1' }], message: 'q' });
+  const unsafe = parseCommand('/ask beta:--dangerous q', ids);
+  assert.equal(unsafe?.kind, 'invalid');
+  assert.match(unsafe?.kind === 'invalid' ? unsafe.message : '', /模型/);
 });

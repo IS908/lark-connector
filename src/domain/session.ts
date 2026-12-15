@@ -41,6 +41,11 @@ export interface SessionRecord {
   workdir?: string;
   /** This record only points at another thread of the same chat: a further message of the same report. */
   aliasOf?: string;
+  /**
+   * Set on the record of one agent's own session inside a conversation: the agent that is asked on the
+   * side there (/ask), while the conversation stays with its own agent. See `buildSideSessionKey`.
+   */
+  sideAgent?: string;
   updatedAt: number;
 }
 
@@ -67,6 +72,19 @@ export function buildSessionKey(chatId: string, threadId?: string): string {
 export function sessionThreadId(message: { threadId?: string; sessionThread?: string }): string | undefined {
   if (message.sessionThread) return message.sessionThread;
   return message.threadId?.startsWith('omt_') ? message.threadId : undefined;
+}
+
+/**
+ * The key of one agent's own session inside a conversation. A conversation has one agent in charge;
+ * any other agent can be asked on the side and then keeps a session of its own there, so that it
+ * goes on where it left off when asked again.
+ */
+export function buildSideSessionKey(chatId: string, threadId: string | undefined, agentId: string): string {
+  return `${buildSessionKey(chatId, threadId)}:agent:${agentId}`;
+}
+
+export function emptySideSession(chatId: string, threadId: string | undefined, agentId: string): SessionRecord {
+  return { ...emptySession(chatId, threadId), key: buildSideSessionKey(chatId, threadId, agentId), agent: agentId, sideAgent: agentId };
 }
 
 export function emptySession(chatId: string, threadId?: string): SessionRecord {

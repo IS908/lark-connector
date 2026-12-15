@@ -1,4 +1,4 @@
-import { redactCredentialMaterial } from '../infra/memory/privacy-rules.js';
+import { redactCredentialMaterial } from '../infra/memory/credential-material.js';
 
 /** A step's detail is one line of at most this many characters. */
 const MAX_CHARS = 120;

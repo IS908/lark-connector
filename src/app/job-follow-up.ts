@@ -65,9 +65,11 @@ export async function followUpThread(
 export const JOB_FOLLOW_UP_MAX_AGE_MS = 30 * 24 * 3600 * 1000;
 
 interface StoredFollowUp { file: string; chatId: string; threadId: string; jobId: string; aliasOf: string | null; updatedAt: number }
+/** The record of an agent asked on the side in some conversation. */
+interface StoredSideSession { file: string; chatId: string; threadId: string }
 
 /** Every record of a report conversation in the session directory. Files that are anything else are skipped. */
-async function storedFollowUps(sessionsDir: string): Promise<StoredFollowUp[]> {
+async function storedFollowUps(sessionsDir: string, sideSessions?: StoredSideSession[]): Promise<StoredFollowUp[]> {
   const names = await fs.readdir(sessionsDir).catch(() => [] as string[]);
   const found: StoredFollowUp[] = [];
   for (const name of names) {
@@ -75,6 +77,10 @@ async function storedFollowUps(sessionsDir: string): Promise<StoredFollowUp[]> {
     const file = path.join(sessionsDir, name);
     try {
       const record = JSON.parse(await fs.readFile(file, 'utf8')) as Partial<SessionRecord> | null;
+      if (record && typeof record === 'object' && typeof record.sideAgent === 'string' && record.threadId) {
+        sideSessions?.push({ file, chatId: String(record.chatId ?? ''), threadId: String(record.threadId) });
+        continue;
+      }
       if (!record || typeof record !== 'object' || !record.job || typeof record.job.id !== 'string') continue;
       found.push({
         file, chatId: String(record.chatId ?? ''), threadId: String(record.threadId ?? ''), jobId: record.job.id,
@@ -94,16 +100,27 @@ async function storedFollowUps(sessionsDir: string): Promise<StoredFollowUp[]> {
  * its conversation goes, not on their own age. Returns how many records were removed.
  */
 export async function sweepJobFollowUps(sessionsDir: string, maxAgeMs: number, now: number = Date.now()): Promise<number> {
-  const records = await storedFollowUps(sessionsDir);
+  const sideSessions: StoredSideSession[] = [];
+  const records = await storedFollowUps(sessionsDir, sideSessions);
+  const gone = new Set<string>();
   const lastTouched = new Map(records.filter((r) => !r.aliasOf).map((r) => [`${r.chatId}\n${r.threadId}`, r.updatedAt]));
   let removed = 0;
   for (const record of records) {
     const age = record.aliasOf ? lastTouched.get(`${record.chatId}\n${record.aliasOf}`) ?? record.updatedAt : record.updatedAt;
     if (now - age <= maxAgeMs) continue;
     await fs.rm(record.file, { force: true });
+    gone.add(`${record.chatId}\n${record.threadId}`);
     removed++;
   }
+  await removeSideSessions(sideSessions, gone);
   return removed;
+}
+
+/** The sessions of agents that were asked on the side in a conversation that is gone have nothing to belong to. */
+async function removeSideSessions(sideSessions: StoredSideSession[], gone: Set<string>): Promise<void> {
+  for (const side of sideSessions) {
+    if (gone.has(`${side.chatId}\n${side.threadId}`)) await fs.rm(side.file, { force: true });
+  }
 }
 
 /**
@@ -113,10 +130,14 @@ export async function sweepJobFollowUps(sessionsDir: string, maxAgeMs: number, n
  */
 export async function removeJobFollowUps(sessionsDir: string, jobId: string): Promise<number> {
   let removed = 0;
-  for (const record of await storedFollowUps(sessionsDir)) {
+  const sideSessions: StoredSideSession[] = [];
+  const gone = new Set<string>();
+  for (const record of await storedFollowUps(sessionsDir, sideSessions)) {
     if (record.jobId !== jobId) continue;
     await fs.rm(record.file, { force: true });
+    gone.add(`${record.chatId}\n${record.threadId}`);
     removed++;
   }
+  await removeSideSessions(sideSessions, gone);
   return removed;
 }

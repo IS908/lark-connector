@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { emptySession, type SessionRecord } from '../../domain/session.js';
+import { buildSideSessionKey, emptySession, emptySideSession, type SessionRecord } from '../../domain/session.js';
 
 const asRecord = (v: unknown): Record<string, unknown> | null =>
   v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
@@ -10,8 +10,12 @@ const str = (v: unknown): string | null => (typeof v === 'string' && v ? v : nul
 function normalise(key: string, raw: unknown): SessionRecord | null {
   const obj = asRecord(raw);
   if (!obj || obj.key !== key || typeof obj.chatId !== 'string') return null;
-  const base = emptySession(obj.chatId, str(obj.threadId) ?? undefined);
+  const sideAgent = str(obj.sideAgent);
+  const base = sideAgent
+    ? emptySideSession(obj.chatId, str(obj.threadId) ?? undefined, sideAgent)
+    : emptySession(obj.chatId, str(obj.threadId) ?? undefined);
   if (base.key !== key) return null;
+
   const models: Record<string, string> = {};
   for (const [k, v] of Object.entries(asRecord(obj.models) ?? {})) if (typeof v === 'string') models[k] = v;
   const handoff = asRecord(obj.pendingHandoff);
@@ -89,11 +93,24 @@ export class FileSessionStore {
     await fs.rename(tmp, file);
   }
 
+  /** Removes a record. Missing is fine. */
+  async delete(key: string): Promise<void> {
+    await fs.rm(this.fileFor(key), { force: true });
+  }
+
+  /** `update` for the record of one agent's own session inside a conversation. */
+  updateSide(chatId: string, threadId: string | undefined, agentId: string, fn: (record: SessionRecord) => SessionRecord): Promise<SessionRecord> {
+    return this.update(buildSideSessionKey(chatId, threadId, agentId), chatId, threadId, fn, () => emptySideSession(chatId, threadId, agentId));
+  }
+
   /** Read-modify-write, serialised per key so concurrent updates never lose each other. */
-  update(key: string, chatId: string, threadId: string | undefined, fn: (record: SessionRecord) => SessionRecord): Promise<SessionRecord> {
+  update(
+    key: string, chatId: string, threadId: string | undefined, fn: (record: SessionRecord) => SessionRecord,
+    create: () => SessionRecord = () => emptySession(chatId, threadId),
+  ): Promise<SessionRecord> {
     const previous = this.chains.get(key) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(async () => {
-      const current = (await this.get(key)) ?? emptySession(chatId, threadId);
+      const current = (await this.get(key)) ?? create();
       const updated = fn(current);
       await this.put(updated);
       return updated;

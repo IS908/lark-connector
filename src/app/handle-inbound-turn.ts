@@ -185,6 +185,15 @@ export function createInboundHandlers(deps: InboundDeps): {
         await safeSend({ ...routed(message, COMMENT_COMMANDS_NOTE), routing: 'standalone' });
         return true;
       }
+      if (command.kind === 'ask') {
+        // A question, not a change to the conversation: it goes the way of a message (acknowledged, its
+        // attachments fetched, recorded, queued), marked with who is asked and reduced to the question.
+        message.askAgents = command.targets;
+        message.text = command.message;
+        message.currentUserText = command.message;
+        await (resume ?? (() => handlers.message(message)))();
+        return true;
+      }
       const carryOut = async (): Promise<void> => {
         let reply: string;
         let continueWith: string | undefined;
@@ -226,9 +235,49 @@ export function createInboundHandlers(deps: InboundDeps): {
     },
 
     async message(message: LarkMessage): Promise<void> {
+      const asked = message.askAgents ?? [];
+      if (asked.length === 0) {
+        await runTurn(message);
+        return;
+      }
+      const key = buildSessionKey(message.chatId, sessionThreadId(message));
+      // Asking the agent the conversation is with anyway is an ordinary turn of it, with everything that is its own.
+      const own = await deps.runner.conversationAgent(message.chatId, sessionThreadId(message));
+      const targets = asked.map((target) => (target.agentId === own && !target.model ? undefined : target));
+      // The acknowledgement of a message nobody addressed to the bot is put on once, whoever starts to work first.
+      const ack = { pending: message.unmentionedGroupTrigger === true };
+      let replied = false;
+      // The conversation is held from the first agent to the last: it is busy in between as well, other
+      // turns wait, and /stop ends the question, not just the agent that happens to be at work.
+      // One after another: the agents of a conversation work on the same files.
+      await deps.runner.holdSession(key, async (hold) => {
+        for (const target of targets) {
+          if (hold.stopped) break;
+          const result = await runTurn(message, target, { keepAck: true, held: true, ack });
+          replied = replied || result === 'replied';
+          if (result === 'stopped') break;
+        }
+      });
+      // No answer and no explanation went out, so nothing has taken the acknowledgement off the message.
+      if (!replied) deps.revokeAck(message.messageId);
+    },
+  };
+
+  /**
+   * One turn for one message: on the conversation's agent, or, with `side`, on an agent asked on the
+   * side. Resolves with what came of it: 'replied' (an answer or an explanation went out), 'silent'
+   * (nothing was sent), 'stopped' (/stop).
+   */
+  async function runTurn(
+    message: LarkMessage, side?: { agentId: string; model?: string },
+    opts: { keepAck?: boolean; held?: boolean; ack?: { pending: boolean } } = {},
+  ): Promise<'replied' | 'silent' | 'stopped'> {
+    {
       // An emoji on one of the bot's replies is a turn too, but one the agent may answer with silence:
       // nothing is sent unless the agent produced a real reply.
       const isReaction = message.messageType === 'reaction';
+      const releaseAck = (): void => { if (!opts.keepAck) deps.revokeAck(message.messageId); };
+      let result: 'replied' | 'silent' | 'stopped' = 'silent';
 
       const rules = await readRules();
       let channel: ActionChannel | null = null;
@@ -281,7 +330,7 @@ export function createInboundHandlers(deps: InboundDeps): {
 
       try {
         // Keyed by conversation: an agent that keeps the directories it was given needs one that still exists on later turns.
-        const offered = actionsFor(message);
+        const offered = actionsFor(message).filter((h) => !side || !h.conversationAgentOnly);
         channel = await createActionChannel(deps.config.turnsDir, offered, buildSessionKey(message.chatId, sessionThreadId(message)));
         const actionChannel = channel;
         const images = imagePathsOf(message);
@@ -289,10 +338,15 @@ export function createInboundHandlers(deps: InboundDeps): {
         const inboxDirs = await chatInboxDirs(message.chatId);
         progress.start();
         let turnAgent: string | null = null;
-        let lateAck = message.unmentionedGroupTrigger === true;
+        // Shared by the turns of one message when there are several: the message is acknowledged once.
+        const lateAck = opts.ack ?? { pending: message.unmentionedGroupTrigger === true };
         const outcome = await deps.runner.runChatTurn({
           chatId: message.chatId,
           threadId: sessionThreadId(message),
+          ...(side ? { side } : {}),
+          ...(opts.held ? { held: true } : {}),
+          // What was said, for the other agents of the conversation to be told. An emoji says nothing.
+          ...(isReaction ? {} : { userText: message.currentUserText ?? message.text }),
           buildPrompt: (ctx) => {
             // Known from here on: which agent this turn runs on, and the model it was asked to use.
             turnAgent = ctx.agentId;
@@ -304,6 +358,11 @@ export function createInboundHandlers(deps: InboundDeps): {
               rulesText: ctx.injectRules ? rules : null,
               handoff: ctx.handoff,
               ...(ctx.job ? { job: ctx.job } : {}),
+              ...(ctx.side ? { side: ctx.side } : {}),
+              ...(ctx.lastExchange ? { lastExchange: ctx.lastExchange } : {}),
+              ...(ctx.consultations ? { consultations: ctx.consultations } : {}),
+              // What memory left out as "already given" was given to the conversation's agent, not to this one.
+              ...(ctx.side ? { fullMemory: true } : {}),
               actionInstructions: ctx.sandbox === 'read-only' || offered.length === 0 ? null : actionChannel.promptInstructions,
               imageInput: ctx.imageInput,
             });
@@ -319,8 +378,8 @@ export function createInboundHandlers(deps: InboundDeps): {
             // A message nobody addressed to the bot was not acknowledged on arrival. The first tool call
             // is the first sign that it will be answered: an agent that stays silent, or answers at once,
             // never makes one.
-            if (lateAck && event.kind === 'tool' && event.phase === 'start') {
-              lateAck = false;
+            if (lateAck.pending && event.kind === 'tool' && event.phase === 'start') {
+              lateAck.pending = false;
               deps.acknowledge?.(message);
             }
             // The agent names the model it really runs on, which also tells what "default" was.
@@ -335,23 +394,28 @@ export function createInboundHandlers(deps: InboundDeps): {
           + ` context_reset=${outcome.contextReset} ${usageDetail(outcome.usage)} ms=${outcome.durationMs}`
           + (outcome.failure ? ` error=${clip(outcome.errorSummary)}` : ''));
 
+        if (outcome.failure === 'aborted') result = 'stopped';
         if (outcome.ok) {
           if (outcome.text.trim() === NO_REPLY_SENTINEL) {
-            deps.revokeAck(message.messageId);
+            releaseAck();
           } else {
             const prefix = outcome.contextReset ? '（之前的会话无法续上，上下文已重置。）\n\n' : '';
+            // An answer from an agent asked on the side says whose it is: the conversation is not with that agent.
+            const name = outcome.side ? `[${outcome.agentId}]` : '';
             // The reply sender picks the form: short answers as plain text, structured ones as a card.
             // Only cards show the footer (agent:model · time · tokens); /agent tells the user the agent and model at any time.
-            await safeSend({ ...routed(message, prefix + outcome.text), runtimeFooter: runtimeFooter(outcome) });
-            deps.memory?.recordBotReply(message.chatId, sessionThreadId(message), outcome.text);
+            await safeSend({ ...routed(message, `${name ? `${name}\n` : ''}${prefix}${outcome.text}`), runtimeFooter: runtimeFooter(outcome) });
+            deps.memory?.recordBotReply(message.chatId, sessionThreadId(message), `${name ? `${name} ` : ''}${outcome.text}`);
+            result = 'replied';
           }
         } else {
           const text = isReaction ? null : failureReply(outcome);
           if (text === null) {
             if (outcome.failure !== 'aborted') log(`[inbound] no reply for ${message.messageId}: ${outcome.failure} ${clip(outcome.errorSummary)}`);
-            deps.revokeAck(message.messageId);
+            releaseAck();
           } else {
             await safeSend(routed(message, text));
+            result = 'replied';
           }
         }
 
@@ -367,12 +431,16 @@ export function createInboundHandlers(deps: InboundDeps): {
         log(`[inbound] turn failed for message ${message.messageId}: ${err instanceof Error ? err.message : String(err)}`);
         await progress.finish('failed');
         deps.memory?.resetInjection(message.chatId, sessionThreadId(message));
-        if (!isReaction) await safeSend(routed(message, '处理这条消息时出错了，请稍后再试。'));
+        if (!isReaction) {
+          await safeSend(routed(message, '处理这条消息时出错了，请稍后再试。'));
+          result = 'replied';
+        }
       } finally {
         progress.stop();
         await channel?.cleanup().catch(() => undefined);
       }
-    },
-  };
+      return result;
+    }
+  }
   return handlers;
 }

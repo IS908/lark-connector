@@ -237,6 +237,8 @@ export function jobActionHandlers(deps: JobActionDeps): ActionHandler[] {
     type,
     // A task reports to the conversation that created it, and a comment thread cannot take a report.
     chatOnly: true,
+    // A task runs on the conversation's agent, so it is that agent's to create.
+    conversationAgentOnly: true,
     usage: USAGE[type] + (type === 'create_job' || type === 'upsert_job' ? agentOption : ''),
     async handle(raw: ParsedAction, ctx: ActionContext): Promise<ActionResult> {
       const parsed = Schemas[type].safeParse(raw);
