@@ -80,6 +80,10 @@ export const GLOBAL_CONFIG_ITEMS: readonly ConfigItem[] = [
     zh: '进度卡片的步骤显示到什么程度。names：只显示工具名；commands：执行命令的步骤另外显示用了哪些程序（如 git status、npm test），参数全部不显示；detail：显示命令、路径、搜索词等摘要，显示前去掉识别得出的凭据（识别靠写法，不保证干净）。auto：单聊用 detail，群聊用 commands。',
     en: 'How much a step in the progress card shows. names: the tool only; commands: also which programs a shell command runs, never their arguments; detail: the command, path or query, with recognised secrets removed (by pattern only). auto: detail in direct chats, commands elsewhere.' }),
 
+  item({ env: 'LARK_CONNECTION_WATCH', field: 'connectionWatch', kind: 'bool', group: 'Messaging', default: true,
+    zh: '电脑休眠醒来或换了网络之后，主动重建和飞书的长连接，不等旧连接自己超时。适合装在笔记本上的实例。设 false 关闭，连接仍会自行恢复，只是可能要等几分钟。',
+    en: 'After the machine wakes up or joins another network, make the long connection to Feishu anew at once instead of waiting for the old one to time out. false: the connection still recovers by itself, within a few minutes.' }),
+
   // Keys below keep the names and defaults of codex-lark-plugin v2.22.0 because the ported channel code reads them.
   item({ env: 'LARK_ACK_EMOJI', field: 'ackEmoji', kind: 'string', group: 'Messaging', default: 'MeMeMe', emptyAllowed: true,
     zh: '群里收到消息时加的确认表情，答复发出后撤掉。没有 @ 机器人的群消息（群在免 @ 名单里时）不在收到时加，等 agent 开始调用工具才加。留空关闭。', en: 'Acknowledgement reaction added on receive in groups and removed once the reply is out. A group message that did not mention the bot gets it only when the agent starts a tool call. Empty disables it.' }),

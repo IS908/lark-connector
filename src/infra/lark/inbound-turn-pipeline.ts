@@ -14,7 +14,7 @@ import type { LarkTransport } from './lark-transport-contracts.js';
 import { addQuotedContext } from './quoted-context-loader.js';
 
 export interface LatestInboundMessageTracker {
-  record(chatId: string, msg: { messageId: string; threadId?: string; timestamp: number }): void;
+  record(chatId: string, msg: { messageId: string; threadId?: string; rootMessageId?: string; timestamp: number }): void;
 }
 
 export interface ChatTypeWriter {
@@ -45,6 +45,7 @@ export async function prepareInboundTurn(
   deps.latestMessageTracker.record(message.chatId, {
     messageId: message.messageId,
     threadId: message.threadId,
+    ...(message.rootMessageId ? { rootMessageId: message.rootMessageId } : {}),
     timestamp: Date.now(),
   });
   deps.ackReactions.recordInbound(message.messageId);

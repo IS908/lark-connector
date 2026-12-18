@@ -13,7 +13,7 @@ import {
 } from './ack-reactions.js';
 import type { TurnObligationTracker } from './turn-obligation.js';
 import { logSafeError } from './safe-log.js';
-import { resolveReplyRouting } from './reply-routing-policy.js';
+import { isFeishuOpenMessageId, resolveReplyRouting } from './reply-routing-policy.js';
 import {
   createOpenApiLarkTransport,
 } from './lark-transport.js';
@@ -195,6 +195,22 @@ export async function sendFeishuReply(
   if (!route.ok) return route.result;
   const { effectiveReplyTo, shouldStayInThread } = route;
 
+  /**
+   * Added for lark-connector: the messages of this thread a reply can hang on besides `target`, best
+   * first: the message the thread started from, then what the bot last said in it. Null outside a
+   * thread. A conversation that goes by a message id is a chain of quote-replies, not a thread:
+   * hanging an answer "in the thread" of its first message would open one there and hide the answer.
+   */
+  function otherThreadMessages(target: string): string[] | null {
+    if (!thread_id || isFeishuOpenMessageId(thread_id)) return null;
+    const root = latestMessageTracker?.threadRoot?.(chat_id, thread_id);
+    const own = botMessageTracker?.latestInThread?.(chat_id, thread_id) ?? [];
+    return [...new Set([root, ...own])].filter((id): id is string => !!id && id !== target && isFeishuOpenMessageId(id));
+  }
+
+  /** Added for lark-connector: what was meant for the thread and had to go to the chat. */
+  const outsideThread = new Set<string>();
+
   // Thread-aware routing: follow-up messages (text chunks 2..N, card 2..N,
   // attachments) must stay in the same thread as the first reply.
   async function sendTransportMessage(args: {
@@ -205,14 +221,19 @@ export async function sendFeishuReply(
     const uuid = idempotencyKey
       ? createHash('sha256').update(`${idempotencyKey}:${sendOrdinal++}`).digest('hex').slice(0, 32)
       : undefined;
-    return await transport.sendMessage({
+    // Added for lark-connector: where else in the thread the message can hang when its target is gone.
+    const threadAnchors = args.replyTo ? otherThreadMessages(args.replyTo) : null;
+    const sent = await transport.sendMessage({
       chatId: chat_id,
       input: args.input,
       ...(args.replyTo ? { replyTo: args.replyTo } : {}),
       ...(args.replyInThread ? { replyInThread: true } : {}),
+      ...(threadAnchors ? { threadAnchors } : {}),
       ...(uuid ? { uuid } : {}),
       ...(retry ? { retry } : {}),
     });
+    if (sent?.outsideThread && sent.messageId) outsideThread.add(sent.messageId);
+    return sent;
   }
 
   async function sendFollowup(input: LarkTransportInput): Promise<any> {
@@ -228,7 +249,8 @@ export async function sendFeishuReply(
   ): void {
     if (messageId) {
       deliveredMessageIds.push(messageId);
-      botMessageTracker?.add(messageId, { chatId: chat_id, threadId: thread_id, quotedContext });
+      // What landed in the chat is not part of the thread: nothing is to be hung on it there later.
+      botMessageTracker?.add(messageId, { chatId: chat_id, threadId: outsideThread.has(messageId) ? undefined : thread_id, quotedContext });
     }
   }
 

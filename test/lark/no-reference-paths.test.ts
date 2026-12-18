@@ -20,7 +20,7 @@ test('no file under src/infra/lark refers to a .codex path', () => {
 });
 
 /** Modules written for this project, with nothing taken over from the reference. */
-const OWN = new Set(['progress-card.ts']);
+const OWN = new Set(['connection-watch.ts', 'progress-card.ts']);
 
 test('every ported file starts with its source line', () => {
   const offenders = files.filter((name) => !OWN.has(name)).filter((name) => {

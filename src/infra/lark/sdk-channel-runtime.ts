@@ -8,6 +8,8 @@ import type {
   ReactionEvent,
   RejectEvent,
 } from '@larksuite/channel';
+import { appConfig } from '../../config.js';
+import { ConnectionWatch } from './connection-watch.js';
 import type { SdkChannelRuntimeTarget } from './lark-message.js';
 import { createSdkChannelScaffold } from './sdk-channel-scaffold.js';
 import { debugLog } from './debug-log.js';
@@ -29,7 +31,21 @@ export interface SdkRuntimeOptions {
   createChannel?: () => SdkRuntimeChannel;
 }
 
+/** Added for lark-connector: something that has the connection made anew when it can no longer be trusted. */
+export type ConnectionWatcher = (reconnect: () => Promise<void>, connected: () => boolean) => { stop(): void } | null;
+
+const say = (line: string) => console.error(`[connection] ${new Date().toISOString()} ${line}`);
+
+function watchWithTimer(reconnect: () => Promise<void>, connected: () => boolean): { stop(): void } | null {
+  if (!appConfig.connectionWatch) return null;
+  const watch = new ConnectionWatch({ reconnect, connected, log: say });
+  watch.start();
+  return watch;
+}
+
 export interface SdkRuntimeRetryOptions extends SdkRuntimeOptions {
+  /** Added for lark-connector: how the connection is watched once it stands. Default: see `ConnectionWatch`. */
+  watchConnection?: ConnectionWatcher;
   retryDelayMs?: number | ((attempt: number, err: unknown) => number);
   onRetry?: (err: unknown, attempt: number, delayMs: number) => void;
   onConnected?: (sdkChannel: SdkRuntimeChannel) => void | Promise<void>;
@@ -107,6 +123,10 @@ export async function startSdkChannelRuntime(
     logSafeError('[sdk-channel] Runtime error:', err);
   });
 
+  // Added for lark-connector: when the connection went away and when it came back.
+  sdkChannel.on('reconnecting', () => say('connection lost; reconnecting'));
+  sdkChannel.on('reconnected', () => say('connected again'));
+
   await sdkChannel.connect();
   channel.setBotOpenId(sdkChannel.botIdentity?.openId);
   debugLog('[sdk-channel] SDK channel runtime connected');
@@ -120,6 +140,7 @@ export function startSdkChannelRuntimeWithRetry(
   let stopped = false;
   let retryTimer: NodeJS.Timeout | null = null;
   let wakeRetry: (() => void) | null = null;
+  let watch: { stop(): void } | null = null;
 
   const waitForRetry = (delayMs: number) => new Promise<void>((resolve) => {
     if (delayMs <= 0 || stopped) {
@@ -149,6 +170,20 @@ export function startSdkChannelRuntimeWithRetry(
               logSafeError('[sdk-channel] Runtime disconnect after startup failure failed:', disconnectError);
             }
             throw err;
+          }
+        }
+        if (!stopped) {
+          // Added for lark-connector. The SDK does not offer this reconnect to its callers; it is the
+          // one its own keepalive uses. Without it the connection still recovers, only later.
+          const forceReconnect = (sdkChannel as { forceReconnect?: unknown }).forceReconnect;
+          if (typeof forceReconnect === 'function') {
+            const status = (sdkChannel as { getConnectionStatus?: () => { state?: string } | undefined }).getConnectionStatus;
+            watch = (options.watchConnection ?? watchWithTimer)(
+              () => forceReconnect.call(sdkChannel) as Promise<void>,
+              () => typeof status === 'function' && status.call(sdkChannel)?.state === 'connected',
+            );
+          } else {
+            say('this channel cannot be reconnected on demand; after sleep or a change of network it recovers by itself, within a few minutes');
           }
         }
         return;
@@ -181,6 +216,8 @@ export function startSdkChannelRuntimeWithRetry(
       }
       wakeRetry?.();
       wakeRetry = null;
+      watch?.stop();
+      watch = null;
     },
   };
 }

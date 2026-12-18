@@ -44,6 +44,12 @@ export interface LarkTransportSendRequest {
   input: LarkTransportInput;
   replyTo?: string;
   replyInThread?: boolean;
+  /**
+   * Added for lark-connector: set, also when empty, for a reply inside a thread: other messages of
+   * that thread, best first. When `replyTo` is gone the message is hung on the first of these that
+   * takes a reply, so that it stays in the thread.
+   */
+  threadAnchors?: string[];
   uuid?: string;
   receiveIdType?: 'chat_id' | 'open_id' | 'user_id';
   forceRaw?: boolean;
@@ -52,6 +58,8 @@ export interface LarkTransportSendRequest {
 
 export interface LarkTransportSendResult {
   messageId?: string;
+  /** Added for lark-connector: the message was meant for a thread and no message of the thread took it. */
+  outsideThread?: boolean;
   chunkIds?: string[];
 }
 

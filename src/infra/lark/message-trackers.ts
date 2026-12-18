@@ -34,6 +34,19 @@ export class BotMessageTracker {
   get(messageId: string): TrackedBotMessage | undefined {
     return this.map.get(messageId);
   }
+
+  /**
+   * Added for lark-connector: what the bot last said in one thread, newest first. An answer whose
+   * own question was withdrawn can hang on one of these and so stay in the thread.
+   */
+  latestInThread(chatId: string, threadId: string, limit = 3): string[] {
+    const found: string[] = [];
+    for (let i = this.ids.length - 1; i >= 0 && found.length < limit; i--) {
+      const message = this.map.get(this.ids[i]!);
+      if (message?.chatId === chatId && message.threadId === threadId) found.push(message.messageId);
+    }
+    return found;
+  }
 }
 
 export interface TrackedBotMessage {
@@ -54,11 +67,15 @@ export type TrackedBotMessageQuotedContext = LarkCachedMessageContext;
 export interface TrackedMessage {
   messageId: string;
   threadId?: string;
+  /** Added for lark-connector: the message the thread started from, when the message names one. */
+  rootMessageId?: string;
   timestamp: number;
 }
 
 export class LatestMessageTracker {
   private map = new Map<string, TrackedMessage>();
+  /** Added for lark-connector: thread → the message it started from. Does not age: a thread keeps its first message. */
+  private roots = new Map<string, string>();
   private readonly ttlMs: number;
   private readonly maxSize: number;
 
@@ -80,6 +97,21 @@ export class LatestMessageTracker {
       const oldest = this.map.keys().next().value as string;
       this.map.delete(oldest);
     }
+    if (msg.threadId && this.maxSize > 0) {
+      // A message that names no root and is the first one seen of its thread is taken for the root:
+      // that is how the message that opens a topic arrives.
+      const root = msg.rootMessageId ?? (this.roots.has(key) ? undefined : msg.messageId);
+      if (root) {
+        this.roots.delete(key);
+        this.roots.set(key, root);
+        while (this.roots.size > this.maxSize) this.roots.delete(this.roots.keys().next().value as string);
+      }
+    }
+  }
+
+  /** Added for lark-connector: the message a thread started from, as far as a message of it was seen. */
+  threadRoot(chatId: string, threadId: string): string | undefined {
+    return this.roots.get(this.key(chatId, threadId));
   }
 
   getLatest(chatId: string, threadId?: string): TrackedMessage | undefined {
