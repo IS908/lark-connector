@@ -147,6 +147,52 @@ if (table.rows[0].c0 !== 'MNTN' || table.rows[1].c0 !== 'ZS') {
   fail(`table rows should use aitask stable column keys: ${JSON.stringify(table.rows)}`);
 }
 
+// 13b. Feishu refuses a card with more than 5 tables: a report with more is
+// split over several cards, nothing lost, order kept, heading with its table.
+const manyTables = Array.from({ length: 12 }, (_, i) => [
+  `## Section ${i + 1}`,
+  '',
+  '| Key | Value |',
+  '| --- | --- |',
+  `| k${i + 1} | v${i + 1} |`,
+  '',
+].join('\n')).join('\n');
+const c9b: any = buildCards(`# Report\n\n${manyTables}\nClosing words.`, { footer: 'note' });
+if (c9b.length !== 3) fail(`12 tables should take 3 cards, got ${c9b.length}`);
+const seenTables: string[] = [];
+for (const card of c9b) {
+  const els = card.body.elements;
+  const tables = els.filter((el: any) => el.tag === 'table');
+  if (tables.length > 5) fail(`a card must not carry more than 5 tables, got ${tables.length}`);
+  tables.forEach((t: any) => seenTables.push(t.rows[0].c0));
+  els.forEach((el: any, i: number) => {
+    if (el.tag !== 'table') return;
+    const section = `Section ${el.rows[0].c0.slice(1)}`;
+    const before = els[i - 1];
+    if (before?.tag !== 'markdown' || !before.content.includes(section)) {
+      fail(`table ${el.rows[0].c0} should follow its own heading in the same card`);
+    }
+  });
+}
+if (seenTables.join(',') !== Array.from({ length: 12 }, (_, i) => `k${i + 1}`).join(',')) {
+  fail(`tables lost or reordered across cards: ${seenTables.join(',')}`);
+}
+const c9bLast = c9b[c9b.length - 1].body.elements;
+if (!JSON.stringify(c9bLast).includes('Closing words.')) fail('text after the last table should be kept');
+if (c9bLast[c9bLast.length - 1].content !== 'note') fail('footer should close the last card');
+// Exactly 5 tables still fit one card.
+const fiveTables = Array.from({ length: 5 }, (_, i) => `## S${i}\n\n| A | B |\n| --- | --- |\n| ${i} | x |\n`).join('\n');
+if (buildCards(fiveTables).length !== 1) fail('5 tables should stay in one card');
+// A table that starts a new card because of the size limit still counts towards that card's 5.
+const wideRow = (i: number, r: number) => `| k${i}-${r} | ${'x'.repeat(150)} | ${'y'.repeat(150)} |`;
+const bigTable = (i: number) => `## B${i}\n\n| A | B | C |\n| --- | --- | --- |\n${Array.from({ length: 25 }, (_, r) => wideRow(i, r)).join('\n')}\n`;
+const smallTable = (i: number) => `## S${i}\n\n| A | B |\n| --- | --- |\n| ${i} | x |\n`;
+const mixedTables = [1, 2, 3].map(bigTable).concat([4, 5, 6, 7, 8, 9].map(smallTable)).join('\n');
+const c9c: any = buildCards(mixedTables);
+const c9cCounts = c9c.map((card: any) => card.body.elements.filter((el: any) => el.tag === 'table').length);
+if (c9cCounts.some((n: number) => n > 5)) fail(`a size-triggered split must not let a card exceed 5 tables: ${c9cCounts}`);
+if (c9cCounts.reduce((a: number, b: number) => a + b, 0) !== 9) fail(`tables lost in a size-triggered split: ${c9cCounts}`);
+
 // 14. Callback controls are appended only to the final card and preserve
 // machine values without rendering them as visible text.
 const c10: any = buildCards('# Controlled report\n' + 'x'.repeat(30 * 1024), {
