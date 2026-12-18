@@ -1,5 +1,6 @@
 import type { Job } from '../infra/jobs/job-contracts.js';
 import { getFeishuApiCode } from '../infra/lark/feishu-retry.js';
+import type { InlineImageResolver } from '../infra/actions/inline-images.js';
 import type { ReplyRequest, ReplySendResult } from '../infra/lark/reply-sender.js';
 import type { JobDelivery, JobDeliveryResult, JobReport } from './job-runner.js';
 import { agentLabel } from './turn-summary.js';
@@ -43,30 +44,51 @@ function requestFor(job: Job, report: JobReport): ReplyRequest {
 /** Sends job reports to their target chat: results and error reports as cards, fixed messages as plain text. */
 export function createJobDelivery(deps: {
   sendReply: (request: ReplyRequest) => Promise<ReplySendResult>;
+  /**
+   * With both: a result may show pictures in place. The local images it names as `![caption](path)` are
+   * checked as files sent from the task's own work directory, which `workDir` gives.
+   */
+  inlineImages?: InlineImageResolver;
+  workDir?: (job: Job) => string;
+  log?: (line: string) => void;
   sleep?: (ms: number) => Promise<void>;
 }): JobDelivery {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   return {
     async deliver(job, report): Promise<JobDeliveryResult> {
-      const request = requestFor(job, report);
-      let delay = FIRST_RETRY_DELAY_MS;
-      for (let attempt = 1; ; attempt++) {
-        let failure: Failure;
-        let error: string;
-        try {
-          const result = await deps.sendReply(request);
-          if (!result.isError && result.sentCount > 0) return { status: 'sent', ...(result.messageIds?.length ? { messageIds: result.messageIds } : {}) };
-          // A reported (not thrown) failure can follow a partial send: never repeat it.
-          return { status: 'failed', error: (result.errorText ?? result.statusText ?? 'nothing was sent').slice(0, 300) };
-        } catch (err) {
-          failure = classify(err);
-          error = (err instanceof Error ? err.message : String(err)).slice(0, 300);
-        }
-        if (failure === 'target-gone') return { status: 'target-gone', error };
-        if (failure === 'failed' || attempt >= MAX_ATTEMPTS) return { status: 'failed', error };
-        await sleep(delay);
-        delay = Math.min(delay * 2, MAX_RETRY_DELAY_MS);
+      const base = requestFor(job, report);
+      // Only what the agent wrote: an error report or a fixed message is the connector's or the creator's own text.
+      const resolved = report.type === 'job_result' && deps.inlineImages && deps.workDir
+        ? await deps.inlineImages(report.text, { cwd: deps.workDir(job) }).catch(() => null)
+        : null;
+      if (resolved?.problems.length) deps.log?.(`[jobs] ${resolved.problems.length} image(s) of the report of ${job.meta.id} not sent: ${resolved.problems.join(' | ').slice(0, 300)}`);
+      const request = resolved?.images.length ? { ...base, inlineImages: resolved.images } : base;
+      try {
+        return await send(request);
+      } finally {
+        await resolved?.cleanup();
       }
     },
   };
+
+  async function send(request: ReplyRequest): Promise<JobDeliveryResult> {
+    let delay = FIRST_RETRY_DELAY_MS;
+    for (let attempt = 1; ; attempt++) {
+      let failure: Failure;
+      let error: string;
+      try {
+        const result = await deps.sendReply(request);
+        if (!result.isError && result.sentCount > 0) return { status: 'sent', ...(result.messageIds?.length ? { messageIds: result.messageIds } : {}) };
+        // A reported (not thrown) failure can follow a partial send: never repeat it.
+        return { status: 'failed', error: (result.errorText ?? result.statusText ?? 'nothing was sent').slice(0, 300) };
+      } catch (err) {
+        failure = classify(err);
+        error = (err instanceof Error ? err.message : String(err)).slice(0, 300);
+      }
+      if (failure === 'target-gone') return { status: 'target-gone', error };
+      if (failure === 'failed' || attempt >= MAX_ATTEMPTS) return { status: 'failed', error };
+      await sleep(delay);
+      delay = Math.min(delay * 2, MAX_RETRY_DELAY_MS);
+    }
+  }
 }

@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { appConfig } from '../../config.js';
 import type { BotMessageTracker, LatestMessageTracker, TrackedBotMessageQuotedContext } from './message-trackers.js';
-import { buildCards, shouldUseCard, type CardActionButton } from './feishu-card.js';
+import { buildCards, shouldUseCard, type CardActionButton, type CardImages } from './feishu-card.js';
 import {
   revokeAckReactionWithTransport,
   revokeAllAckReactionsWithTransport,
@@ -63,6 +63,12 @@ export interface ReplyRequest {
   runtimeFooter?: string;
   files?: Array<{ path: string; type: 'image' | 'file' }>;
   richParts?: ReplyRichPart[];
+  /**
+   * Added for lark-connector: the local images `text` names as `![alt](target)`, by what is written as
+   * the target. One with a `path` (a file already checked and ready to upload) is shown in the card at
+   * that place; one without could not be sent and leaves a note there. The answer then goes as a card.
+   */
+  inlineImages?: ReplyInlineImage[];
   /** Stable outbox key used to derive deterministic Feishu UUIDs per emitted chunk. */
   idempotencyKey?: string;
   rawMessage?: { msgType: string; content: string };
@@ -74,6 +80,11 @@ export interface ReplyRequest {
 export type ReplyRichPart =
   | { type: 'text'; text: string }
   | { type: 'image'; path: string; alt?: string };
+
+export interface ReplyInlineImage {
+  target: string;
+  path?: string;
+}
 
 export interface ReplySenderDeps {
   client: Lark.Client;
@@ -169,6 +180,7 @@ export async function sendFeishuReply(
     runtimeFooter,
     files,
     richParts,
+    inlineImages,
     idempotencyKey,
     rawMessage,
     retry,
@@ -490,7 +502,24 @@ export async function sendFeishuReply(
   // Short/simple replies stay as copyable text. Rich Markdown that Feishu text
   // messages cannot render well is upgraded to Schema 2.0 cards unless the
   // caller explicitly forces format="text".
-  const useCard = format === 'card' || (format !== 'text' && shouldUseCard(text));
+  // Added for lark-connector: images written in the answer are uploaded first, so the card can show them in place.
+  const cardImages = new Map<string, string | null>();
+  if (format !== 'text') {
+    for (const image of inlineImages ?? []) {
+      if (cardImages.has(image.target)) continue;
+      let imageKey: string | null = null;
+      if (image.path) {
+        try {
+          imageKey = (await transport.uploadImage(await fs.readFile(image.path))) || null;
+        } catch (err) {
+          logSafeError('[reply-sender] Failed to upload an image written in the answer:', err);
+        }
+      }
+      cardImages.set(image.target, imageKey);
+    }
+  }
+  const uploadedImageKeys = [...cardImages.values()].filter((key): key is string => key !== null);
+  const useCard = format === 'card' || (format !== 'text' && (cardImages.size > 0 || shouldUseCard(text)));
   const renderedMentions = await resolveOutboundMentions(transport, chat_id, text);
   const outboundText = renderedMentions.text;
   const outboundCardMarkdown = renderedMentions.cardMarkdown;
@@ -529,6 +558,7 @@ export async function sendFeishuReply(
       const cards = buildCards(outboundCardMarkdown, {
         footer: mergedFooter,
         actions: cardActions,
+        ...(cardImages.size > 0 ? { images: cardImages as CardImages } : {}),
       });
       sentCount = cards.length;
       for (let i = 0; i < cards.length; i++) {
@@ -558,6 +588,17 @@ export async function sendFeishuReply(
         const textResult = await sendTextChunks(fallbackText);
         if (typeof textResult !== 'number') return textResult;
         sentCount = textResult;
+        // The text went out without its pictures: they follow as messages of their own.
+        for (const imageKey of uploadedImageKeys) {
+          try {
+            const sent = await sendFollowup({ imageKey });
+            trackBotMessage(sent?.messageId);
+            sentCount++;
+            deliveredCount++;
+          } catch (err) {
+            logSafeError('[reply-sender] Failed to send an image after falling back to text:', err);
+          }
+        }
       } else {
         console.error(
           `[reply-sender] send card failed after partial delivery:`,

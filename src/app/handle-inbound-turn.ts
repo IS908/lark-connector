@@ -8,6 +8,7 @@ import { buildSessionKey, DOC_COMMENT_CHAT_TYPE, sessionThreadId } from '../doma
 import {
   createActionChannel, readActions, type ActionChannel, type ActionContext, type ActionHandler,
 } from '../infra/actions/action-channel.js';
+import type { InlineImageResolver } from '../infra/actions/inline-images.js';
 import type { LarkMessage } from '../infra/lark/lark-message.js';
 import type { ReplyRequest, ReplySendResult } from '../infra/lark/reply-sender.js';
 import { readOperatorRules } from './operator-rules.js';
@@ -47,6 +48,11 @@ export interface InboundDeps {
    */
   acknowledge?: (message: LarkMessage) => void;
   actionHandlers: ActionHandler[];
+  /**
+   * Checks the local images an answer names as `![caption](path)`, so the answer can show them in place.
+   * Without it such an image is dropped from the answer, as it always was.
+   */
+  inlineImages?: InlineImageResolver;
   log?: (line: string) => void;
 }
 
@@ -137,6 +143,31 @@ export function createInboundHandlers(deps: InboundDeps): {
     return isDirectory ? [dir] : [];
   };
 
+  /** The directories a turn may send files from: its work directory, its own turn directory, what else its agent was given, the chat's attachments. */
+  const ownDirsOf = async (channel: ActionChannel, message: LarkMessage, outcome: TurnOutcome): Promise<string[]> => (
+    [...new Set([outcome.cwd, channel.dir, ...(outcome.grantedDirs ?? []), ...await chatInboxDirs(message.chatId)])]
+  );
+
+  /**
+   * Sends the agent's answer. The pictures it names by a local path are checked as files the turn asks
+   * to send and go out inside the answer. Never at the read-only tier or in a comment thread, which
+   * cannot send files either.
+   */
+  const sendAnswer = async (request: ReplyRequest, channel: ActionChannel, message: LarkMessage, outcome: TurnOutcome): Promise<void> => {
+    const resolved = deps.inlineImages && outcome.sandbox !== 'read-only' && !isDocComment(message)
+      ? await deps.inlineImages(outcome.text, { cwd: outcome.cwd, ownDirs: await ownDirsOf(channel, message, outcome) }).catch((err) => {
+          log(`[inbound] images of the answer to ${message.messageId} were not checked: ${err instanceof Error ? err.message : String(err)}`);
+          return null;
+        })
+      : null;
+    try {
+      if (resolved?.problems.length) log(`[inbound] ${resolved.problems.length} image(s) of the answer to ${message.messageId} not sent: ${resolved.problems.map((p) => clip(p)).join(' | ')}`);
+      await safeSend(resolved?.images.length ? { ...request, inlineImages: resolved.images } : request);
+    } finally {
+      await resolved?.cleanup();
+    }
+  };
+
   const runActions = async (channel: ActionChannel, message: LarkMessage, outcome: TurnOutcome): Promise<void> => {
     const { actions, rejected } = await readActions(channel);
     const problems = rejected.map((r) => r.reason);
@@ -150,7 +181,7 @@ export function createInboundHandlers(deps: InboundDeps): {
       senderId: message.senderId,
       cwd: outcome.cwd,
       currentImagePaths: imagePathsOf(message),
-      ownDirs: [...new Set([outcome.cwd, channel.dir, ...(outcome.grantedDirs ?? []), ...await chatInboxDirs(message.chatId)])],
+      ownDirs: await ownDirsOf(channel, message, outcome),
     };
     for (const action of actions) {
       const handler = handlersByType.get(action.type);
@@ -364,6 +395,7 @@ export function createInboundHandlers(deps: InboundDeps): {
               // What memory left out as "already given" was given to the conversation's agent, not to this one.
               ...(ctx.side ? { fullMemory: true } : {}),
               actionInstructions: ctx.sandbox === 'read-only' || offered.length === 0 ? null : actionChannel.promptInstructions,
+              ...(deps.inlineImages && ctx.sandbox !== 'read-only' && !isDocComment(message) ? { inlineImages: true } : {}),
               imageInput: ctx.imageInput,
             });
           },
@@ -404,7 +436,7 @@ export function createInboundHandlers(deps: InboundDeps): {
             const name = outcome.side ? `[${outcome.agentId}]` : '';
             // The reply sender picks the form: short answers as plain text, structured ones as a card.
             // Only cards show the footer (agent:model · time · tokens); /agent tells the user the agent and model at any time.
-            await safeSend({ ...routed(message, `${name ? `${name}\n` : ''}${prefix}${outcome.text}`), runtimeFooter: runtimeFooter(outcome) });
+            await sendAnswer({ ...routed(message, `${name ? `${name}\n` : ''}${prefix}${outcome.text}`), runtimeFooter: runtimeFooter(outcome) }, actionChannel, message, outcome);
             deps.memory?.recordBotReply(message.chatId, sessionThreadId(message), `${name ? `${name} ` : ''}${outcome.text}`);
             result = 'replied';
           }

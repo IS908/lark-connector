@@ -56,8 +56,13 @@ export interface ChatPromptInput {
   consultations?: Array<{ agent: string; question: string; answer: string }>;
   /** How to send files and images back, or null when the turn has no action channel. */
   actionInstructions: string | null;
+  /** The answer may show local images in place. */
+  inlineImages?: boolean;
   imageInput: 'flag' | 'path-in-prompt' | 'none';
 }
+
+/** How an answer shows a picture between its text and tables. */
+export const INLINE_IMAGES_NOTE = 'To show a picture inside the answer, at the place where it belongs, write ![caption](/absolute/path/figure.png) on a line of its own: the connector uploads the file and shows it there, in the same message as the text and tables around it. The file must be an image (PNG or JPEG, at most 10 MB) inside your working directory; at most 10 per answer. Do not also send that picture with an action.';
 
 /** Sentinel an agent outputs when no reply should be sent. */
 export const NO_REPLY_SENTINEL = '[LARK_NO_REPLY]';
@@ -144,6 +149,7 @@ export function buildChatPrompt(input: ChatPromptInput): string {
       'Your final answer text is delivered to the chat as the reply. Write it for the person in the chat, in the language they used.',
       'Do not try to send the reply yourself, and do not describe how the reply is delivered.',
       'Replies may use Markdown. Keep them as short as the request allows.',
+      ...(input.inlineImages ? [INLINE_IMAGES_NOTE] : []),
       `If no reply is appropriate, output exactly ${NO_REPLY_SENTINEL} and nothing else.`,
       session,
     ].join('\n'));
