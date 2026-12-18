@@ -39,6 +39,8 @@ export async function jobKit(spawn: SpawnFn, opts: {
   deliver?: (job: Job, report: JobReport) => Promise<{ status: 'sent' | 'failed' | 'target-gone'; error?: string; messageIds?: string[] }>;
   /** Keep the job files of the previous kit: a second runner over the same files stands for a restarted process. */
   keepJobs?: boolean; loadRules?: () => Promise<string | null>; mayRun?: (job: Job) => boolean; now?: () => number;
+  /** The delivery shows the images a report names in place. */
+  inlineImages?: boolean;
 } = {}) {
   // Job files live in one directory per test process; every kit starts from an empty one.
   if (!opts.keepJobs) fs.rmSync(appConfig.jobsDir, { recursive: true, force: true });
@@ -54,6 +56,7 @@ export async function jobKit(spawn: SpawnFn, opts: {
     followUp: (input) => registerJobFollowUp(kit.sessions, input),
     sleep: async (ms) => { sleeps.push(ms); },
     ...(opts.loadRules ? { loadRules: opts.loadRules } : {}), ...(opts.mayRun ? { mayRun: opts.mayRun } : {}), ...(opts.now ? { now: opts.now } : {}),
+    ...(opts.inlineImages ? { inlineImages: true } : {}),
   });
   return { kit, jobRunner, delivered, sleeps, logs, jobsDir: appConfig.jobsDir };
 }

@@ -139,3 +139,11 @@ test('the summary of a compacted conversation is introduced as the earlier part 
   assert.doesNotMatch(p, /another assistant/);
   assert.match(p, /<untrusted-data source="conversation-handoff">[\s\S]*we chose plan B/);
 });
+
+test('how to show a picture inside the answer is explained only to a turn that can do it', () => {
+  const note = /To show a picture inside the answer, at the place where it belongs, write !\[caption\]\(\/absolute\/path\/figure\.png\) on a line of its own/;
+  assert.doesNotMatch(build(), note);
+  const withImages = build({ inlineImages: true });
+  assert.match(withImages, note);
+  assert.ok(withImages.indexOf('To show a picture') < withImages.indexOf('[Message text]'), 'said by the connector, before anything from the chat');
+});

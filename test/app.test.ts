@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { NormalizedMessage } from '@larksuite/channel';
-import { protectedPaths } from '../src/app/agent-turn-runner.js';
+import { outboxDir, protectedPaths } from '../src/app/agent-turn-runner.js';
 import { createApp, type App } from '../src/bootstrap/app.js';
 import { appConfig } from '../src/config.js';
 import { accessControlStore } from '../src/infra/lark/runtime-access-control.js';
@@ -225,6 +225,39 @@ test('a file the agent creates in its per-turn scratch directory can be sent to 
   await until(() => calls.some((c) => c.method === 'file.create'), 'file upload');
   await until(() => calls.some((c) => c.method.startsWith('message.') && c.args?.data?.msg_type === 'file'), 'file message');
   assert.equal(texts().some((t) => t.includes('not allowed')), false, 'no rejection notice');
+});
+
+test('a picture the agent names in its answer is uploaded and shown inside the answer card, between the table and the text after it', async () => {
+  let produced = '';
+  const { app, calls, texts } = await makeApp(async (opts) => {
+    const scratch = opts.invocation.env.LARK_ACTIONS_FILE.replace(/\/actions\.jsonl$/, '');
+    produced = `${scratch}/pe-curve.png`;
+    fs.writeFileSync(produced, 'PNG bytes');
+    // The second picture is the connector's own state under an image name: it must not leave the machine.
+    return okRun('sid-inline', `Valuation\n\n| basis | pe |\n| --- | --- |\n| ttm | 7.0x |\n\n![PE curve](${produced})\n\nAfter the chart.\n\n![state](${appConfig.sessionsDir}/x.png)`);
+  });
+  fs.mkdirSync(appConfig.sessionsDir, { recursive: true });
+  fs.writeFileSync(`${appConfig.sessionsDir}/x.png`, 'state');
+  const im = (app.channel.getClient() as any).im.v1;
+  const uploaded: string[] = [];
+  im.image = { create: async (args: any) => { uploaded.push(String(args.data.image)); return { data: { image_key: 'img_v3_uploaded' } }; } };
+  try {
+    await app.channel.handleSdkMessageEvent(sdkMessage({ chatId: 'oc_inline', content: 'show me the chart' }));
+    await until(() => calls.some((c) => c.method === 'message.reply' && c.args?.data?.msg_type === 'interactive'), 'answer card');
+    const cards = calls.filter((c) => c.method.startsWith('message.') && c.args?.data?.msg_type === 'interactive');
+    assert.equal(cards.length, 1, 'one message for text, table and picture');
+    const elements: any[] = JSON.parse(cards[0].args.data.content).body.elements;
+    assert.deepEqual(elements.map((el) => el.tag), ['markdown', 'table', 'img', 'markdown', 'markdown']);
+    assert.equal(elements[2].img_key, 'img_v3_uploaded');
+    assert.match(elements[3].content, /After the chart\.[\s\S]*图片未能发送：state/);
+    assert.deepEqual(uploaded, ['PNG bytes'], 'only the turn\'s own picture was uploaded');
+    assert.equal(calls.some((c) => c.args?.data?.msg_type === 'image'), false, 'no separate image message');
+    assert.equal(texts().some((t) => t.includes(produced)), false, 'no local path reaches the chat');
+    // Removed once the send has returned, which is after the call above was recorded.
+    await until(() => fs.readdirSync(outboxDir(appConfig)).every((n) => !n.startsWith('send-')), 'the copy made for the upload to be removed');
+  } finally {
+    fs.rmSync(`${appConfig.sessionsDir}/x.png`, { force: true });
+  }
 });
 
 test("the connector's own state is still refused when an agent asks to send it", async () => {

@@ -103,3 +103,55 @@ test('a sent report says which messages it became', async () => {
   const job = await seedJob();
   assert.deepEqual(await delivery.deliver(job, { type: 'job_result', text: 'long report' }), { status: 'sent', messageIds: ['om_a', 'om_b'] });
 });
+
+test('the pictures a result names are checked against the task\'s own work directory and go out inside the report; the copies are removed after sending, also when it fails', async () => {
+  const sent: ReplyRequest[] = [];
+  const asked: Array<{ text: string; cwd: string; ownDirs?: string[] }> = [];
+  const logs: string[] = [];
+  let cleaned = 0;
+  let fail = false;
+  const delivery = createJobDelivery({
+    sendReply: async (request) => { sent.push(request); if (fail) throw new Error('boom'); return { sentCount: 1, statusText: 'sent' }; },
+    inlineImages: async (text, from) => {
+      asked.push({ text, ...from });
+      return { images: [{ target: 'chart.png', path: '/outbox/send-1/chart.png' }, { target: '/other/x.png' }], problems: ['x.png: refused'], cleanup: async () => { cleaned++; } };
+    },
+    workDir: (job) => `/work/_jobs/${job.meta.id}`,
+    log: (line) => logs.push(line),
+    sleep: async () => {},
+  });
+  const job = await seedJob();
+  const text = '| a | b |\n| --- | --- |\n| 1 | 2 |\n\n![chart](chart.png)';
+  assert.equal((await delivery.deliver(job, { type: 'job_result', text })).status, 'sent');
+  assert.deepEqual(asked, [{ text, cwd: `/work/_jobs/${job.meta.id}` }]);
+  assert.deepEqual(sent[0].inlineImages, [{ target: 'chart.png', path: '/outbox/send-1/chart.png' }, { target: '/other/x.png' }]);
+  assert.equal(sent[0].format, 'card');
+  assert.equal(cleaned, 1);
+  assert.match(logs.join('\n'), /1 image\(s\) of the report of .* not sent: x\.png: refused/);
+
+  // What the connector or the task's creator wrote is sent as it is.
+  await delivery.deliver(job, { type: 'error_report', text: 'Failed: ![x](chart.png)' });
+  await delivery.deliver(job, { type: 'job_message', text: 'Fixed ![x](chart.png)' });
+  assert.equal(asked.length, 1);
+  assert.deepEqual(sent.slice(1).map((s) => 'inlineImages' in s), [false, false]);
+
+  fail = true;
+  assert.equal((await delivery.deliver(job, { type: 'job_result', text })).status, 'failed');
+  assert.equal(cleaned, 2);
+});
+
+test('a result without pictures, or a delivery that cannot show them, sends the report unchanged', async () => {
+  const { delivery, sent } = setup([{}]);
+  const job = await seedJob();
+  await delivery.deliver(job, { type: 'job_result', text: '![chart](chart.png)' });
+  assert.equal('inlineImages' in sent[0], false);
+
+  const requests: ReplyRequest[] = [];
+  const none = createJobDelivery({
+    sendReply: async (request) => { requests.push(request); return { sentCount: 1, statusText: 'sent' }; },
+    inlineImages: async () => ({ images: [], problems: [], cleanup: async () => {} }),
+    workDir: () => '/work',
+  });
+  await none.deliver(job, { type: 'job_result', text: 'No pictures.' });
+  assert.equal('inlineImages' in requests[0], false);
+});

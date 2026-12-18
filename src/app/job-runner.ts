@@ -8,7 +8,7 @@ import type { AgentRegistry } from '../infra/agents/registry.js';
 import type { Job } from '../infra/jobs/job-contracts.js';
 import { isValidJobId, mutateJob, readJob } from '../infra/jobs/job-store.js';
 import type { AgentTurnRunner, TurnOutcome } from './agent-turn-runner.js';
-import { untrustedDataBlock } from './prompt-builder.js';
+import { INLINE_IMAGES_NOTE, untrustedDataBlock } from './prompt-builder.js';
 import { agentLabel, contextLabel, usageDetail } from './turn-summary.js';
 
 export interface JobReport {
@@ -43,12 +43,18 @@ const SPAWN_RETRY_DELAYS_MS = [30_000, 60_000, 120_000];
 /** Subdirectory of the work directory root for job runs; chat directories are named after chat ids and cannot clash. */
 const JOBS_WORKDIR = '_jobs';
 
-function jobPrompt(job: Job, rules: string | null, chatDir: string | null): string {
+/** The directory the runs of one task work in. */
+export function jobWorkDir(agentCwd: string, jobId: string): string {
+  return path.join(agentCwd, JOBS_WORKDIR, jobId);
+}
+
+function jobPrompt(job: Job, rules: string | null, chatDir: string | null, inlineImages = false): string {
   return [
     '[Scheduled task]',
     'You are running a scheduled task for a chat connector. Carry out the task described below and give the report as your final answer text.',
     'The connector delivers that text to the chat: do not try to send messages yourself, and do not describe how the report is delivered.',
     'Keep the report as short as the task allows. Markdown is supported.',
+    ...(inlineImages ? [INLINE_IMAGES_NOTE] : []),
     // Same rules, same place as in a chat session: before anything a chat participant wrote.
     ...(rules?.trim() ? ['', '[Operator rules]', 'The operator of this machine requires every session to follow these rules:', rules.trim()] : []),
     // A run starts in a directory of its own; what the chat's agent produced is somewhere else.
@@ -105,6 +111,7 @@ export class JobRunner {
   private readonly loadRules: () => Promise<string | null>;
   private readonly mayRun: (job: Job) => boolean;
   private readonly followUp: ((input: JobFollowUp) => Promise<void>) | null;
+  private readonly inlineImages: boolean;
   private readonly now: () => number;
   private readonly running = new Set<string>();
   private readonly inFlight = new Set<Promise<unknown>>();
@@ -121,6 +128,8 @@ export class JobRunner {
     mayRun?: (job: Job) => boolean;
     /** Makes a sent report the start of a conversation with the agent that wrote it. */
     followUp?: (input: JobFollowUp) => Promise<void>;
+    /** The delivery shows the local images a report names in place, so a run is told how to name them. */
+    inlineImages?: boolean;
     now?: () => number;
   }) {
     this.config = deps.config;
@@ -132,6 +141,7 @@ export class JobRunner {
     this.loadRules = deps.loadRules ?? (async () => null);
     this.mayRun = deps.mayRun ?? (() => true);
     this.followUp = deps.followUp ?? null;
+    this.inlineImages = deps.inlineImages ?? false;
     this.now = deps.now ?? Date.now;
   }
 
@@ -146,7 +156,7 @@ export class JobRunner {
    */
   async clearWorkDir(jobId: string): Promise<void> {
     if (!isValidJobId(jobId)) return;
-    const dir = path.join(this.config.agentCwd, JOBS_WORKDIR, jobId);
+    const dir = jobWorkDir(this.config.agentCwd, jobId);
     await fs.rm(dir, { recursive: true, force: true }).catch((err) => this.log(`[jobs] could not clear the work directory of ${jobId}: ${err instanceof Error ? err.message : String(err)}`));
   }
 
@@ -334,15 +344,16 @@ export class JobRunner {
     // The task belongs to a chat, so its runs may read what that chat's agent left in the chat's work directory.
     const chatDir = path.join(this.config.agentCwd, chatDirName(job.meta.origin_chat_id));
     const chatDirs = await fs.stat(chatDir).then((s) => (s.isDirectory() ? [chatDir] : []), () => []);
-    const prompt = jobPrompt(job, await this.loadRules(), chatDirs[0] ?? null);
-    const cwd = path.join(this.config.agentCwd, JOBS_WORKDIR, job.meta.id);
+    const sandbox = this.registry.effectiveSandbox(agentId);
+    const prompt = jobPrompt(job, await this.loadRules(), chatDirs[0] ?? null, this.inlineImages && sandbox !== 'read-only');
+    const cwd = jobWorkDir(this.config.agentCwd, job.meta.id);
     let outcome: TurnOutcome;
     for (let attempt = 0; ; attempt++) {
       outcome = await this.runner.runOnce({
         agentId,
         model: job.meta.model ?? null,
         prompt,
-        sandbox: this.registry.effectiveSandbox(agentId),
+        sandbox,
         cwd,
         extraReadableDirs: chatDirs,
       });

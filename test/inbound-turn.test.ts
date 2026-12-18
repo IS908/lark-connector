@@ -6,6 +6,7 @@ import { CommandHandler } from '../src/app/command-handler.js';
 import { createInboundHandlers, sessionThreadId } from '../src/app/handle-inbound-turn.js';
 import type { ProgressView } from '../src/app/progress-reporter.js';
 import type { ActionContext, ActionHandler } from '../src/infra/actions/action-channel.js';
+import type { InlineImageResolver } from '../src/infra/actions/inline-images.js';
 import type { LarkMessage } from '../src/infra/lark/lark-message.js';
 import type { ReplyRequest } from '../src/infra/lark/reply-sender.js';
 import type { FakeAdapterOptions } from './helpers/fake-adapter.js';
@@ -18,7 +19,7 @@ const msg = (over: Partial<LarkMessage> = {}): LarkMessage => ({
 });
 
 type CardStub = NonNullable<Parameters<typeof createInboundHandlers>[0]['progressCard']>;
-async function setup(spawn: SpawnFn, opts: { env?: Record<string, string>; agents?: Record<string, FakeAdapterOptions>; actionHandlers?: ActionHandler[]; noEdit?: boolean; hangEdit?: boolean; progressCard?: CardStub } = {}) {
+async function setup(spawn: SpawnFn, opts: { env?: Record<string, string>; agents?: Record<string, FakeAdapterOptions>; actionHandlers?: ActionHandler[]; noEdit?: boolean; hangEdit?: boolean; progressCard?: CardStub; inlineImages?: InlineImageResolver } = {}) {
   const kit = await makeKit({ spawn, agents: opts.agents ?? { a: {}, b: {}, c: {} }, env: { LARK_AGENT_RULES_FILE: '', LARK_OWNER_OPEN_ID: 'ou_owner', ...opts.env } });
   const sent: ReplyRequest[] = [];
   const revoked: string[] = [];
@@ -39,6 +40,7 @@ async function setup(spawn: SpawnFn, opts: { env?: Record<string, string>; agent
     revokeAck: (messageId) => { revoked.push(messageId); },
     acknowledge: (m) => { acknowledged.push(m.messageId); },
     ...(opts.progressCard ? { progressCard: opts.progressCard } : {}),
+    ...(opts.inlineImages ? { inlineImages: opts.inlineImages } : {}),
   });
   // As the channel does it: a command that carries a message sends the message on itself once it has acted.
   // Awaiting `settled` makes a switch, which runs in the background, look synchronous to a test.
@@ -929,4 +931,45 @@ test('messages that were acknowledged on arrival are not acknowledged again', as
     await message(m);
     assert.deepEqual(acknowledged, []);
   }
+});
+
+test('the pictures an answer names are checked against the turn\'s own directories and go out inside the answer; the copies are removed once it was sent', async () => {
+  const asked: Array<{ text: string; cwd: string; ownDirs?: string[] }> = [];
+  const order: string[] = [];
+  const answer = '| a | b |\n| --- | --- |\n| 1 | 2 |\n\n![chart](chart.png)';
+  const { kit, sent, message } = await setup(async () => okRun('sid', answer), {
+    inlineImages: async (text, from) => {
+      asked.push({ text, ...from });
+      return { images: [{ target: 'chart.png', path: '/outbox/send-1/chart.png' }], problems: [], cleanup: async () => { order.push('cleanup'); } };
+    },
+  });
+  await message(msg());
+  const [request] = kit.adapters.a.requests;
+  assert.match(request.prompt, /To show a picture inside the answer/);
+  assert.equal(asked.length, 1);
+  assert.equal(asked[0].text, answer);
+  assert.equal(asked[0].cwd, request.cwd);
+  assert.ok(asked[0].ownDirs?.includes(request.cwd) && asked[0].ownDirs.includes(request.scratchDir), 'the same directories a send_message action of this turn sends from');
+  assert.deepEqual(sent.map((s) => [s.text, s.inlineImages]), [[answer, [{ target: 'chart.png', path: '/outbox/send-1/chart.png' }]]]);
+  assert.deepEqual(order, ['cleanup']);
+});
+
+test('read-only tier: an answer cannot show local pictures, and the turn is not told it could', async () => {
+  let asked = 0;
+  const { kit, sent, message } = await setup(async () => okRun('sid', '![chart](/etc/chart.png)'), {
+    env: { LARK_AGENT_SANDBOX: 'read-only' },
+    inlineImages: async () => { asked++; return { images: [], problems: [], cleanup: async () => {} }; },
+  });
+  await message(msg());
+  assert.doesNotMatch(kit.adapters.a.requests[0].prompt, /To show a picture inside the answer/);
+  assert.equal(asked, 0);
+  assert.equal('inlineImages' in sent[0], false);
+});
+
+test('a failure while checking the pictures does not cost the answer', async () => {
+  const { sent, message } = await setup(async () => okRun('sid', 'text ![chart](chart.png)'), {
+    inlineImages: async () => { throw new Error('disk gone'); },
+  });
+  await message(msg());
+  assert.deepEqual(sent.map((s) => [s.text, 'inlineImages' in s]), [['text ![chart](chart.png)', false]]);
 });

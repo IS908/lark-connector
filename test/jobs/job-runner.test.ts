@@ -277,3 +277,18 @@ test('a failure to register the conversation does not fail the run or the delive
   assert.equal((await readJob(job.meta.id))?.runtime.delivery_status, 'sent');
   assert.ok(logs.some((l) => /disk full/.test(l)));
 });
+
+test('a run is told how to show a picture in its report only when the delivery can show it and the run can write one', async () => {
+  const note = /To show a picture inside the answer/;
+  const plain = await jobKit(async () => okRun('s', 'ok'));
+  await plain.jobRunner.run((await seedJob()).meta.id, 'manual');
+  assert.doesNotMatch(plain.kit.adapters.a.requests[0].prompt, note);
+
+  const withImages = await jobKit(async () => okRun('s', 'ok'), { inlineImages: true });
+  await withImages.jobRunner.run((await seedJob()).meta.id, 'manual');
+  assert.match(withImages.kit.adapters.a.requests[0].prompt, note);
+
+  const readOnly = await jobKit(async () => okRun('s', 'ok'), { inlineImages: true, env: { LARK_AGENT_SANDBOX: 'read-only' } });
+  await readOnly.jobRunner.run((await seedJob()).meta.id, 'manual');
+  assert.doesNotMatch(readOnly.kit.adapters.a.requests[0].prompt, note);
+});

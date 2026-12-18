@@ -7,6 +7,7 @@
  * - Keeps generated cards body-only so they read like rich Markdown messages
  * - Splits long text safely around fenced code blocks
  * - Splits oversized cards into multiple cards
+ * - Added for lark-connector: puts images the answer names by a local path where they were written
  *
  * Ported and simplified from happyclaw/src/feishu-streaming-card.ts.
  * Streaming / interrupt / auxiliary state features are intentionally excluded
@@ -61,9 +62,9 @@ export function shouldUseCard(text: string): boolean {
  */
 export function buildCards(
   text: string,
-  opts?: { footer?: string; actions?: CardActionButton[] }
+  opts?: { footer?: string; actions?: CardActionButton[]; images?: CardImages }
 ): object[] {
-  const { elements } = buildCardContent(text);
+  const { elements } = buildCardContent(text, opts?.images);
   const metadataElements: Element[] = [
     ...(opts?.actions ?? []).map(cardActionButton),
     ...(opts?.footer
@@ -166,6 +167,71 @@ function cardActionButton(action: CardActionButton): Element {
     type: action.type ?? 'default',
     behaviors: [{ type: 'callback', value: action.value }],
   };
+}
+
+// ─── Images Written In The Answer ────────────────────────────
+// Added for lark-connector.
+
+/**
+ * What stands for the images an answer names by something other than a Feishu image key, keyed by what
+ * was written between the parentheses of `![alt](...)`: the image key after upload, or null for an image
+ * that could not be sent. An image that is not in the map is left to the Markdown optimizer, which drops it.
+ */
+export type CardImages = ReadonlyMap<string, string | null>;
+
+interface ImageRef {
+  start: number;
+  end: number;
+  alt: string;
+  target: string;
+}
+
+/** `![alt](target)` and `![alt](<target with spaces>)`. */
+const IMAGE_REF_RE = /!\[([^\]]*)\]\((?:<([^<>\n]+)>|([^)\s]+))\)/g;
+/** What starts a list item or a quote, with nothing after it. */
+const BARE_LINE_MARKER_RE = /^\s*(?:[-*+>]|\d+[.)])\s*$/;
+/** `https:`, `data:` and the like: not a file on this machine. */
+const URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+
+/** The images one line of Markdown names that are neither Feishu image keys nor URLs. Inline code is skipped. */
+function localImageRefs(line: string): ImageRef[] {
+  if (!line.includes('![')) return [];
+  const refs: ImageRef[] = [];
+  for (const match of line.matchAll(IMAGE_REF_RE)) {
+    const target = match[2] ?? match[3];
+    if (target.startsWith('img_') || URL_SCHEME_RE.test(target)) continue;
+    // An odd number of backticks before it: the image is written inside inline code and is meant to be read, not shown.
+    if ((line.slice(0, match.index).split('`').length - 1) % 2 === 1) continue;
+    refs.push({ start: match.index, end: match.index + match[0].length, alt: match[1].trim(), target });
+  }
+  return refs;
+}
+
+/**
+ * The local files an answer names as images, as written and in order, each once. Only what `buildCards`
+ * would put in a card as an image is listed: not what is inside a code block, inline code or a table.
+ */
+export function localImageTargets(text: string): string[] {
+  const targets = new Set<string>();
+  splitMarkdownAndTables(text.trim(), undefined, (target) => targets.add(target));
+  return [...targets];
+}
+
+function imageElement(imageKey: string, alt: string): Element {
+  return {
+    tag: 'img',
+    img_key: imageKey,
+    alt: { tag: 'plain_text', content: alt },
+    // The whole picture at the width of the card: a chart must not be cropped.
+    scale_type: 'fit_horizontal',
+    preview: true,
+  };
+}
+
+/** What stays in the text where an image could not be sent. */
+function missingImageNote(ref: ImageRef): string {
+  const name = ref.alt || ref.target.split(/[\\/]/).pop() || ref.target;
+  return `_[图片未能发送：${name}]_`;
 }
 
 // ─── Markdown Style Optimizer ─────────────────────────────────
@@ -384,15 +450,16 @@ interface CardContentResult {
  * Build content elements for a single card:
  * - Optimizes markdown
  * - Converts Markdown tables into v2 card table elements
+ * - Puts an image element where the text names an image that `images` has a key for
  * - Splits markdown into ≤ CARD_MD_LIMIT chunks (code-block-safe)
  * - Returns at least one element
  */
-function buildCardContent(text: string): CardContentResult {
+function buildCardContent(text: string, images?: CardImages): CardContentResult {
   const rawContent = text.trim();
   const elements: Element[] = [];
 
-  for (const segment of splitMarkdownAndTables(rawContent)) {
-    if (segment.type === 'table') {
+  for (const segment of splitMarkdownAndTables(rawContent, images)) {
+    if (segment.type !== 'markdown') {
       elements.push(segment.element);
       continue;
     }
@@ -408,9 +475,14 @@ function buildCardContent(text: string): CardContentResult {
 
 type CardSegment =
   | { type: 'markdown'; content: string }
-  | { type: 'table'; element: Element };
+  | { type: 'table'; element: Element }
+  | { type: 'image'; element: Element };
 
-function splitMarkdownAndTables(text: string): CardSegment[] {
+function splitMarkdownAndTables(
+  text: string,
+  images?: CardImages,
+  onLocalImage?: (target: string) => void,
+): CardSegment[] {
   const lines = text.split('\n');
   const segments: CardSegment[] = [];
   let markdownLines: string[] = [];
@@ -453,6 +525,37 @@ function splitMarkdownAndTables(text: string): CardSegment[] {
       }
       i = j;
       continue;
+    }
+
+    const refs = inFence ? [] : localImageRefs(line);
+    if (refs.length > 0) {
+      // The line is cut at each image there is something to show for; the text around it stays text.
+      let pending = '';
+      let from = 0;
+      let cut = false;
+      for (const ref of refs) {
+        onLocalImage?.(ref.target);
+        const imageKey = images?.get(ref.target);
+        if (imageKey === undefined) continue;
+        pending += line.slice(from, ref.start);
+        from = ref.end;
+        cut = true;
+        if (imageKey === null) {
+          pending += missingImageNote(ref);
+          continue;
+        }
+        // A list marker or quote mark with nothing after it would show as an empty bullet above the picture.
+        if (pending.trim() && !BARE_LINE_MARKER_RE.test(pending)) markdownLines.push(pending);
+        pending = '';
+        flushMarkdown();
+        segments.push({ type: 'image', element: imageElement(imageKey, ref.alt) });
+      }
+      if (cut) {
+        pending += line.slice(from);
+        if (pending.trim()) markdownLines.push(pending);
+        i++;
+        continue;
+      }
     }
 
     markdownLines.push(line);

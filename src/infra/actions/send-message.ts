@@ -41,7 +41,7 @@ const USAGE = [
 
 const fail = (message: string): ActionResult => ({ ok: false, message });
 
-interface SendLimits {
+export interface SendLimits {
   /** The connector's own credentials and state. */
   protectedPaths: string[];
   /** Areas that hold every chat's files; only the turn's own directories inside them may be sent from. */
@@ -117,7 +117,7 @@ async function refusal(real: string, fileIdentity: string, limits: SendLimits, o
  * sandbox, so the turn's boundary is enforced here. Everything is checked on the opened file: what is
  * read later is what was checked, whatever happens to the path in the meantime.
  */
-async function openChecked(source: Source, rawPath: string | undefined, ctx: ActionContext, limits: SendLimits): Promise<{ handle: FileHandle; resolved: string } | { error: string }> {
+async function openChecked(source: Source, rawPath: string | undefined, ctx: SendFrom, limits: SendLimits): Promise<{ handle: FileHandle; resolved: string } | { error: string }> {
   if (source === 'quoted_message:first_image') return { error: 'source quoted_message:first_image is not supported in this version.' };
   let resolved: string;
   if (source === 'current_message:first_image') {
@@ -159,6 +159,37 @@ async function stage(handle: FileHandle, name: string, stagingDir: string): Prom
   return { dir, file };
 }
 
+/** Where a turn sends from: what its relative paths resolve against, and the directories that are its own. */
+export type SendFrom = Pick<ActionContext, 'cwd' | 'ownDirs' | 'currentImagePaths'>;
+
+/**
+ * The path to upload for a file a turn named by a local path, or why it may not be sent. With a staging
+ * directory the path is that of a copy made right after the check, in a directory recorded in `staged`
+ * for the caller to remove once the upload is over.
+ */
+export async function prepareLocalFile(
+  rawPath: string, from: SendFrom, deps: { limits: SendLimits; stagingDir?: string }, staged: string[],
+): Promise<{ path: string } | { error: string }> {
+  return prepareFile('local_path', rawPath, from, deps, staged);
+}
+
+async function prepareFile(
+  source: Source, rawPath: string | undefined, from: SendFrom, deps: { limits: SendLimits; stagingDir?: string }, staged: string[],
+): Promise<{ path: string } | { error: string }> {
+  const opened = await openChecked(source, rawPath, from, deps.limits);
+  if ('error' in opened) return opened;
+  try {
+    if (!deps.stagingDir) return { path: opened.resolved };
+    const copy = await stage(opened.handle, path.basename(opened.resolved), deps.stagingDir);
+    staged.push(copy.dir);
+    return { path: copy.file };
+  } catch (err) {
+    return { error: `Could not prepare the file for sending: ${err instanceof Error ? err.message : String(err)}` };
+  } finally {
+    await opened.handle.close();
+  }
+}
+
 /** Lets an agent send a file, an image, or ordered text-and-image content to the chat it is answering. */
 export function sendMessageHandler(deps: {
   sendReply: (request: ReplyRequest) => Promise<ReplySendResult>;
@@ -175,20 +206,9 @@ export function sendMessageHandler(deps: {
   const limits: SendLimits = { protectedPaths: deps.protectedPaths ?? [], chatAreas: deps.chatAreas ?? [] };
 
   /** The path to upload for one named file, or why not. Copies made on the way are recorded in `staged`. */
-  const prepare = async (source: Source, rawPath: string | undefined, ctx: ActionContext, staged: string[]): Promise<{ path: string } | { error: string }> => {
-    const opened = await openChecked(source, rawPath, ctx, limits);
-    if ('error' in opened) return opened;
-    try {
-      if (!deps.stagingDir) return { path: opened.resolved };
-      const copy = await stage(opened.handle, path.basename(opened.resolved), deps.stagingDir);
-      staged.push(copy.dir);
-      return { path: copy.file };
-    } catch (err) {
-      return { error: `Could not prepare the file for sending: ${err instanceof Error ? err.message : String(err)}` };
-    } finally {
-      await opened.handle.close();
-    }
-  };
+  const prepare = (source: Source, rawPath: string | undefined, ctx: ActionContext, staged: string[]): Promise<{ path: string } | { error: string }> => (
+    prepareFile(source, rawPath, ctx, { limits, ...(deps.stagingDir ? { stagingDir: deps.stagingDir } : {}) }, staged)
+  );
 
   return {
     type: 'send_message',
