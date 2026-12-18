@@ -4,7 +4,7 @@ import { AgentTurnRunner, chatAreas, outboxDir, protectedPaths, resolveTarget } 
 import { CommandHandler } from '../app/command-handler.js';
 import { createJobDelivery } from '../app/job-delivery.js';
 import { followUpThread, JOB_FOLLOW_UP_MAX_AGE_MS, registerJobFollowUp, removeJobFollowUps, sweepJobFollowUps } from '../app/job-follow-up.js';
-import { JobRunner } from '../app/job-runner.js';
+import { JobRunner, jobWorkDir } from '../app/job-runner.js';
 import { JobScheduler } from '../app/job-scheduler.js';
 import { MemoryService } from '../app/memory-service.js';
 import { readOperatorRules } from '../app/operator-rules.js';
@@ -14,6 +14,7 @@ import { buildSessionKey, sessionThreadId } from '../domain/session.js';
 import { sweepStaleTurns } from '../infra/actions/action-channel.js';
 import { jobActionHandlers } from '../infra/actions/jobs.js';
 import { saveMemoryHandler } from '../infra/actions/save-memory.js';
+import { inlineImageResolver } from '../infra/actions/inline-images.js';
 import { sendMessageHandler } from '../infra/actions/send-message.js';
 import type { runAgentProcess } from '../infra/agents/process-runner.js';
 import { AgentRegistry } from '../infra/agents/registry.js';
@@ -125,10 +126,15 @@ export async function createApp(opts: AppOptions): Promise<App> {
     isDocCommentChat(request.chat_id) ? channel.replyToDocComment(request) : sendChatReply(request)
   );
 
+  // Pictures an answer names by a local path: checked as `send_message` checks a file, shown inside the answer.
+  const inlineImages = inlineImageResolver({ protectedPaths: protectedPaths(config), chatAreas: chatAreas(config), stagingDir: outboxDir(config) });
+
   let jobs: App['jobs'] = null;
   if (config.cronEnabled) {
     const jobRunner = new JobRunner({
-      config, runner, registry, delivery: createJobDelivery({ sendReply }), log,
+      config, runner, registry, log,
+      delivery: createJobDelivery({ sendReply, inlineImages, workDir: (job) => jobWorkDir(config.agentCwd, job.meta.id), log }),
+      inlineImages: true,
       loadRules: () => readOperatorRules(config.agentRulesFile),
       // The same rule that decides whether a message is accepted, applied to the job's creator and its chat at run time.
       mayRun: (job) => accessControlStore.allowsMessage(job.meta.created_by, job.meta.target_chat_id),
@@ -180,6 +186,7 @@ export async function createApp(opts: AppOptions): Promise<App> {
     revokeAck: (messageId) => revokeAckReactionWithTransport(channel.getLarkTransport(), channel.getAckReactions(), messageId, 'no-reply'),
     acknowledge: (message) => channel.acknowledge(message),
     ...(memory ? { memory: memory.service } : {}),
+    inlineImages,
     actionHandlers: [sendMessageHandler({
       sendReply,
       // Credentials, lists, session records and logs never leave the machine. The per-turn directory is NOT
