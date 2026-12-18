@@ -183,6 +183,15 @@ if (c9bLast[c9bLast.length - 1].content !== 'note') fail('footer should close th
 // Exactly 5 tables still fit one card.
 const fiveTables = Array.from({ length: 5 }, (_, i) => `## S${i}\n\n| A | B |\n| --- | --- |\n| ${i} | x |\n`).join('\n');
 if (buildCards(fiveTables).length !== 1) fail('5 tables should stay in one card');
+// A table that starts a new card because of the size limit still counts towards that card's 5.
+const wideRow = (i: number, r: number) => `| k${i}-${r} | ${'x'.repeat(150)} | ${'y'.repeat(150)} |`;
+const bigTable = (i: number) => `## B${i}\n\n| A | B | C |\n| --- | --- | --- |\n${Array.from({ length: 25 }, (_, r) => wideRow(i, r)).join('\n')}\n`;
+const smallTable = (i: number) => `## S${i}\n\n| A | B |\n| --- | --- |\n| ${i} | x |\n`;
+const mixedTables = [1, 2, 3].map(bigTable).concat([4, 5, 6, 7, 8, 9].map(smallTable)).join('\n');
+const c9c: any = buildCards(mixedTables);
+const c9cCounts = c9c.map((card: any) => card.body.elements.filter((el: any) => el.tag === 'table').length);
+if (c9cCounts.some((n: number) => n > 5)) fail(`a size-triggered split must not let a card exceed 5 tables: ${c9cCounts}`);
+if (c9cCounts.reduce((a: number, b: number) => a + b, 0) !== 9) fail(`tables lost in a size-triggered split: ${c9cCounts}`);
 
 // 14. Callback controls are appended only to the final card and preserve
 // machine values without rendering them as visible text.

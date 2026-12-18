@@ -100,7 +100,6 @@ export function buildCards(
         batchSize += JSON.stringify(leadIn).length;
       }
     }
-    if (isTable) batchTables++;
     if (
       batch.length > 0 &&
       (batch.length >= CARD_ELEMENT_LIMIT ||
@@ -124,6 +123,8 @@ export function buildCards(
     } else {
       batch.push(el);
       batchSize += elJson.length;
+      // Counted here, after any flush above, so a table that opens a new card is counted in it.
+      if (isTable) batchTables++;
     }
   }
   if (metadataElements.length > 0) {
