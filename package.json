@@ -1,10 +1,29 @@
 {
-  "name": "lark-connector",
-  "version": "0.2.0",
+  "name": "@is908/lark-connector",
+  "version": "0.2.1",
   "description": "Feishu/Lark channel that runs several agent CLIs (Claude Code, Codex, Antigravity) behind one adapter layer",
   "license": "Apache-2.0",
   "type": "module",
-  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IS908/lark-connector.git"
+  },
+  "homepage": "https://github.com/IS908/lark-connector#readme",
+  "bugs": {
+    "url": "https://github.com/IS908/lark-connector/issues"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
+  "files": [
+    "src",
+    "scripts",
+    "docs",
+    "install.sh",
+    ".env.example",
+    "tsconfig.json",
+    "NOTICE"
+  ],
   "engines": {
     "node": ">=22"
   },

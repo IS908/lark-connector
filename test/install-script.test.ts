@@ -454,14 +454,18 @@ test('without dependencies in the source directory the install stops before aski
   assert.equal(fs.existsSync(s.envFile), false);
 });
 
-test('a data directory elsewhere gets its own command, and the profile line names that directory', () => {
+// The profile line is read back by a real zsh, found on the same PATH the probe runs with. macOS ships one; elsewhere it may be absent.
+const PROBE_PATH = '/usr/bin:/bin';
+const HAS_ZSH = spawnSync('zsh', ['-c', 'exit 0'], { env: { PATH: PROBE_PATH } }).status === 0;
+
+test('a data directory elsewhere gets its own command, and the profile line names that directory', { skip: HAS_ZSH ? false : `no zsh on ${PROBE_PATH}` }, () => {
   const s = sourceTree();
   const other = path.join(s.home, 'second "bot" $dir');
   const { code, out } = s.install(['cli_abc123def', SECRET, 'ou_owner123', '', '', '', 'y'], ['--home', other]);
   assert.equal(code, 0, out);
   assert.ok(fs.existsSync(path.join(other, 'bin', 'lark-agent')));
   // The line must survive being read by a shell: the directory name has quotes and a dollar sign in it.
-  const probe = spawnSync('/bin/zsh', ['-c', `source "${s.rc}"; print -r -- "$PATH"`], { encoding: 'utf8', env: { HOME: s.home, PATH: '/usr/bin:/bin' } });
+  const probe = spawnSync('zsh', ['-c', `source "${s.rc}"; print -r -- "$PATH"`], { encoding: 'utf8', env: { HOME: s.home, PATH: PROBE_PATH } });
   assert.ok(probe.stdout.split(':').includes(path.join(other, 'bin')), probe.stdout + probe.stderr);
 });
 

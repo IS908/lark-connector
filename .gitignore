@@ -1,5 +1,27 @@
-node_modules
-dist
+# Dependencies and build output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+*.tgz
+
+# Credentials and local configuration (runtime data lives in LARK_CONNECTOR_HOME, outside the repo)
 .env
-.superpowers
+.env.*
+!.env.example
+
+# Logs
 *.log
+npm-debug.log*
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Local agent tooling state
+.superpowers/
+.claude/settings.local.json
+.claude/worktrees/
