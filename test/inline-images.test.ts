@@ -32,7 +32,7 @@ test('an image in the turn\'s own directory is copied for the upload under its o
   assert.deepEqual(fs.readdirSync(staging), []);
 });
 
-test('nothing is sent this way that send_message would refuse: another chat\'s file, the connector\'s state, a hard link, a missing file', async () => {
+test('nothing is sent this way that send_message would refuse, and only from the turn\'s own directories: not another chat\'s file, the connector\'s state, a hard link, a missing file, a file elsewhere on the machine', async () => {
   const { at, put, staging, resolve, own } = layout();
   const foreign = put('workdir', 'oc_2', 'theirs.png');
   const job = put('workdir', '_jobs', 'daily', 'out.png');
@@ -42,10 +42,13 @@ test('nothing is sent this way that send_message would refuse: another chat\'s f
   fs.linkSync(put('workdir', 'oc_2', 'second-name.png'), linked);
   const sneaky = at('workdir', 'oc_1', 'sneaky.png');
   fs.symlinkSync(foreign, sneaky);
-  const text = [foreign, job, state, linked, sneaky, at('workdir', 'oc_1', 'nope.png'), mine].map((p) => `![x](${p})`).join('\n\n');
+  // Not another chat's and not the connector's, but not the turn's either: the action would send it, an answer does not.
+  const elsewhere = put('pictures', 'holiday.png');
+  const text = [foreign, job, state, linked, sneaky, at('workdir', 'oc_1', 'nope.png'), elsewhere, mine].map((p) => `![x](${p})`).join('\n\n');
   const resolved = await resolve(text, own);
-  assert.deepEqual(resolved.images.map((i) => Boolean(i.path)), [false, false, false, false, false, false, true]);
-  assert.equal(resolved.problems.length, 6);
+  assert.deepEqual(resolved.images.map((i) => Boolean(i.path)), [false, false, false, false, false, false, false, true]);
+  assert.equal(resolved.problems.length, 7);
+  assert.match(resolved.problems[6], /holiday\.png: .*not inside the working directory of this turn/);
   assert.match(resolved.problems[0], /theirs\.png: .*another conversation/);
   assert.match(resolved.problems[2], /shot\.png: .*connector itself/);
   assert.match(resolved.problems[3], /linked\.png: .*hard link/);
@@ -82,4 +85,14 @@ test(`at most ${MAX_INLINE_IMAGES} images per answer; an answer without any cost
 
   const none = await resolve('A table:\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n![web](https://example.com/x.png)', own);
   assert.deepEqual([none.images, none.problems], [[], []]);
+});
+
+test('a work directory outside the chat areas is the turn\'s own too: a project directory the chat was pointed at', async () => {
+  const { at, put, resolve } = layout();
+  const figure = put('projects', 'site', 'out', 'figure.png');
+  put('projects', 'other', 'x.png');
+  const resolved = await resolve(`![fig](out/figure.png) ![abs](${figure}) ![up](../other/x.png)`, { cwd: at('projects', 'site') });
+  assert.deepEqual(resolved.images.map((i) => [i.target, Boolean(i.path)]), [['out/figure.png', true], [figure, true], ['../other/x.png', false]]);
+  assert.match(resolved.problems[0], /x\.png: .*not inside the working directory of this turn/);
+  await resolved.cleanup();
 });

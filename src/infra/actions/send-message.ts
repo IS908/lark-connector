@@ -69,6 +69,7 @@ async function resolvedBoundary(limits: SendLimits, own: string[]): Promise<Read
 const REFUSALS = {
   protected: 'Sending this file is not allowed: it belongs to the connector itself.',
   'other-chat': 'Sending this file is not allowed: it belongs to another conversation.',
+  'outside-own': 'Sending this file is not allowed: it is not inside the working directory of this turn.',
 } as const;
 
 /** What a file or directory is, whatever its path is spelled like: two paths to the same thing give the same identity. */
@@ -92,7 +93,7 @@ async function identities(paths: string[], how: 'follow' | 'asPlaced'): Promise<
  * Decided by walking up from the file and comparing each directory's identity with the boundary, so that
  * another spelling of the same location gives the same answer.
  */
-async function refusal(real: string, fileIdentity: string, limits: SendLimits, own: string[]): Promise<keyof typeof REFUSALS | null> {
+async function refusal(real: string, fileIdentity: string, limits: SendLimits, own: string[], ownOnly = false): Promise<keyof typeof REFUSALS | null> {
   const boundary = await resolvedBoundary(limits, own);
   const protectedIds = await identities(boundary.protectedPaths, 'follow');
   const areaIds = await identities(boundary.otherChats, 'follow');
@@ -109,6 +110,11 @@ async function refusal(real: string, fileIdentity: string, limits: SendLimits, o
     if (ownIds.has(id)) return null;
     if (areaIds.has(id)) return 'other-chat';
   }
+  // The stricter rule: the file has to lie in one of the turn's own directories, wherever those are.
+  if (ownOnly) {
+    const everyOwn = await identities(own.map((dir) => path.resolve(dir)), 'asPlaced');
+    if (!above.some((id) => everyOwn.has(id))) return 'outside-own';
+  }
   return null;
 }
 
@@ -117,7 +123,7 @@ async function refusal(real: string, fileIdentity: string, limits: SendLimits, o
  * sandbox, so the turn's boundary is enforced here. Everything is checked on the opened file: what is
  * read later is what was checked, whatever happens to the path in the meantime.
  */
-async function openChecked(source: Source, rawPath: string | undefined, ctx: SendFrom, limits: SendLimits): Promise<{ handle: FileHandle; resolved: string } | { error: string }> {
+async function openChecked(source: Source, rawPath: string | undefined, ctx: SendFrom, limits: SendLimits, ownOnly = false): Promise<{ handle: FileHandle; resolved: string } | { error: string }> {
   if (source === 'quoted_message:first_image') return { error: 'source quoted_message:first_image is not supported in this version.' };
   let resolved: string;
   if (source === 'current_message:first_image') {
@@ -138,7 +144,7 @@ async function openChecked(source: Source, rawPath: string | undefined, ctx: Sen
     if (opened.nlink > 1n) return { error: 'Sending this file is not allowed: it has more than one name on disk (a hard link). Make a copy and send the copy.' };
     const real = await fs.realpath(resolved);
     if (identity(await fs.lstat(real, { bigint: true })) !== identity(opened)) return { error: 'The file changed while it was being checked. Try again.' };
-    const reason = await refusal(real, identity(opened), limits, ctx.ownDirs ?? [ctx.cwd]);
+    const reason = await refusal(real, identity(opened), limits, ctx.ownDirs ?? [ctx.cwd], ownOnly);
     if (reason) return { error: REFUSALS[reason] };
     const checked = handle;
     handle = null;
@@ -162,21 +168,26 @@ async function stage(handle: FileHandle, name: string, stagingDir: string): Prom
 /** Where a turn sends from: what its relative paths resolve against, and the directories that are its own. */
 export type SendFrom = Pick<ActionContext, 'cwd' | 'ownDirs' | 'currentImagePaths'>;
 
+interface PrepareDeps {
+  limits: SendLimits;
+  stagingDir?: string;
+  /** Only a file inside one of the turn's own directories: stricter than the action, which also sends from elsewhere on the machine. */
+  ownOnly?: boolean;
+}
+
 /**
  * The path to upload for a file a turn named by a local path, or why it may not be sent. With a staging
  * directory the path is that of a copy made right after the check, in a directory recorded in `staged`
  * for the caller to remove once the upload is over.
  */
-export async function prepareLocalFile(
-  rawPath: string, from: SendFrom, deps: { limits: SendLimits; stagingDir?: string }, staged: string[],
-): Promise<{ path: string } | { error: string }> {
+export async function prepareLocalFile(rawPath: string, from: SendFrom, deps: PrepareDeps, staged: string[]): Promise<{ path: string } | { error: string }> {
   return prepareFile('local_path', rawPath, from, deps, staged);
 }
 
 async function prepareFile(
-  source: Source, rawPath: string | undefined, from: SendFrom, deps: { limits: SendLimits; stagingDir?: string }, staged: string[],
+  source: Source, rawPath: string | undefined, from: SendFrom, deps: PrepareDeps, staged: string[],
 ): Promise<{ path: string } | { error: string }> {
-  const opened = await openChecked(source, rawPath, from, deps.limits);
+  const opened = await openChecked(source, rawPath, from, deps.limits, deps.ownOnly);
   if ('error' in opened) return opened;
   try {
     if (!deps.stagingDir) return { path: opened.resolved };

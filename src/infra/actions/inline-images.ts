@@ -26,8 +26,9 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
 /**
  * Lets an answer show pictures in place: `![caption](/path/to/figure.png)` in the answer text names a
- * local file, which is checked exactly as a file the `send_message` action is asked to send (same
- * boundary, same copy before upload). Nothing can be sent this way that the action would refuse.
+ * local file, which is checked as a file the `send_message` action is asked to send (same boundary, same
+ * copy before upload) and must also lie inside one of the turn's own directories. Nothing can be sent
+ * this way that the action would refuse; a task run, which has no actions, sends from its work directory only.
  */
 export function inlineImageResolver(deps: {
   /** The connector's own credentials and state. */
@@ -58,7 +59,7 @@ export function inlineImageResolver(deps: {
       }
       const prepared = await prepareLocalFile(
         target, { cwd: from.cwd, ...(from.ownDirs ? { ownDirs: from.ownDirs } : {}), currentImagePaths: [] },
-        { limits, ...(deps.stagingDir ? { stagingDir: deps.stagingDir } : {}) }, staged,
+        { limits, ownOnly: true, ...(deps.stagingDir ? { stagingDir: deps.stagingDir } : {}) }, staged,
       );
       if ('error' in prepared) {
         refused(prepared.error);
