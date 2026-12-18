@@ -19,6 +19,8 @@ const CARD_MD_LIMIT = 4000;
 const CARD_SIZE_LIMIT = 25 * 1024;
 // Per-card element count safety limit
 const CARD_ELEMENT_LIMIT = 45;
+// Feishu refuses a card with more than 5 table components (230099, ErrCode 11310).
+const CARD_TABLE_LIMIT = 5;
 const TABLE_MAX_COLUMNS = 10;
 const TABLE_MAX_ROWS = 30;
 const TABLE_CELL_LIMIT = 160;
@@ -55,7 +57,7 @@ export function shouldUseCard(text: string): boolean {
 /**
  * Build one or more Schema 2.0 card JSON objects from raw markdown text.
  * Returns at least one card. Oversized content is split across multiple
- * cards bounded by CARD_ELEMENT_LIMIT and CARD_SIZE_LIMIT.
+ * cards bounded by CARD_ELEMENT_LIMIT, CARD_SIZE_LIMIT and CARD_TABLE_LIMIT.
  */
 export function buildCards(
   text: string,
@@ -73,16 +75,32 @@ export function buildCards(
   const cards: object[] = [];
   let batch: Element[] = [];
   let batchSize = 0;
+  let batchTables = 0;
 
   const flush = () => {
     if (batch.length === 0) return;
     cards.push(buildSchema2Card(batch));
     batch = [];
     batchSize = 0;
+    batchTables = 0;
   };
 
   for (const el of elements) {
     const elJson = JSON.stringify(el);
+    const isTable = el.tag === 'table' && elJson.length <= CARD_SIZE_LIMIT;
+    if (isTable && batchTables >= CARD_TABLE_LIMIT) {
+      // The text right before a table is usually its heading or lead-in:
+      // take it along to the next card instead of leaving it behind.
+      const last = batch[batch.length - 1];
+      const leadIn = batch.length > 1 && last.tag === 'markdown' ? batch.pop() : undefined;
+      if (leadIn) batchSize -= JSON.stringify(leadIn).length;
+      flush();
+      if (leadIn) {
+        batch.push(leadIn);
+        batchSize += JSON.stringify(leadIn).length;
+      }
+    }
+    if (isTable) batchTables++;
     if (
       batch.length > 0 &&
       (batch.length >= CARD_ELEMENT_LIMIT ||
