@@ -33,7 +33,7 @@ jobs:
           node-version: 22
           registry-url: https://npm.pkg.github.com
           scope: '@is908'
-      # test/install-script.test.ts reads the written profile line back through /bin/zsh, which the runner image lacks.
+      # One test in test/install-script.test.ts reads the written profile line back through zsh and is skipped without it.
       - name: Install zsh for the install-script tests
         run: sudo apt-get update -qq && sudo apt-get install -y -qq zsh
       - run: npm ci
