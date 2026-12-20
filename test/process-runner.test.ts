@@ -135,12 +135,19 @@ test('the child sees exactly the invocation env', async () => {
   assert.equal(env.LARK_APP_SECRET, undefined);
 });
 
-test('buildChildEnv strips secrets', () => {
+test('an agent process gets nothing of the connector\'s own settings, only what it is handed on purpose', () => {
+  // The connector's settings are all named LARK_…: its data directory, its app, its owner, its work
+  // directory. A program started inside a turn that reads those names (this project's own tests did)
+  // would work on the live instance's data.
   const env = buildChildEnv(
-    { LARK_APP_SECRET: 's', LARK_FOO_TOKEN: 't', LARK_BAR_SECRET: 'u', LARK_APP_ID: 'id', PATH: '/bin', UNSET: undefined },
+    {
+      LARK_CONNECTOR_HOME: '/live/data', LARK_APP_ID: 'id', LARK_APP_SECRET: 's', LARK_OWNER_OPEN_ID: 'ou_owner',
+      LARK_AGENT_CWD: '/live/work', LARK_FOO_TOKEN: 't', LARK_BAR_SECRET: 'u', LARK_CRON_ENABLED: 'true',
+      PATH: '/bin', HOME: '/home/u', LARKSPUR: 'not ours', UNSET: undefined,
+    },
     { LARK_ACTIONS_TOKEN: 'k' },
   );
-  assert.deepEqual(env, { LARK_APP_ID: 'id', PATH: '/bin', LARK_ACTIONS_TOKEN: 'k', NO_COLOR: '1' });
+  assert.deepEqual(env, { PATH: '/bin', HOME: '/home/u', LARKSPUR: 'not ours', LARK_ACTIONS_TOKEN: 'k', NO_COLOR: '1' });
 });
 
 test('a clean exit settles promptly even when a descendant keeps the pipes open, and is not a timeout', async () => {
