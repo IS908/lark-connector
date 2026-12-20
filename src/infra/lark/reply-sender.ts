@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { appConfig } from '../../config.js';
 import type { BotMessageTracker, LatestMessageTracker, TrackedBotMessageQuotedContext } from './message-trackers.js';
-import { buildCards, shouldUseCard, type CardActionButton, type CardImages } from './feishu-card.js';
+import { buildCards, shouldUseCard, withImagesNamed, type CardActionButton, type CardImages } from './feishu-card.js';
 import {
   revokeAckReactionWithTransport,
   revokeAllAckReactionsWithTransport,
@@ -584,7 +584,8 @@ export async function sendFeishuReply(
           `[reply-sender] generated card build/delivery failed; falling back to text:`,
           failure.error?.message ?? String(failure.error),
         );
-        const fallbackText = [outboundText, mergedFooter].filter(Boolean).join('\n\n');
+        // The pictures cannot be shown in text: each is named by its caption where it was written, not by its path on this machine.
+        const fallbackText = [cardImages.size > 0 ? withImagesNamed(outboundText, cardImages) : outboundText, mergedFooter].filter(Boolean).join('\n\n');
         const textResult = await sendTextChunks(fallbackText);
         if (typeof textResult !== 'number') return textResult;
         sentCount = textResult;

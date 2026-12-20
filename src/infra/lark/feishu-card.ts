@@ -228,10 +228,39 @@ function imageElement(imageKey: string, alt: string): Element {
   };
 }
 
+/** What an image is called in text: its caption, else the name of its file. Never the directory it lies in. */
+function imageName(ref: ImageRef): string {
+  return ref.alt || ref.target.split(/[\\/]/).pop() || ref.target;
+}
+
 /** What stays in the text where an image could not be sent. */
 function missingImageNote(ref: ImageRef): string {
-  const name = ref.alt || ref.target.split(/[\\/]/).pop() || ref.target;
-  return `_[图片未能发送：${name}]_`;
+  return `_[图片未能发送：${imageName(ref)}]_`;
+}
+
+/**
+ * The answer as plain text, for when no card can show its pictures. Each image `images` knows is named
+ * where it was written, by its caption: the text that goes out never says where a file lies on this
+ * machine. What stands in a code block is the answer's own text and is left as written.
+ */
+export function withImagesNamed(text: string, images: CardImages): string {
+  let inFence = false;
+  return text.split('\n').map((line) => {
+    if (/^\s*(?:```|~~~)/.test(line)) {
+      inFence = !inFence;
+      return line;
+    }
+    if (inFence) return line;
+    let named = '';
+    let from = 0;
+    for (const ref of localImageRefs(line)) {
+      const imageKey = images.get(ref.target);
+      if (imageKey === undefined) continue;
+      named += line.slice(from, ref.start) + (imageKey === null ? `[图片未能发送：${imageName(ref)}]` : `[图片：${imageName(ref)}]`);
+      from = ref.end;
+    }
+    return named + line.slice(from);
+  }).join('\n');
 }
 
 // ─── Markdown Style Optimizer ─────────────────────────────────

@@ -100,6 +100,25 @@ test('when the card cannot be sent the text goes out plain and the pictures foll
   assert.equal(result.sentCount, 2);
 });
 
+test('the plain text that stands in for a card names its pictures by their caption, never by where the file lies', async () => {
+  const { client, calls } = mockClient({ failCards: true, failUploadOf: 'broken.png' });
+  const chart = image('trend.png');
+  const broken = image('broken.png');
+  const code = '```\n![kept](' + chart + ')\n```';
+  await sendFeishuReply({ client }, {
+    chat_id: 'oc_1', reply_to: 'om_in',
+    text: `# Report\n\n![weekly trend](${chart})\n\nand ![](${broken}) here\n\n${code}\n\nEnd`,
+    inlineImages: [{ target: chart, path: chart }, { target: broken, path: broken }],
+  });
+  const text = JSON.parse(calls[0].data.content).text as string;
+  assert.equal(calls[0].data.msg_type, 'text');
+  assert.match(text, /\[图片：weekly trend\]/);
+  assert.match(text, /图片未能发送：broken\.png/);
+  assert.match(text, /End/);
+  // What the answer shows as code is the answer's own text and stays as written.
+  assert.equal(text.split(dir).length - 1, 1, `only the code block still names the directory: ${text.replaceAll(dir, '<dir>')}`);
+});
+
 test('a message that must be plain text never uploads anything', async () => {
   const { client, calls, uploads } = mockClient();
   const chart = image('fixed.png');

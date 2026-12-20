@@ -31,15 +31,18 @@ export interface RunAgentProcessOptions {
 }
 
 /**
- * Environment for an agent child: the parent's environment without channel
- * credentials, plus the explicitly provided extras.
+ * Environment for an agent child: the parent's environment without anything of the connector's own,
+ * plus the explicitly provided extras.
+ *
+ * Everything the connector is configured with is named LARK_…: its credentials, and also its data
+ * directory, its app, its owner and its work directory. None of it is passed on. A program started
+ * inside a turn that reads those names would take itself for the running instance and work on its data.
  */
 export function buildChildEnv(parent: NodeJS.ProcessEnv, extra: Record<string, string>): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(parent)) {
     if (value === undefined) continue;
-    if (key === 'LARK_APP_SECRET') continue;
-    if (key.startsWith('LARK_') && (key.endsWith('_SECRET') || key.endsWith('_TOKEN'))) continue;
+    if (key.startsWith('LARK_')) continue;
     env[key] = value;
   }
   return { ...env, ...extra, NO_COLOR: '1' };
