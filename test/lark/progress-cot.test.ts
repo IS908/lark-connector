@@ -10,7 +10,7 @@ import { ProgressCot } from '../../src/infra/lark/progress-cot.js';
 interface Call { method: string; url: string; params?: Record<string, unknown>; data?: any }
 interface Event { event_type: string; content: any; timestamp: number }
 
-function setup(opts: { fail?: (call: Call, n: number) => unknown; hang?: (call: Call) => boolean; slow?: (call: Call) => number } = {}) {
+function setup(opts: { fail?: (call: Call, n: number) => unknown; hang?: (call: Call) => boolean; slow?: (call: Call) => number; createTimeoutMs?: number } = {}) {
   const calls: Call[] = [];
   /** The requests Feishu accepted: what is really in the bubble. */
   const delivered: Call[] = [];
@@ -30,7 +30,7 @@ function setup(opts: { fail?: (call: Call, n: number) => unknown; hang?: (call: 
       return { code: 0 };
     },
   };
-  const cot = new ProgressCot({ client: () => client, log: (line) => lines.push(line), now: () => clock.now, apiTimeoutMs: 50, retryDelayMs: 1 });
+  const cot = new ProgressCot({ client: () => client, log: (line) => lines.push(line), now: () => clock.now, apiTimeoutMs: 50, createTimeoutMs: opts.createTimeoutMs ?? 50, retryDelayMs: 1 });
   const inBubble = (): Event[] => delivered.filter((c) => c.method === 'PUT')
     .flatMap((c) => (c.data.events as Array<{ event_type: string; content: string; timestamp: number }>).map((e) => ({ ...e, content: JSON.parse(e.content) })));
   const events = (from = 0): Event[] => calls.slice(from).filter((c) => c.method === 'PUT')
@@ -43,6 +43,14 @@ const view = (steps: ProgressView['steps'], over: Partial<ProgressView> = {}): P
 });
 const refused = (code: number, status = 400) => Object.assign(new Error(`Request failed with status code ${status}`), { response: { status, data: { code, msg: 'no' } } });
 const types = (events: Event[]): string[] => events.map((e) => e.event_type);
+const isCreate = (call: Call): boolean => call.method === 'POST' && call.url.endsWith('/message_cot');
+const isWithdraw = (call: Call): boolean => call.method === 'DELETE' && call.url.startsWith('/open-apis/im/v1/messages/');
+const isComplete = (call: Call): boolean => call.url.includes('/complete/');
+/** Waits for something that happens after `open` has come back. */
+async function eventually(what: () => boolean): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (!what() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+}
 
 test('opening creates the bubble as a reply to the question and starts a run in it', async () => {
   const { cot, calls, events } = setup();
@@ -275,8 +283,15 @@ test('a connection failure or a timeout gives no bubble this time and is tried a
   assert.notEqual(await broken.cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null, 'no pause after a failure that says nothing about permission');
 });
 
-test('a bubble that was created and cannot be written to is closed, not left thinking', async () => {
+test('a bubble that was created and cannot be written to is withdrawn: it would stand as failed above the progress that takes its place', async () => {
   const { cot, calls } = setup({ fail: (call) => (call.method === 'PUT' ? refused(230001) : null) });
+  assert.equal(await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null);
+  assert.deepEqual(calls.filter(isWithdraw).map((c) => c.url), ['/open-apis/im/v1/messages/om_cot_1']);
+  assert.equal(calls.filter(isComplete).length, 0, 'a message that is gone needs no closing');
+});
+
+test('a bubble that cannot be written to and cannot be withdrawn either is closed, not left thinking', async () => {
+  const { cot, calls } = setup({ fail: (call) => (call.method === 'PUT' || isWithdraw(call) ? refused(230001) : null) });
   assert.equal(await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null);
   const complete = calls.at(-1)!;
   assert.equal(complete.url, '/open-apis/im/v1/message_cot/complete/cot_1');
@@ -360,14 +375,96 @@ test('a step keeps its id when its write is repeated', async () => {
   assert.deepEqual(idsOf(puts.at(-1)!), idsOf(puts.at(-2)!));
 });
 
-test('a bubble that Feishu created after the wait for it was given up is closed, not left behind', async () => {
-  const { cot, calls } = setup({ slow: (call) => (call.method === 'POST' && call.url.endsWith('/message_cot') ? 120 : 0) });
+test('a bubble that takes long to create is waited for: it is the progress of its turn, and nothing takes its place', async () => {
+  // Longer than any other request may take: creating is the one request whose outcome decides what is on screen.
+  const { cot, calls, events } = setup({ slow: (call) => (isCreate(call) ? 120 : 0), createTimeoutMs: 2000 });
+  const handle = await cot.open({ chat_id: 'oc_chat', reply_to: 'om_question' }, view([{ name: 'a', count: 1 }]));
+  assert.deepEqual(handle, { id: 'cot:cot_1', unlimited: true, stepsOnly: true });
+  assert.ok(types(events()).includes('RUN_STARTED'));
+  assert.equal(calls.filter((c) => isWithdraw(c) || isComplete(c)).length, 0);
+});
+
+test('by default a bubble is waited for well beyond the few seconds a slow connection takes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let answer!: (value: unknown) => void;
+  const calls: Call[] = [];
+  const client = { request: async (req: Call) => {
+    calls.push(req);
+    if (isCreate(req)) return new Promise((resolve) => { answer = resolve; });
+    return { code: 0 };
+  } };
+  const cot = new ProgressCot({ client: () => client, log: () => {} });
+  const opening = cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }]));
+  // What was measured on a slow connection was 7 seconds; the limit before was 4.
+  t.mock.timers.tick(15_000);
+  answer({ code: 0, data: { cot_id: 'cot_1', message_id: 'om_cot_1' } });
+  assert.notEqual(await opening, null);
+  assert.equal(calls.filter(isWithdraw).length, 0);
+});
+
+test('a bubble that Feishu created after the wait for it was given up is withdrawn: what took its place is the only progress on screen', async () => {
+  const { cot, calls } = setup({ slow: (call) => (isCreate(call) ? 120 : 0) });
   assert.equal(await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null);
-  const deadline = Date.now() + 2000;
-  while (!calls.some((c) => c.url.includes('/complete/')) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
-  const complete = calls.find((c) => c.url.includes('/complete/'));
+  await eventually(() => calls.some(isWithdraw));
+  assert.deepEqual(calls.filter(isWithdraw).map((c) => c.url), ['/open-apis/im/v1/messages/om_cot_1']);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(calls.filter(isComplete).length, 0, 'a message that is gone needs no closing');
+});
+
+test('a late bubble that cannot be withdrawn is closed, so that it does not go on showing as running', async () => {
+  const { cot, calls, lines } = setup({ slow: (call) => (isCreate(call) ? 120 : 0), fail: (call) => (isWithdraw(call) ? refused(230026) : null) });
+  assert.equal(await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null);
+  await eventually(() => calls.some(isComplete));
+  const complete = calls.find(isComplete);
   assert.ok(complete, 'the late bubble is closed');
   assert.equal(complete.params!.reason, 'error');
+  // It stays in the chat, as failed, next to what took its place: the log has to say why there are two.
+  assert.match(lines.join('\n'), /could not be withdrawn \(code 230026\)/);
+});
+
+test('a late bubble that can be neither withdrawn nor closed is named in the log', async () => {
+  const { cot, lines } = setup({ slow: (call) => (isCreate(call) ? 120 : 0), fail: (call) => (isWithdraw(call) || isComplete(call) ? refused(230026) : null) });
+  assert.equal(await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null);
+  await eventually(() => lines.some((line) => /could not be closed/.test(line)));
+  assert.match(lines.join('\n'), /could not be closed \(code 230026\)/);
+});
+
+test('two creations in a row that got no answer stop the bubble for ten minutes; one alone does not', async () => {
+  let hanging = true;
+  const { cot, calls, lines, clock } = setup({ hang: (call) => hanging && isCreate(call) });
+  assert.equal(await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null);
+  assert.doesNotMatch(lines.join('\n'), /10 minutes/);
+  assert.equal(await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null);
+  assert.match(lines.at(-1)!, /timed out/);
+  assert.match(lines.at(-1)!, /10 minutes/);
+  const before = calls.length;
+  assert.equal(await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null);
+  assert.equal(calls.length, before, 'no turn waits for a bubble while the interface does not answer');
+  hanging = false;
+  clock.now += 10 * 60_000 + 1;
+  assert.notEqual(await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null, 'asked again after the pause');
+});
+
+test('one creation without an answer, then one that works: the count starts over', async () => {
+  let hanging = true;
+  const { cot, lines } = setup({ hang: (call) => hanging && isCreate(call) });
+  await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }]));
+  hanging = false;
+  assert.notEqual(await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null);
+  hanging = true;
+  await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }]));
+  assert.doesNotMatch(lines.join('\n'), /10 minutes/);
+});
+
+test('a bubble that took long to appear is noted in the log, with how long', async () => {
+  const state = { clock: null as null | { now: number } };
+  const { cot, lines, clock } = setup({ slow: (call) => { if (isCreate(call)) state.clock!.now += 7300; return 0; } });
+  state.clock = clock;
+  assert.notEqual(await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null);
+  assert.match(lines.join('\n'), /took 7s/);
+  const quick = setup();
+  await quick.cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }]));
+  assert.deepEqual(quick.lines, [], 'nothing is logged about a bubble that came at once');
 });
 
 test('a closing that fails altogether is tried once more', async () => {

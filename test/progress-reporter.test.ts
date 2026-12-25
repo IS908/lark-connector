@@ -277,6 +277,40 @@ test('a write that hangs is given up after a while, so later ones still go out',
   assert.deepEqual(ops, ['send', 'edit Working', 'edit Completed']);
 });
 
+test('a first message that arrives after the wait for it was given up is still kept current', async () => {
+  // A slow connection, not a failed send: the message is on screen, and it is the only one.
+  let arrive!: () => void;
+  const { writes, reporter, advance } = setup({ sendGate: new Promise<void>((resolve) => { arrive = resolve; }) });
+  reporter.start();
+  reporter.onEvent(tool('shell'));
+  await advance(30000);
+  await advance(10000); // the wait for the send is over
+  reporter.onEvent(tool('read'));
+  await advance(2000);
+  arrive();
+  await settle();
+  await advance(15000);
+  assert.deepEqual(writes.map((w) => w.op), ['send', 'edit']);
+  assert.match(writes[1]!.text, /read/);
+  await reporter.finish('done');
+  assert.match(writes.at(-1)!.text, /^Completed/);
+});
+
+test('a first message that arrives late, after the turn is over, is closed and nothing else', async () => {
+  let arrive!: () => void;
+  const { writes, reporter, advance } = setup({ sendGate: new Promise<void>((resolve) => { arrive = resolve; }) });
+  reporter.start();
+  reporter.onEvent(tool('shell'));
+  await advance(30000);
+  await advance(10000);
+  void reporter.finish('done');
+  await advance(2000);
+  arrive();
+  await settle();
+  await advance(60000);
+  assert.deepEqual(writes.map((w) => [w.op, w.text.split(' ')[0]]), [['send', 'Working'], ['edit', 'Completed']]);
+});
+
 test('at the highest setting a turn never asks for more than 20 rewrites', async () => {
   const { writes, reporter, advance } = setup({ maxUpdates: 20, firstDelayMs: 0, minIntervalMs: 0 });
   reporter.start();

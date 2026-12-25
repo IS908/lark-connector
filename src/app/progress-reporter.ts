@@ -270,6 +270,9 @@ export class ProgressReporter {
           this.dead = true;
           return;
         }
+        // A send that took longer than it is waited for was given up as failed. It was only slow:
+        // its message is on screen, and it is the one this turn has.
+        this.dead = false;
         // The send may have come back after the turn ended, and after its place in the queue was given
         // up: a message left at "Working" under the answer would mislead, so it is closed right here.
         if (this.finalView !== null) await this.close().catch(() => undefined);

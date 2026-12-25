@@ -1,6 +1,6 @@
 {
   "name": "@is908/lark-connector",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Feishu/Lark channel that runs several agent CLIs (Claude Code, Codex, Antigravity) behind one adapter layer",
   "license": "Apache-2.0",
   "type": "module",
