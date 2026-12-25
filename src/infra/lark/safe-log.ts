@@ -29,9 +29,11 @@ export function redactErrorForLog(err: unknown): unknown {
   const apiErrorInner = apiError?.error && typeof apiError.error === 'object' ? apiError.error : null;
   const config = response?.config ?? anyErr.config;
 
+  // Changed for lark-connector: an answer of the platform ({ code, msg }) is not an Error. It used to
+  // be logged as "[object Object]" under a name of undefined; it keeps its own words now.
   const out: Record<string, unknown> = {
-    name: anyErr.name,
-    message: anyErr.message ?? String(err),
+    ...(anyErr.name !== undefined ? { name: anyErr.name } : {}),
+    message: anyErr.message ?? (typeof anyErr.msg === 'string' ? anyErr.msg : String(err)),
   };
   if (anyErr.code) out.code = anyErr.code;
   if (response?.status) out.status = response.status;

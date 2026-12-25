@@ -19,6 +19,8 @@ export interface ProgressView {
   omitted: number;
   /** The turn is over: this is the last view. */
   ended: boolean;
+  /** How the turn ended, in the last view. */
+  end?: ProgressEnd;
 }
 
 /** A progress message that is on screen. */
@@ -29,6 +31,11 @@ export interface ProgressHandle {
    * few (a text message, edited at most 20 times) has its writes spread out instead.
    */
   unlimited: boolean;
+  /**
+   * The surface shows steps and no clock: it is written when there is a new step and at the end,
+   * not in between to move the time on.
+   */
+  stepsOnly?: boolean;
 }
 
 export interface ProgressReporterOptions {
@@ -227,6 +234,7 @@ export class ProgressReporter {
     if (this.handle === null) return null;
     if (this.handle.unlimited) {
       if (this.written >= MAX_UNLIMITED_WRITES) return null;
+      if (!this.dirty && this.handle.stepsOnly) return null;
       return this.lastWrittenAt + (this.dirty ? UNLIMITED_GAP_MS : HEARTBEAT_MS);
     }
     if (!this.dirty || this.written >= this.opts.maxUpdates) return null;
@@ -308,6 +316,7 @@ export class ProgressReporter {
       steps: this.steps.map((step) => ({ ...step })),
       omitted: this.omitted,
       ended: end !== undefined,
+      ...(end ? { end } : {}),
     };
   }
 }

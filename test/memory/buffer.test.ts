@@ -439,3 +439,88 @@ test('clear() drops one chat and its timer', withFakeTimers(async () => {
   await settle();
   assert.equal(calls, 0);
 }));
+
+test('an automatic flush that fails is tried again soon, at growing intervals, and never later than a full period', withFakeTimers(async () => {
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const MINUTE = 60_000;
+    const period = appConfig.inactivityHours * HOUR_MS;
+    const buffer = new ConversationBuffer();
+    const attempts: number[] = [];
+    let clock = 0;
+    let failing = true;
+    buffer.setFlushHandler(async () => {
+      attempts.push(clock);
+      if (failing) throw new Error('the summary ran out of time');
+      return { summary: 'ok' };
+    });
+    const pass = async (ms: number): Promise<void> => { clock += ms; mock.timers.tick(ms); await settle(); };
+    buffer.record('oc_backoff', message('one'));
+
+    await pass(period);
+    assert.equal(attempts.length, 1, 'the first attempt comes after the quiet period');
+    await pass(15 * MINUTE - 1);
+    assert.equal(attempts.length, 1);
+    await pass(1);
+    assert.equal(attempts.length, 2, 'the second a quarter of an hour later, not a whole period later');
+    await pass(30 * MINUTE);
+    assert.equal(attempts.length, 3, 'then twice as long');
+    await pass(60 * MINUTE);
+    assert.equal(attempts.length, 4);
+    // However often it fails, the wait is never longer than the quiet period itself.
+    for (let i = 0; i < 6; i++) await pass(period);
+    const gaps = attempts.slice(1).map((at, i) => at - attempts[i]!);
+    assert.ok(Math.max(...gaps) <= period, `longest wait ${Math.max(...gaps)}`);
+    assert.deepEqual(texts(buffer, 'oc_backoff'), ['one'], 'nothing is lost meanwhile');
+
+    // A success ends it: the next trouble starts with a short wait again.
+    failing = false;
+    await pass(period);
+    assert.deepEqual(buffer.getMessages('oc_backoff'), []);
+    failing = true;
+    buffer.record('oc_backoff', message('two'));
+    const before = attempts.length;
+    await pass(period);
+    assert.equal(attempts.length, before + 1);
+    await pass(15 * MINUTE);
+    assert.equal(attempts.length, before + 2);
+    buffer.stop();
+  } finally {
+    console.error = original;
+  }
+}));
+
+test('a flush that worked, whoever asked for it, ends the count of failures', withFakeTimers(async () => {
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const MINUTE = 60_000;
+    const period = appConfig.inactivityHours * HOUR_MS;
+    const buffer = new ConversationBuffer();
+    let attempts = 0;
+    let failing = true;
+    buffer.setFlushHandler(async () => {
+      attempts++;
+      if (failing) throw new Error('the summary ran out of time');
+      return { summary: 'ok' };
+    });
+    const pass = async (ms: number): Promise<void> => { mock.timers.tick(ms); await settle(); };
+    buffer.record('oc_reset', message('one'));
+    await pass(period);
+    await pass(15 * MINUTE);
+    await pass(30 * MINUTE);
+    assert.equal(attempts, 3, 'three failures in a row');
+    failing = false;
+    await buffer.flushNow('oc_reset', { reason: 'manual' });
+    failing = true;
+    buffer.record('oc_reset', message('two'));
+    await pass(period);
+    const before = attempts;
+    await pass(15 * MINUTE);
+    assert.equal(attempts, before + 1, 'the next trouble is retried after a quarter of an hour, not after an hour');
+    buffer.stop();
+  } finally {
+    console.error = original;
+  }
+}));

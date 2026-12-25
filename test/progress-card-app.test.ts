@@ -10,7 +10,8 @@ import { okRun, tick, type SpawnFn } from './helpers/runner-kit.js';
 interface ApiCall { method: string; args: any }
 
 async function makeApp(spawn: SpawnFn, over: Partial<typeof appConfig> = {}, card: { createFails?: boolean; cardMessageFails?: boolean } = {}) {
-  const config = { ...appConfig, defaultAgent: 'a', agentRulesFile: null, progressFirstDelayMs: 0, progressMinIntervalMs: 0, ...over };
+  // These tests are about the card; what is shown by default is another surface.
+  const config = { ...appConfig, defaultAgent: 'a', agentRulesFile: null, progressFirstDelayMs: 0, progressMinIntervalMs: 0, progressMode: 'card' as const, ...over };
   const app = await createApp({ config, adapters: [fakeAdapter('a')], spawn, log: () => {} });
   const calls: ApiCall[] = [];
   const client = app.channel.getClient() as any;
@@ -119,8 +120,8 @@ test('a quote-reply gets its progress card as a plain reply, not as a topic', as
   assert.notEqual(carrier.args.data.reply_in_thread, true);
 });
 
-test('LARK_PROGRESS_CARD=false keeps progress in a text message and never asks for a card', async () => {
-  const { app, calls } = await makeApp(working, { progressCard: false });
+test('LARK_PROGRESS_MODE=text keeps progress in a text message and never asks for a card', async () => {
+  const { app, calls } = await makeApp(working, { progressMode: 'text' });
   await app.channel.handleSdkMessageEvent(sdkMessage({ content: 'run the tests' }));
   await until(() => contents(calls, 'message.reply').some((c) => c.includes('the answer')), 'the answer');
   assert.equal(calls.some((c) => c.method.startsWith('card.')), false);

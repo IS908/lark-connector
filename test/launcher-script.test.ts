@@ -242,7 +242,9 @@ test('a lock that names another connector is not this one: it is neither reporte
 
 test('asking twice to stop does not cut a slow shutdown short', async () => {
   const s = installed();
-  assert.equal(s.run(['start'], { FAKE_SHUTDOWN_MS: '2500' }).code, 0);
+  // Long enough that the second request still finds it shutting down when the machine is busy:
+  // with 2.5 seconds this failed in three of four full runs on 2026-12-25.
+  assert.equal(s.run(['start'], { FAKE_SHUTDOWN_MS: '6000' }).code, 0);
   const pid = s.lockPid()!;
   const first = s.run(['stop'], { LARK_CONNECTOR_STOP_WAIT: '1' });
   assert.equal(first.code, 1, 'still shutting down');

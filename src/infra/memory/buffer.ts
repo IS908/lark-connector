@@ -50,6 +50,9 @@ export type ConversationFlushHandler = (request: ConversationFlushRequest) => Pr
  * Without a journal the buffer lives in memory only and is empty after a restart. With one, every
  * change is written through to disk, and `restore()` reads the turns back and re-arms their timers.
  */
+/** Added for lark-connector: how long after a failed automatic flush the first new attempt comes. */
+const FIRST_RETRY_MS = 15 * 60 * 1000;
+
 export class ConversationBuffer {
   private buffers = new Map<string, BufferedMessage[]>();
   private timers = new Map<string, NodeJS.Timeout>();
@@ -114,6 +117,7 @@ export class ConversationBuffer {
   clear(chatId: string): void {
     this.buffers.delete(chatId);
     this.clearTimer(chatId);
+    this.autoFailures.delete(chatId);
     this.journal?.replace(chatId, []);
   }
 
@@ -160,6 +164,8 @@ export class ConversationBuffer {
       });
       await options.commitBeforeRemove?.(result);
       this.removeMessages(chatId, messages);
+      // Added for lark-connector: a flush that worked, whoever asked for it, ends the count of failures.
+      this.autoFailures.delete(chatId);
       return {
         status: 'flushed',
         messageCount: messages.length,
@@ -187,6 +193,9 @@ export class ConversationBuffer {
     this.timers.set(chatId, timer);
   }
 
+  /** Added for lark-connector: automatic flushes of a chat that failed in a row. */
+  private autoFailures = new Map<string, number>();
+
   private clearTimer(chatId: string): void {
     const existing = this.timers.get(chatId);
     if (existing) {
@@ -200,6 +209,13 @@ export class ConversationBuffer {
       await this.flushNow(chatId, { reason: 'auto' });
     } catch (err) {
       logSafeError(`[buffer] Flush failed for chat ${chatId}:`, err);
+      // Changed for lark-connector: tried again soon, not a whole quiet period later. What made it
+      // fail (no network, a machine that went to sleep under it) is usually over in minutes. The
+      // wait doubles with every failure in a row and is never longer than the quiet period.
+      const failures = (this.autoFailures.get(chatId) ?? 0) + 1;
+      this.autoFailures.set(chatId, failures);
+      const period = appConfig.inactivityHours * 60 * 60 * 1000;
+      if ((this.buffers.get(chatId)?.length ?? 0) > 0) this.resetTimer(chatId, Math.min(FIRST_RETRY_MS * 2 ** Math.min(failures - 1, 16), period));
     }
   }
 

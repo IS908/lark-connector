@@ -526,3 +526,40 @@ test('the caller is told when a detail is a shell command, and identical steps i
   assert.deepEqual(views[0].steps, [{ name: 'run', count: 2, detail: 'git' }, { name: 'run', count: 1, detail: 'npm' }, { name: 'read', count: 2 }]);
   assert.match(views[0].status, /^Working · 5steps/);
 });
+
+test('a surface that only shows steps is written when there is a new step, not to move a clock', async () => {
+  const c = clock();
+  const edits: ProgressView[] = [];
+  const reporter = new ProgressReporter({
+    firstDelayMs: 0, maxUpdates: 15, minIntervalMs: 15000, now: c.now, setTimer: c.setTimer, clearTimer: c.clearTimer,
+    send: async () => ({ id: 'bubble', unlimited: true, stepsOnly: true }),
+    edit: async (_id, view) => { edits.push(view); },
+  });
+  reporter.start();
+  reporter.onEvent(tool('Read'));
+  await Promise.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  for (let i = 0; i < 60; i++) { c.advance(60_000); await new Promise((resolve) => setImmediate(resolve)); }
+  assert.equal(edits.length, 0, 'an hour without a new step is an hour without a write');
+  reporter.onEvent(tool('Edit'));
+  for (let i = 0; i < 4; i++) { c.advance(3000); await new Promise((resolve) => setImmediate(resolve)); }
+  assert.equal(edits.length, 1, 'and the next step is still written');
+});
+
+test('the last view says how the turn ended', async () => {
+  for (const end of ['done', 'stopped', 'failed'] as const) {
+    const c = clock();
+    const edits: ProgressView[] = [];
+    const reporter = new ProgressReporter({
+      firstDelayMs: 0, maxUpdates: 15, minIntervalMs: 15000, now: c.now, setTimer: c.setTimer, clearTimer: c.clearTimer,
+      send: async () => ({ id: 'x', unlimited: true }),
+      edit: async (_id, view) => { edits.push(view); },
+    });
+    reporter.start();
+    reporter.onEvent(tool('Read'));
+    await Promise.resolve();
+    await reporter.finish(end);
+    assert.equal(edits.at(-1)!.ended, true);
+    assert.equal(edits.at(-1)!.end, end);
+  }
+});

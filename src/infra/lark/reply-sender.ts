@@ -240,7 +240,7 @@ export async function sendFeishuReply(
       input: args.input,
       ...(args.replyTo ? { replyTo: args.replyTo } : {}),
       ...(args.replyInThread ? { replyInThread: true } : {}),
-      ...(threadAnchors ? { threadAnchors } : {}),
+      ...(threadAnchors ? { threadAnchors, threadId: thread_id } : {}),
       ...(uuid ? { uuid } : {}),
       ...(retry ? { retry } : {}),
     });

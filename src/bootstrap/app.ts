@@ -23,6 +23,7 @@ import { LarkChannel } from '../infra/lark/channel.js';
 import { debugLog } from '../infra/lark/debug-log.js';
 import { isDocCommentChat } from '../infra/lark/doc-comment.js';
 import { ProgressCards, type ProgressCardClient } from '../infra/lark/progress-card.js';
+import { ProgressCot, type ProgressCotClient } from '../infra/lark/progress-cot.js';
 import type { LarkMessage } from '../infra/lark/lark-message.js';
 import { sendFeishuReply, type ReplyRequest, type ReplySendResult } from '../infra/lark/reply-sender.js';
 import { sweepInbox } from '../infra/lark/resource-governance.js';
@@ -58,6 +59,8 @@ export interface App {
   handlers: ReturnType<typeof createInboundHandlers>;
   /** Removes turn directories left by crashed turns and trims the attachment inbox. */
   housekeeping(): Promise<void>;
+  /** For shutdown: closes the progress displays that would otherwise go on showing as running. Never throws. */
+  closeProgress(timeoutMs?: number): Promise<void>;
 }
 
 /**
@@ -166,7 +169,11 @@ export async function createApp(opts: AppOptions): Promise<App> {
       })
     : [];
 
-  const progressCards = config.progressCard
+  const progressMode = config.progressMode;
+  const progressCot = progressMode === 'cot'
+    ? new ProgressCot({ client: () => channel.getClient() as unknown as ProgressCotClient, log })
+    : null;
+  const progressCards = progressMode === 'card' || progressMode === 'cot'
     ? new ProgressCards({
         client: () => channel.getClient() as unknown as ProgressCardClient,
         sendReply,
@@ -183,6 +190,8 @@ export async function createApp(opts: AppOptions): Promise<App> {
     sendReply,
     editMessage: (messageId, text) => channel.getLarkTransport().editMessage({ messageId, text }),
     ...(progressCards ? { progressCard: { open: (target, view) => progressCards.open(target, view), update: (id, view) => progressCards.update(id, view) } } : {}),
+    ...(progressCot ? { progressCot: { open: (target, view) => progressCot.open(target, view), update: (id, view) => progressCot.update(id, view) } } : {}),
+    ...(progressMode === 'off' ? { progressOff: true } : {}),
     revokeAck: (messageId) => revokeAckReactionWithTransport(channel.getLarkTransport(), channel.getAckReactions(), messageId, 'no-reply'),
     acknowledge: (message) => channel.acknowledge(message),
     ...(memory ? { memory: memory.service } : {}),
@@ -216,5 +225,6 @@ export async function createApp(opts: AppOptions): Promise<App> {
     }
   };
 
-  return { channel, registry, runner, sessions, access: accessControlStore, memory, jobs, handlers, housekeeping };
+  const closeProgress = async (timeoutMs?: number): Promise<void> => { await progressCot?.shutdown(timeoutMs); };
+  return { channel, registry, runner, sessions, access: accessControlStore, memory, jobs, handlers, housekeeping, closeProgress };
 }

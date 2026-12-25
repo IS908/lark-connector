@@ -33,7 +33,8 @@
 | `LARK_PROGRESS_FIRST_DELAY_MS` | `30000` | 一轮运行多久后才发进度消息（毫秒）。 |
 | `LARK_PROGRESS_MAX_UPDATES` | `15` | 进度退回文本消息时，这条消息最多写几次（含第一次发送）。上限 20：飞书一条消息最多编辑 20 次，留一次给结束时的收尾。进度卡片不受这个次数限制。设 0 关闭进度（卡片和文本都不发）。 |
 | `LARK_PROGRESS_MIN_INTERVAL_MS` | `15000` | 进度退回文本消息时，头两次写入的间隔（毫秒）。之后每次间隔比上一次长三成。进度卡片固定为有新步骤时最快 3 秒刷新一次。 |
-| `LARK_PROGRESS_CARD` | `true` | 进度用卡片展示：一行状态，步骤收在可展开的面板里。需要应用有 cardkit:card:write 权限；建不了卡片时自动退回文本消息。设 false 一直用文本消息。 |
+| `LARK_PROGRESS_CARD` | `true` | 进度用卡片展示：一行状态，步骤收在可展开的面板里。需要应用有 cardkit:card:write 权限；建不了卡片时自动退回文本消息。已由 LARK_PROGRESS_MODE 取代：没有设置 LARK_PROGRESS_MODE 时，这里设 false 等于 LARK_PROGRESS_MODE=text。 |
+| `LARK_PROGRESS_MODE` | cot | 长任务的进度怎么展示。cot（默认）：飞书自带的「思考过程」气泡，每个步骤是气泡里的一项，结束后自动收起（这个接口飞书没有公开文档，不是每个租户和应用都能用；用不了时自动退回卡片，10 分钟后再试）；card：卡片，一行状态加可展开的步骤；text：一条不断改写的文本消息；off：不展示进度。 可选值：`cot`、`card`、`text`、`off`。 |
 | `LARK_PROGRESS_STEP_DETAIL` | `auto` | 进度卡片的步骤显示到什么程度。names：只显示工具名；commands：执行命令的步骤另外显示用了哪些程序（如 git status、npm test），参数全部不显示；detail：显示命令、路径、搜索词等摘要，显示前去掉识别得出的凭据（识别靠写法，不保证干净）。auto：单聊用 detail，群聊用 commands。 可选值：`auto`、`names`、`commands`、`detail`。 |
 | `LARK_CONNECTION_WATCH` | `true` | 电脑休眠醒来或换了网络之后，主动重建和飞书的长连接，不等旧连接自己超时。适合装在笔记本上的实例。设 false 关闭，连接仍会自行恢复，只是可能要等几分钟。 |
 | `LARK_ACK_EMOJI` | `MeMeMe` | 群里收到消息时加的确认表情，答复发出后撤掉。没有 @ 机器人的群消息（群在免 @ 名单里时）不在收到时加，等 agent 开始调用工具才加。留空关闭。 |
@@ -85,6 +86,7 @@
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `LARK_MEMORY_ENABLED` | `true` | 是否开启记忆（对话缓冲、摘要、用户画像、检索注入）。 |
+| `LARK_MEMORY_TIMEOUT_MS` | `300000` | 一次归档摘要或画像提炼最长运行多久（毫秒）。到时间就终止，稍后重试，待归档的对话不会丢。和聊天回合的 LARK_AGENT_TIMEOUT_MS 分开：摘要不需要那么久，卡住时也不该占着一个 agent 进程。 |
 | `LARK_MEMORY_AGENT` | (LARK_DEFAULT_AGENT) | 负责归档摘要和画像提炼的 agent，默认与全局默认 agent 相同。 |
 | `LARK_MIN_SEARCH_SCORE` | `0.3` | 摘要和技能检索结果的最低相关度分数（0 到 1）。 |
 | `LARK_MAX_SEARCH_RESULTS` | `2` | 每个范围每轮最多注入几条检索结果。 |
