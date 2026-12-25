@@ -114,8 +114,16 @@ test('an app that may not use the bubble gets the card instead', async () => {
   assert.equal(calls.filter((c) => c.method === 'card.create').length, 1);
 });
 
-test('the default is the card: the bubble interface is never called', async () => {
+test('with nothing configured progress is the bubble', async () => {
   const { app, calls } = await makeApp();
+  await app.channel.handleSdkMessageEvent(sdkMessage({ content: 'run the tests' }));
+  await answered(calls);
+  assert.equal(cotCalls(calls).filter((c) => c.method.startsWith('request POST') && c.method.endsWith('/message_cot')).length, 1);
+  assert.equal(calls.some((c) => c.method.startsWith('card.')), false);
+});
+
+test('LARK_PROGRESS_MODE=card shows the card and never calls the bubble interface', async () => {
+  const { app, calls } = await makeApp({ progressMode: 'card' });
   await app.channel.handleSdkMessageEvent(sdkMessage({ content: 'run the tests' }));
   await answered(calls);
   assert.equal(cotCalls(calls).length, 0);
@@ -140,18 +148,6 @@ test('LARK_PROGRESS_MODE=off shows no progress at all', async () => {
   assert.equal(cotCalls(calls).length, 0);
   assert.equal(replies(calls).some((c) => c.includes('Working')), false);
   assert.equal(calls.filter((c) => c.method === 'message.reply').length, 1, 'only the answer');
-});
-
-test('LARK_PROGRESS_CARD=false still means a text message while no mode is chosen, and a chosen mode wins', async () => {
-  const legacy = await makeApp({ progressCard: false });
-  await legacy.app.channel.handleSdkMessageEvent(sdkMessage({ content: 'run the tests' }));
-  await answered(legacy.calls);
-  assert.equal(legacy.calls.some((c) => c.method.startsWith('card.')), false);
-
-  const chosen = await makeApp({ progressCard: false, progressMode: 'cot' });
-  await chosen.app.channel.handleSdkMessageEvent(sdkMessage({ content: 'run the tests' }));
-  await answered(chosen.calls);
-  assert.equal(cotCalls(chosen.calls).filter((c) => c.method.startsWith('request POST')).length >= 1, true);
 });
 
 test('a turn that fails ends its bubble as an error, not as completed', async () => {

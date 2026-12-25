@@ -167,8 +167,7 @@ export async function createApp(opts: AppOptions): Promise<App> {
       })
     : [];
 
-  // LARK_PROGRESS_CARD=false is from before there was a mode: it still means a text message while no other mode is chosen.
-  const progressMode = config.progressMode === 'card' && !config.progressCard ? 'text' : config.progressMode;
+  const progressMode = config.progressMode;
   const progressCot = progressMode === 'cot'
     ? new ProgressCot({ client: () => channel.getClient() as unknown as ProgressCotClient, log })
     : null;
