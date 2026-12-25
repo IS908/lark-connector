@@ -33,6 +33,7 @@
 | `LARK_PROGRESS_FIRST_DELAY_MS` | `30000` | 一轮运行多久后才发进度消息（毫秒）。 |
 | `LARK_PROGRESS_MAX_UPDATES` | `15` | 进度退回文本消息时，这条消息最多写几次（含第一次发送）。上限 20：飞书一条消息最多编辑 20 次，留一次给结束时的收尾。进度卡片不受这个次数限制。设 0 关闭进度（卡片和文本都不发）。 |
 | `LARK_PROGRESS_MIN_INTERVAL_MS` | `15000` | 进度退回文本消息时，头两次写入的间隔（毫秒）。之后每次间隔比上一次长三成。进度卡片固定为有新步骤时最快 3 秒刷新一次。 |
+| `LARK_PROGRESS_MODE` | `card` | 长任务的进度怎么展示。card：卡片，一行状态加可展开的步骤；cot：飞书自带的「思考过程」气泡，每个步骤是气泡里的一项，结束后自动收起（这个接口飞书没有公开文档，不是每个租户和应用都能用；用不了时自动退回卡片，10 分钟后再试）；text：一条不断改写的文本消息；off：不展示进度。 可选值：`card`、`cot`、`text`、`off`。 |
 | `LARK_PROGRESS_CARD` | `true` | 进度用卡片展示：一行状态，步骤收在可展开的面板里。需要应用有 cardkit:card:write 权限；建不了卡片时自动退回文本消息。设 false 一直用文本消息。 |
 | `LARK_PROGRESS_STEP_DETAIL` | `auto` | 进度卡片的步骤显示到什么程度。names：只显示工具名；commands：执行命令的步骤另外显示用了哪些程序（如 git status、npm test），参数全部不显示；detail：显示命令、路径、搜索词等摘要，显示前去掉识别得出的凭据（识别靠写法，不保证干净）。auto：单聊用 detail，群聊用 commands。 可选值：`auto`、`names`、`commands`、`detail`。 |
 | `LARK_CONNECTION_WATCH` | `true` | 电脑休眠醒来或换了网络之后，主动重建和飞书的长连接，不等旧连接自己超时。适合装在笔记本上的实例。设 false 关闭，连接仍会自行恢复，只是可能要等几分钟。 |

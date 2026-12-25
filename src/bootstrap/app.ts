@@ -23,6 +23,7 @@ import { LarkChannel } from '../infra/lark/channel.js';
 import { debugLog } from '../infra/lark/debug-log.js';
 import { isDocCommentChat } from '../infra/lark/doc-comment.js';
 import { ProgressCards, type ProgressCardClient } from '../infra/lark/progress-card.js';
+import { ProgressCot, type ProgressCotClient } from '../infra/lark/progress-cot.js';
 import type { LarkMessage } from '../infra/lark/lark-message.js';
 import { sendFeishuReply, type ReplyRequest, type ReplySendResult } from '../infra/lark/reply-sender.js';
 import { sweepInbox } from '../infra/lark/resource-governance.js';
@@ -166,7 +167,12 @@ export async function createApp(opts: AppOptions): Promise<App> {
       })
     : [];
 
-  const progressCards = config.progressCard
+  // LARK_PROGRESS_CARD=false is from before there was a mode: it still means a text message while no other mode is chosen.
+  const progressMode = config.progressMode === 'card' && !config.progressCard ? 'text' : config.progressMode;
+  const progressCot = progressMode === 'cot'
+    ? new ProgressCot({ client: () => channel.getClient() as unknown as ProgressCotClient, log })
+    : null;
+  const progressCards = progressMode === 'card' || progressMode === 'cot'
     ? new ProgressCards({
         client: () => channel.getClient() as unknown as ProgressCardClient,
         sendReply,
@@ -183,6 +189,8 @@ export async function createApp(opts: AppOptions): Promise<App> {
     sendReply,
     editMessage: (messageId, text) => channel.getLarkTransport().editMessage({ messageId, text }),
     ...(progressCards ? { progressCard: { open: (target, view) => progressCards.open(target, view), update: (id, view) => progressCards.update(id, view) } } : {}),
+    ...(progressCot ? { progressCot: { open: (target, view) => progressCot.open(target, view), update: (id, view) => progressCot.update(id, view) } } : {}),
+    ...(progressMode === 'off' ? { progressOff: true } : {}),
     revokeAck: (messageId) => revokeAckReactionWithTransport(channel.getLarkTransport(), channel.getAckReactions(), messageId, 'no-reply'),
     acknowledge: (message) => channel.acknowledge(message),
     ...(memory ? { memory: memory.service } : {}),

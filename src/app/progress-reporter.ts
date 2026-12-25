@@ -19,6 +19,8 @@ export interface ProgressView {
   omitted: number;
   /** The turn is over: this is the last view. */
   ended: boolean;
+  /** How the turn ended, in the last view. */
+  end?: ProgressEnd;
 }
 
 /** A progress message that is on screen. */
@@ -308,6 +310,7 @@ export class ProgressReporter {
       steps: this.steps.map((step) => ({ ...step })),
       omitted: this.omitted,
       ended: end !== undefined,
+      ...(end ? { end } : {}),
     };
   }
 }

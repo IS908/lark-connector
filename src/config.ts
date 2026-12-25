@@ -50,6 +50,7 @@ export interface AppConfig {
   progressFirstDelayMs: number;
   progressMaxUpdates: number;
   progressMinIntervalMs: number;
+  progressMode: 'card' | 'cot' | 'text' | 'off';
   progressCard: boolean;
   connectionWatch: boolean;
   progressStepDetail: 'auto' | 'names' | 'commands' | 'detail';

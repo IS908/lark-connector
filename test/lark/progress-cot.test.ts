@@ -1,0 +1,272 @@
+// Progress as Feishu's own "thinking" bubble (the message_cot interface). The interface is not in the
+// public documentation: the requests here are the ones two open-source bridges make to it, and what
+// these tests pin is that the connector makes the same ones. Whether a tenant may call it is found
+// out at run time, and progress then goes back to the card.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { ProgressView } from '../../src/app/progress-reporter.js';
+import { ProgressCot } from '../../src/infra/lark/progress-cot.js';
+
+interface Call { method: string; url: string; params?: Record<string, unknown>; data?: any }
+interface Event { event_type: string; content: any; timestamp: number }
+
+function setup(opts: { fail?: (call: Call, n: number) => unknown; hang?: (call: Call) => boolean } = {}) {
+  const calls: Call[] = [];
+  const lines: string[] = [];
+  const clock = { now: 1_800_000_000_000 };
+  const client = {
+    request: async (req: Call) => {
+      calls.push(req);
+      if (opts.hang?.(req)) return new Promise(() => {});
+      const failure = opts.fail?.(req, calls.length);
+      if (failure) throw failure;
+      if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') return { code: 0, data: { cot_id: 'cot_1', message_id: 'om_cot_1' } };
+      return { code: 0 };
+    },
+  };
+  const cot = new ProgressCot({ client: () => client, log: (line) => lines.push(line), now: () => clock.now, apiTimeoutMs: 50 });
+  const events = (from = 0): Event[] => calls.slice(from).filter((c) => c.method === 'PUT')
+    .flatMap((c) => (c.data.events as Array<{ event_type: string; content: string; timestamp: number }>).map((e) => ({ ...e, content: JSON.parse(e.content) })));
+  return { cot, calls, lines, clock, events };
+}
+
+const view = (steps: ProgressView['steps'], over: Partial<ProgressView> = {}): ProgressView => ({
+  status: `Working · a:m · ${steps.reduce((n, s) => n + s.count, 0)}steps · ⏱️5s`, label: 'a:m', steps, omitted: 0, ended: false, ...over,
+});
+const refused = (code: number, status = 400) => Object.assign(new Error(`Request failed with status code ${status}`), { response: { status, data: { code, msg: 'no' } } });
+const types = (events: Event[]): string[] => events.map((e) => e.event_type);
+
+test('opening creates the bubble as a reply to the question and starts a run in it', async () => {
+  const { cot, calls, events } = setup();
+  const handle = await cot.open({ chat_id: 'oc_chat', reply_to: 'om_question' }, view([{ name: 'shell', count: 1, detail: 'npm test' }]));
+
+  assert.deepEqual(handle, { id: 'cot:cot_1', unlimited: true });
+  assert.deepEqual({ method: calls[0]!.method, url: calls[0]!.url, params: calls[0]!.params, data: calls[0]!.data }, {
+    method: 'POST', url: '/open-apis/im/v1/message_cot', params: { receive_id_type: 'chat_id' },
+    data: { receive_id: 'oc_chat', origin_message_id: 'om_question' },
+  });
+  const put = calls[1]!;
+  assert.equal(put.method, 'PUT');
+  assert.equal(put.url, '/open-apis/im/v1/message_cot');
+  assert.equal(put.data.cot_id, 'cot_1');
+  assert.equal(put.data.message_id, 'om_cot_1');
+  const sent = events();
+  assert.deepEqual(types(sent).slice(0, 2), ['RUN_STARTED', 'REASONING_START']);
+  assert.equal(typeof sent[0]!.content.threadId, 'string');
+  assert.equal(typeof sent[0]!.content.runId, 'string');
+});
+
+test('who is at work is the first thing in the bubble, and each step is a tool call under it', async () => {
+  const { cot, events } = setup();
+  await cot.open({ chat_id: 'oc_chat', reply_to: 'om_question' }, view([{ name: 'shell', count: 1, detail: 'npm test' }, { name: 'Read', count: 1 }]));
+
+  const sent = events();
+  const head = sent.filter((e) => e.event_type.startsWith('REASONING_MESSAGE'));
+  assert.deepEqual(types(head), ['REASONING_MESSAGE_START', 'REASONING_MESSAGE_CONTENT', 'REASONING_MESSAGE_END']);
+  assert.equal(head[0]!.content.role, 'reasoning');
+  assert.equal(head[1]!.content.delta, 'Working · a:m');
+  const starts = sent.filter((e) => e.event_type === 'TOOL_CALL_START');
+  assert.deepEqual(starts.map((e) => e.content.title), ['shell · npm test', 'Read']);
+  assert.deepEqual(starts.map((e) => e.content.toolCallName), ['shell', 'Read']);
+  assert.deepEqual(starts.map((e) => e.content.icon), ['bash', 'read']);
+  assert.ok(starts.every((e) => e.content.parentMessageId === head[0]!.content.messageId), 'the steps hang under the first line');
+  assert.equal(new Set(starts.map((e) => e.content.toolCallId)).size, 2);
+  // Every call that was started is also closed, so that the bubble does not wait for arguments.
+  assert.deepEqual(sent.filter((e) => e.event_type === 'TOOL_CALL_END').map((e) => e.content.toolCallId), starts.map((e) => e.content.toolCallId));
+});
+
+test('the step that is running stays open; it is settled when the next one starts', async () => {
+  const { cot, calls, events } = setup();
+  const handle = await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'shell', count: 1, detail: 'npm ci' }, { name: 'shell', count: 1, detail: 'npm test' }]));
+  const first = events();
+  const ids = first.filter((e) => e.event_type === 'TOOL_CALL_START').map((e) => e.content.toolCallId);
+  assert.deepEqual(first.filter((e) => e.event_type === 'TOOL_CALL_RESULT').map((e) => e.content.toolCallId), [ids[0]], 'only the earlier one is settled');
+  const result = first.find((e) => e.event_type === 'TOOL_CALL_RESULT')!;
+  assert.equal(result.content.role, 'tool');
+  assert.equal(typeof result.content.messageId, 'string');
+  assert.deepEqual(JSON.parse(result.content.content), { type: 'text', text: 'done' });
+
+  const before = calls.length;
+  await cot.update(handle!.id, view([{ name: 'shell', count: 1, detail: 'npm ci' }, { name: 'shell', count: 1, detail: 'npm test' }, { name: 'Edit', count: 1 }]));
+  const second = events(before);
+  assert.deepEqual(types(second), ['TOOL_CALL_RESULT', 'TOOL_CALL_START', 'TOOL_CALL_END']);
+  assert.equal(second[0]!.content.toolCallId, ids[1]);
+  assert.equal(second[1]!.content.title, 'Edit');
+  assert.equal(second[1]!.content.icon, 'write');
+});
+
+test('only what is new is sent: a view with nothing new makes no request', async () => {
+  const { cot, calls } = setup();
+  const steps = [{ name: 'shell', count: 1, detail: 'npm test' }];
+  const handle = await cot.open({ chat_id: 'oc_chat' }, view(steps));
+  const before = calls.length;
+  await cot.update(handle!.id, view(steps, { status: 'Working · a:m · 1step · ⏱️15s' }));
+  await cot.update(handle!.id, view(steps, { status: 'Working · a:m · 1step · ⏱️25s' }));
+  assert.equal(calls.length, before);
+});
+
+test('the same step several times in a row is as many tool calls, also when the count grows later', async () => {
+  const { cot, calls, events } = setup();
+  const handle = await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'Read', count: 2 }]));
+  assert.equal(events().filter((e) => e.event_type === 'TOOL_CALL_START').length, 2);
+  const before = calls.length;
+  await cot.update(handle!.id, view([{ name: 'Read', count: 4 }, { name: 'Grep', count: 1 }]));
+  assert.deepEqual(events(before).filter((e) => e.event_type === 'TOOL_CALL_START').map((e) => e.content.title), ['Read', 'Read', 'Grep']);
+});
+
+test('steps that are no longer listed are counted as sent', async () => {
+  const { cot, calls, events } = setup();
+  const handle = await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }, { name: 'b', count: 1 }]));
+  const before = calls.length;
+  // The oldest step dropped off the list; one new step came.
+  await cot.update(handle!.id, view([{ name: 'b', count: 1 }, { name: 'c', count: 1 }], { omitted: 1 }));
+  assert.deepEqual(events(before).filter((e) => e.event_type === 'TOOL_CALL_START').map((e) => e.content.title), ['c']);
+});
+
+test('what an event carries is a JSON string of at most 4096 characters; a long title is cut', async () => {
+  const { cot, calls } = setup();
+  await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'shell', count: 1, detail: 'x'.repeat(9000) }]));
+  const raw = calls.filter((c) => c.method === 'PUT').flatMap((c) => c.data.events as Array<{ event_type: string; content: string; timestamp: number }>);
+  assert.ok(raw.every((e) => typeof e.content === 'string' && e.content.length <= 4096));
+  assert.ok(raw.every((e) => Number.isInteger(e.timestamp) && e.timestamp > 1_000_000_000_000), 'timestamps are milliseconds');
+  const title = JSON.parse(raw.find((e) => e.event_type === 'TOOL_CALL_START')!.content).title as string;
+  assert.ok([...title].length <= 200, `title of ${[...title].length} characters`);
+});
+
+test('events keep their order: timestamps never go back, also within one millisecond', async () => {
+  const { cot, calls } = setup();
+  const handle = await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }]));
+  await cot.update(handle!.id, view([{ name: 'a', count: 1 }, { name: 'b', count: 1 }]));
+  const stamps = calls.filter((c) => c.method === 'PUT').flatMap((c) => (c.data.events as Array<{ timestamp: number }>).map((e) => e.timestamp));
+  assert.deepEqual(stamps, [...stamps].sort((x, y) => x - y));
+  assert.equal(new Set(stamps).size, stamps.length, 'no two events share a timestamp');
+});
+
+test('a burst of steps goes out in requests of at most 50 events', async () => {
+  const { cot, calls } = setup();
+  await cot.open({ chat_id: 'oc_chat' }, view(Array.from({ length: 40 }, (_, i) => ({ name: `tool${i}`, count: 1 }))));
+  const puts = calls.filter((c) => c.method === 'PUT');
+  assert.ok(puts.length >= 3);
+  assert.ok(puts.every((c) => c.data.events.length <= 50));
+});
+
+test('inside a topic the bubble is told to stay in the topic', async () => {
+  const { cot, calls } = setup();
+  await cot.open({ chat_id: 'oc_chat', reply_to: 'om_question', thread_id: 'omt_topic' }, view([{ name: 'a', count: 1 }]));
+  assert.deepEqual(calls[0]!.data, { receive_id: 'oc_chat', origin_message_id: 'om_question', reply_in_thread: true });
+});
+
+test('a turn that ends well closes the run: the last step is settled, the closing line is shown, the run is finished', async () => {
+  const { cot, calls, events } = setup();
+  const steps = [{ name: 'shell', count: 1, detail: 'npm test' }];
+  const handle = await cot.open({ chat_id: 'oc_chat' }, view(steps));
+  const before = calls.length;
+  await cot.update(handle!.id, view(steps, { status: 'Completed · 1step · ⏱️42s', ended: true, end: 'done' }));
+
+  const closing = events(before);
+  assert.equal(closing[0]!.event_type, 'TOOL_CALL_RESULT');
+  assert.equal(closing.find((e) => e.event_type === 'REASONING_MESSAGE_CONTENT')!.content.delta, 'Completed · 1step · ⏱️42s');
+  assert.deepEqual(types(closing).slice(-2), ['REASONING_END', 'RUN_FINISHED']);
+  assert.equal(closing.at(-1)!.content.status, 'done');
+  assert.equal(calls.some((c) => c.url.includes('/complete/')), false, 'a finished run needs no further call');
+});
+
+test('a turn that was stopped or failed ends the bubble as an error', async () => {
+  for (const [end, status] of [['stopped', 'Stopped · 1step · ⏱️9s'], ['failed', 'Failed · 1step · ⏱️9s']] as const) {
+    const { cot, calls, events } = setup();
+    const steps = [{ name: 'shell', count: 1 }];
+    const handle = await cot.open({ chat_id: 'oc_chat' }, view(steps));
+    const before = calls.length;
+    await cot.update(handle!.id, view(steps, { status, ended: true, end }));
+
+    assert.equal(events(before).some((e) => e.event_type === 'RUN_FINISHED'), false);
+    assert.equal(events(before).find((e) => e.event_type === 'REASONING_MESSAGE_CONTENT')!.content.delta, status);
+    const complete = calls.at(-1)!;
+    assert.deepEqual({ method: complete.method, url: complete.url, params: complete.params }, {
+      method: 'POST', url: '/open-apis/im/v1/message_cot/complete/cot_1', params: { message_id: 'om_cot_1', reason: 'error' },
+    });
+  }
+});
+
+test('nothing is written to a bubble after it was closed', async () => {
+  const { cot, calls } = setup();
+  const steps = [{ name: 'a', count: 1 }];
+  const handle = await cot.open({ chat_id: 'oc_chat' }, view(steps));
+  await cot.update(handle!.id, view(steps, { status: 'Completed · 1step · ⏱️1s', ended: true, end: 'done' }));
+  const before = calls.length;
+  await cot.update(handle!.id, view([...steps, { name: 'late', count: 1 }]));
+  assert.equal(calls.length, before);
+});
+
+test('an app that may not use the interface gets no bubble, is told why once, and is not asked again for ten minutes', async () => {
+  const { cot, calls, lines, clock } = setup({ fail: (call) => (call.method === 'POST' ? refused(99991672, 403) : null) });
+  assert.equal(await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null);
+  assert.equal(calls.length, 1);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0]!, /code 99991672/);
+  assert.match(lines[0]!, /10 minutes/);
+
+  assert.equal(await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null);
+  assert.equal(calls.length, 1, 'not asked again');
+  clock.now += 10 * 60_000 + 1;
+  await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }]));
+  assert.equal(calls.length, 2, 'asked again after the pause');
+});
+
+test('an answer with an error code and no HTTP error is a refusal too', async () => {
+  const calls: Call[] = [];
+  const cot = new ProgressCot({ client: () => ({ request: async (req: Call) => { calls.push(req); return { code: 230099, msg: 'not supported' }; } }), log: () => {} });
+  assert.equal(await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null);
+  assert.equal(await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null);
+  assert.equal(calls.length, 1);
+});
+
+test('a connection failure or a timeout gives no bubble this time and is tried again the next time', async () => {
+  const hung = setup({ hang: (call) => call.method === 'POST' });
+  assert.equal(await hung.cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null);
+  const broken = setup({ fail: (call, n) => (n === 1 ? Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }) : null) });
+  assert.equal(await broken.cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null);
+  assert.notEqual(await broken.cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null, 'no pause after a failure that says nothing about permission');
+});
+
+test('a bubble that was created and cannot be written to is closed, not left thinking', async () => {
+  const { cot, calls } = setup({ fail: (call) => (call.method === 'PUT' ? refused(230001) : null) });
+  assert.equal(await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }])), null);
+  const complete = calls.at(-1)!;
+  assert.equal(complete.url, '/open-apis/im/v1/message_cot/complete/cot_1');
+  assert.equal(complete.params!.reason, 'error');
+});
+
+test('a write that fails while the turn runs is reported, and the bubble can still be closed', async () => {
+  let failing = false;
+  const { cot, calls } = setup({ fail: (call) => (failing && call.method === 'PUT' ? Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }) : null) });
+  const handle = await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }]));
+  failing = true;
+  await assert.rejects(cot.update(handle!.id, view([{ name: 'a', count: 1 }, { name: 'b', count: 1 }])));
+  failing = false;
+  await cot.update(handle!.id, view([{ name: 'a', count: 1 }, { name: 'b', count: 1 }], { status: 'Completed · 2steps · ⏱️3s', ended: true, end: 'done' }));
+  const last = calls.at(-1)!.data.events as Array<{ event_type: string }>;
+  assert.equal(last.at(-1)!.event_type, 'RUN_FINISHED');
+});
+
+test('a closing that cannot be written as events is made by the closing call', async () => {
+  let failing = false;
+  const { cot, calls } = setup({ fail: (call) => (failing && call.method === 'PUT' ? refused(230001) : null) });
+  const steps = [{ name: 'a', count: 1 }];
+  const handle = await cot.open({ chat_id: 'oc_chat' }, view(steps));
+  failing = true;
+  await cot.update(handle!.id, view(steps, { status: 'Completed · 1step · ⏱️3s', ended: true, end: 'done' })).catch(() => {});
+  const complete = calls.at(-1)!;
+  assert.equal(complete.url, '/open-apis/im/v1/message_cot/complete/cot_1');
+  assert.equal(complete.params!.reason, 'done');
+});
+
+test('which picture a step gets goes by what kind of tool it is', async () => {
+  const { cot, events } = setup();
+  await cot.open({ chat_id: 'oc_chat' }, view([
+    { name: 'Bash', count: 1 }, { name: 'exec_command', count: 1 }, { name: 'apply_patch', count: 1 }, { name: 'Write', count: 1 },
+    { name: 'view_file', count: 1 }, { name: 'WebSearch', count: 1 }, { name: 'Glob', count: 1 }, { name: 'TodoWrite', count: 1 }, { name: 'mcp__x__y', count: 1 },
+  ]));
+  assert.deepEqual(events().filter((e) => e.event_type === 'TOOL_CALL_START').map((e) => e.content.icon),
+    ['bash', 'bash', 'write', 'write', 'read', 'search', 'search', 'task', 'default']);
+});

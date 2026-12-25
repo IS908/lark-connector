@@ -40,6 +40,16 @@ export interface InboundDeps {
     open(target: { chat_id: string; reply_to?: string; thread_id?: string }, view: ProgressView): Promise<ProgressHandle | null>;
     update(id: string, view: ProgressView): Promise<void>;
   };
+  /**
+   * Shows progress in the chat's own "thinking" bubble. Tried first; `open` resolves with null when
+   * no bubble is on screen, and progress is then a card or a text message.
+   */
+  progressCot?: {
+    open(target: { chat_id: string; reply_to?: string; thread_id?: string }, view: ProgressView): Promise<ProgressHandle | null>;
+    update(id: string, view: ProgressView): Promise<void>;
+  };
+  /** No progress is shown at all. */
+  progressOff?: boolean;
   /** Removes the "working on it" reaction from a message that will get no reply. */
   revokeAck: (messageId: string) => void;
   /**
@@ -323,12 +333,12 @@ export function createInboundHandlers(deps: InboundDeps): {
         : level === 'commands'
           ? (detail: string, kind: 'command' | undefined): string => (kind === 'command' ? commandBrief(detail) : '')
           : null;
-      /** The progress message is a card, not a text message. */
-      let onCard = false;
+      /** What the progress message is. */
+      let surface: 'cot' | 'card' | 'text' = 'text';
       const progress = new ProgressReporter({
         firstDelayMs: deps.config.progressFirstDelayMs,
         // A comment thread is no place for a status line: every update would be one more comment.
-        maxUpdates: isReaction || isDocComment(message) ? 0 : deps.config.progressMaxUpdates,
+        maxUpdates: deps.progressOff || isReaction || isDocComment(message) ? 0 : deps.config.progressMaxUpdates,
         minIntervalMs: deps.config.progressMinIntervalMs,
         ...(detailOf ? { detailOf } : {}),
         send: async (view) => {
@@ -336,11 +346,21 @@ export function createInboundHandlers(deps: InboundDeps): {
           // raw message is sent "in thread", which under a quote-reply in an ordinary chat would open a topic.
           // A reply to a message that is in a topic stays in that topic by itself.
           const { chat_id, reply_to } = routed(message, '');
+          // The bubble has to be told to stay in a topic. Only in a real one: a conversation that
+          // goes by a message id is a chain of quote-replies, where "in the topic" would open one.
+          const topic = message.threadId && !message.threadId.startsWith('om_') ? message.threadId : null;
+          const bubble = deps.progressCot
+            ? await deps.progressCot.open({ chat_id, ...(reply_to ? { reply_to } : {}), ...(topic ? { thread_id: topic } : {}) }, view).catch(() => null)
+            : null;
+          if (bubble) {
+            surface = 'cot';
+            return bubble;
+          }
           const card = deps.progressCard
             ? await deps.progressCard.open({ chat_id, ...(reply_to ? { reply_to } : {}) }, view).catch(() => null)
             : null;
           if (card) {
-            onCard = true;
+            surface = 'card';
             return card;
           }
           // Plain text on purpose: that is the form that can be rewritten in place afterwards.
@@ -350,7 +370,8 @@ export function createInboundHandlers(deps: InboundDeps): {
         },
         edit: async (id, view) => {
           try {
-            if (onCard) await deps.progressCard?.update(id, view);
+            if (surface === 'cot') await deps.progressCot?.update(id, view);
+            else if (surface === 'card') await deps.progressCard?.update(id, view);
             else await deps.editMessage?.(id, renderProgressText(view));
           } catch (err) {
             log(`[inbound] progress update failed: ${err instanceof Error ? err.message : String(err)}`);
