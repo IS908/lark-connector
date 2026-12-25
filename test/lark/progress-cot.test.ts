@@ -64,6 +64,12 @@ test('opening creates the bubble as a reply to the question and starts a run in 
   assert.equal(typeof sent[0]!.content.runId, 'string');
 });
 
+test('without a name for who is at work the first line says that work is under way', async () => {
+  const { cot, events } = setup();
+  await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }], { label: null }));
+  assert.equal(events().find((e) => e.event_type === 'REASONING_MESSAGE_CONTENT')!.content.delta, 'Working');
+});
+
 test('who is at work is the first thing in the bubble, and each step is a tool call under it', async () => {
   const { cot, events } = setup();
   await cot.open({ chat_id: 'oc_chat', reply_to: 'om_question' }, view([{ name: 'shell', count: 1, detail: 'npm test' }, { name: 'Read', count: 1 }]));
@@ -72,7 +78,8 @@ test('who is at work is the first thing in the bubble, and each step is a tool c
   const head = sent.filter((e) => e.event_type.startsWith('REASONING_MESSAGE'));
   assert.deepEqual(types(head), ['REASONING_MESSAGE_START', 'REASONING_MESSAGE_CONTENT', 'REASONING_MESSAGE_END']);
   assert.equal(head[0]!.content.role, 'reasoning');
-  assert.equal(head[1]!.content.delta, 'Working · a:m');
+  // Only who: the line stays when the turn is over, and the bubble says itself whether it is running.
+  assert.equal(head[1]!.content.delta, 'a:m');
   const starts = sent.filter((e) => e.event_type === 'TOOL_CALL_START');
   assert.deepEqual(starts.map((e) => e.content.title), ['shell · npm test', 'Read']);
   assert.deepEqual(starts.map((e) => e.content.toolCallName), ['shell', 'Read']);

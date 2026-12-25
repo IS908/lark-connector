@@ -195,7 +195,7 @@ lark-agent stop           # 停止；等不到它退出时可以加 --force
 `cot` 走的是飞书的 `message_cot` 接口。这个接口飞书没有公开文档，也不是每个租户和应用都能调；请求格式参照的是开源社区里已有的用法。connector 的处理：
 
 - 气泡建不出来（接口拒绝）时，这一轮改用卡片，10 分钟内不再尝试气泡，日志里有一行 `[progress] the thinking bubble could not be created (code …)`。
-- 气泡里第一行是 `Working · agent:模型`，之后每个工具步骤一项；正在运行的那一步保持「进行中」，下一步开始或这一轮结束时才标为完成。最后一行是 `Completed · 12steps · ⏱️150s` 这样的收尾（`Stopped`、`Failed` 时气泡以出错状态结束）。
+- 气泡里第一行是 `agent:模型`（谁在处理），之后每个工具步骤一项；正在运行的那一步保持「进行中」，下一步开始或这一轮结束时才标为完成。最后一行是 `Completed · 12steps · ⏱️150s` 这样的收尾（`Stopped`、`Failed` 时气泡以出错状态结束）。
 - 步骤显示到什么程度和卡片完全一样，由 `LARK_PROGRESS_STEP_DETAIL` 决定：群里仍然只有工具名和程序名。
 - 话题里的气泡留在话题里。答复照旧是单独的一条消息。
 - 一轮运行中途 connector 重启，气泡不会再更新。

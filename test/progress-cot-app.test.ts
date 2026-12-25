@@ -64,7 +64,7 @@ test('LARK_PROGRESS_MODE=cot shows the steps in a thinking bubble under the ques
   assert.equal(created.length, 1);
   assert.deepEqual(created[0]!.args.data, { receive_id: m.chatId, origin_message_id: m.messageId });
   const events = cotEvents(calls);
-  assert.equal(events.find((e) => e.event_type === 'REASONING_MESSAGE_CONTENT')!.content.delta, 'Working · a');
+  assert.equal(events.find((e) => e.event_type === 'REASONING_MESSAGE_CONTENT')!.content.delta, 'a');
   assert.deepEqual(events.filter((e) => e.event_type === 'TOOL_CALL_START').map((e) => e.content.title), ['shell · npm test']);
   assert.match(events.filter((e) => e.event_type === 'REASONING_MESSAGE_CONTENT').at(-1)!.content.delta, /^Completed · 1step · ⏱️\d+s$/);
   assert.equal(calls.some((c) => c.method.startsWith('card.')), false, 'no card next to the bubble');

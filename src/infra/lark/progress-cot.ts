@@ -191,7 +191,8 @@ export class ProgressCot {
       const head = [
         this.event('RUN_STARTED', { threadId: bubble.threadId, runId: bubble.runId }),
         this.event('REASONING_START', { messageId: bubble.headId }),
-        ...this.line(bubble.headId, view.label ? `Working · ${view.label}` : 'Working'),
+        // Who is at work, and no state: the line stays in the bubble after the turn, under a title that says "completed".
+        ...this.line(bubble.headId, view.label ?? 'Working'),
       ];
       const steps = this.plan(bubble, view);
       await this.write(bubble, [...head, ...steps.events]);
