@@ -13,7 +13,8 @@ function makeSdkChannelLogger(prefix: string) {
     info: (...args: any[]) => {
       // Added for lark-connector: the SDK explains at every connect, in eleven lines, where long
       // connections are switched on. Once is enough; a laptop reconnects dozens of times a day.
-      if (args.some((arg) => typeof arg === 'string' && arg.startsWith(SUBSCRIPTION_NOTICE))) {
+      // The SDK hands a line over as one list of its parts.
+      if ((args.flat(3) as unknown[]).some((arg) => typeof arg === 'string' && arg.startsWith(SUBSCRIPTION_NOTICE))) {
         if (noticeShown) return;
         noticeShown = true;
       }
@@ -39,9 +40,12 @@ const SUBSCRIPTION_NOTICE = 'receive events or callbacks through persistent conn
  * log printed over fifteen lines.
  */
 function describeRefusedRequest(args: unknown[]): string | null {
-  const parts = (args.flat(3) as unknown[]).map(redactErrorForLog).filter((part): part is Record<string, any> => !!part && typeof part === 'object');
+  const flat = args.flat(3) as unknown[];
+  const parts = flat.map(redactErrorForLog).filter((part): part is Record<string, any> => !!part && typeof part === 'object');
   const failure = parts.find((part) => typeof part.status === 'number');
   if (!failure) return null;
+  // What the SDK says the request was for ("[ws]", "pull connect config failed") stays in front.
+  const said = flat.filter((part): part is string => typeof part === 'string' && part.length > 0).map((part) => part.replace(/\s+/g, ' ').slice(0, 120));
   const answer = failure.feishu ?? parts.find((part) => part !== failure && typeof part.code === 'number');
   const code = answer?.code;
   const words = typeof answer?.msg === 'string' ? answer.msg : typeof answer?.message === 'string' && answer !== failure ? answer.message : '';
@@ -53,6 +57,7 @@ function describeRefusedRequest(args: unknown[]): string | null {
   }
   const logId = failure.feishu?.log_id;
   return [
+    ...(said.length > 0 ? [said.join(' ')] : []),
     `request failed: HTTP ${failure.status}`,
     ...(code !== undefined ? [`code ${code}`] : []),
     ...(words ? [String(words).replace(/\s+/g, ' ').slice(0, 200)] : []),

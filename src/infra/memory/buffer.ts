@@ -117,6 +117,7 @@ export class ConversationBuffer {
   clear(chatId: string): void {
     this.buffers.delete(chatId);
     this.clearTimer(chatId);
+    this.autoFailures.delete(chatId);
     this.journal?.replace(chatId, []);
   }
 
@@ -163,6 +164,8 @@ export class ConversationBuffer {
       });
       await options.commitBeforeRemove?.(result);
       this.removeMessages(chatId, messages);
+      // Added for lark-connector: a flush that worked, whoever asked for it, ends the count of failures.
+      this.autoFailures.delete(chatId);
       return {
         status: 'flushed',
         messageCount: messages.length,
@@ -204,7 +207,6 @@ export class ConversationBuffer {
   private async triggerFlush(chatId: string): Promise<void> {
     try {
       await this.flushNow(chatId, { reason: 'auto' });
-      this.autoFailures.delete(chatId);
     } catch (err) {
       logSafeError(`[buffer] Flush failed for chat ${chatId}:`, err);
       // Changed for lark-connector: tried again soon, not a whole quiet period later. What made it

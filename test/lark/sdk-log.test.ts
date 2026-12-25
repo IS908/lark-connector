@@ -22,12 +22,13 @@ const NOTICE = 'receive events or callbacks through persistent connection only a
 
 test('the notice about how events are subscribed is printed once, not at every reconnect', () => {
   const logger = buildSdkChannelOptions().logger as any;
+  // The SDK hands every line over as one list, the way its own logger wrapper does.
   const lines = capture(() => {
-    logger.info('[ws]', NOTICE);
-    logger.info('[ws]', 'ws client ready');
-    logger.info('[ws]', NOTICE);
-    logger.info('[ws]', 'reconnect');
-    logger.info('[ws]', NOTICE);
+    logger.info(['[ws]', NOTICE]);
+    logger.info(['[ws]', 'ws client ready']);
+    logger.info(['[ws]', NOTICE]);
+    logger.info(['[ws]', 'reconnect']);
+    logger.info(['[ws]', NOTICE]);
   });
   assert.equal(lines.filter((line) => line.includes('persistent connection')).length, 1);
   assert.equal(lines.length, 3);
@@ -60,4 +61,21 @@ test('a failure that is not a refused request is logged as before, with nothing 
 
 test('the answer of the platform keeps its own words when it is logged', () => {
   assert.deepEqual(redactErrorForLog({ code: 230011, msg: 'The message was withdrawn.' }), { message: 'The message was withdrawn.', code: 230011 });
+});
+
+test('the notice is recognised as the SDK really logs it, through its own logger wrapper', async () => {
+  const { LoggerProxy, LoggerLevel } = await import('@larksuiteoapi/node-sdk') as any;
+  const proxy = new LoggerProxy(LoggerLevel.info, buildSdkChannelOptions().logger);
+  const lines = capture(() => {
+    for (let i = 0; i < 3; i++) proxy.info('[ws]', `${NOTICE} again`);
+  });
+  assert.ok(lines.length <= 1, `${lines.length} notices printed`);
+});
+
+test('what the SDK says a refused request was for stays in front of the line', () => {
+  const logger = buildSdkChannelOptions().logger as any;
+  const failure = Object.assign(new Error('Request failed with status code 502'), { response: { status: 502, config: { method: 'get', url: 'https://open.feishu.cn/open-apis/x/y?token=abc' } } });
+  const lines = capture(() => logger.error(['[ws]', 'pull connect config failed', failure]));
+  assert.equal(lines.length, 1);
+  assert.match(lines[0]!, /\[ws\] pull connect config failed · request failed: HTTP 502 · GET \/open-apis\/x\/y$/);
 });

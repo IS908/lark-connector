@@ -5,16 +5,16 @@ import type { NormalizedMessage } from '@larksuite/channel';
 import { createApp } from '../src/bootstrap/app.js';
 import { appConfig } from '../src/config.js';
 import { fakeAdapter } from './helpers/fake-adapter.js';
-import { okRun, tick, type SpawnFn } from './helpers/runner-kit.js';
+import { failedRun, okRun, tick, type SpawnFn } from './helpers/runner-kit.js';
 
 interface ApiCall { method: string; args: any }
 
-async function makeApp(over: Partial<typeof appConfig> = {}, cot: { refused?: boolean } = {}) {
+async function makeApp(over: Partial<typeof appConfig> = {}, cot: { refused?: boolean; fails?: boolean } = {}) {
   const config = { ...appConfig, defaultAgent: 'a', agentRulesFile: null, progressFirstDelayMs: 0, progressMinIntervalMs: 0, ...over };
   const spawn: SpawnFn = async (opts) => {
     opts.onEvent?.({ kind: 'tool', phase: 'start', name: 'shell', detail: 'npm test' });
     await tick(20);
-    return okRun('sid', 'the answer');
+    return cot.fails ? failedRun('the agent broke') : okRun('sid', 'the answer');
   };
   const app = await createApp({ config, adapters: [fakeAdapter('a')], spawn, log: () => {} });
   const calls: ApiCall[] = [];
@@ -152,4 +152,21 @@ test('LARK_PROGRESS_CARD=false still means a text message while no mode is chose
   await chosen.app.channel.handleSdkMessageEvent(sdkMessage({ content: 'run the tests' }));
   await answered(chosen.calls);
   assert.equal(cotCalls(chosen.calls).filter((c) => c.method.startsWith('request POST')).length >= 1, true);
+});
+
+test('a turn that fails ends its bubble as an error, not as completed', async () => {
+  const { app, calls } = await makeApp({ progressMode: 'cot' }, { fails: true });
+  await app.channel.handleSdkMessageEvent(sdkMessage({ content: 'run the tests' }));
+  await until(() => cotCalls(calls).some((c) => c.method.includes('/complete/')), 'the bubble is closed');
+  const complete = cotCalls(calls).find((c) => c.method.includes('/complete/'))!;
+  assert.equal(complete.args.params.reason, 'error');
+  assert.equal(cotEvents(calls).some((e) => e.event_type === 'RUN_FINISHED'), false);
+  assert.match(cotEvents(calls).filter((e) => e.event_type === 'REASONING_MESSAGE_CONTENT').at(-1)!.content.delta, /^Failed · /);
+});
+
+test('LARK_PROGRESS_CARD=false does not switch off the card a bubble falls back to', async () => {
+  const { app, calls } = await makeApp({ progressCard: false, progressMode: 'cot' }, { refused: true });
+  await app.channel.handleSdkMessageEvent(sdkMessage({ content: 'run the tests' }));
+  await answered(calls);
+  assert.equal(calls.filter((c) => c.method === 'card.create').length, 1);
 });

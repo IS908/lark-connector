@@ -490,3 +490,37 @@ test('an automatic flush that fails is tried again soon, at growing intervals, a
     console.error = original;
   }
 }));
+
+test('a flush that worked, whoever asked for it, ends the count of failures', withFakeTimers(async () => {
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const MINUTE = 60_000;
+    const period = appConfig.inactivityHours * HOUR_MS;
+    const buffer = new ConversationBuffer();
+    let attempts = 0;
+    let failing = true;
+    buffer.setFlushHandler(async () => {
+      attempts++;
+      if (failing) throw new Error('the summary ran out of time');
+      return { summary: 'ok' };
+    });
+    const pass = async (ms: number): Promise<void> => { mock.timers.tick(ms); await settle(); };
+    buffer.record('oc_reset', message('one'));
+    await pass(period);
+    await pass(15 * MINUTE);
+    await pass(30 * MINUTE);
+    assert.equal(attempts, 3, 'three failures in a row');
+    failing = false;
+    await buffer.flushNow('oc_reset', { reason: 'manual' });
+    failing = true;
+    buffer.record('oc_reset', message('two'));
+    await pass(period);
+    const before = attempts;
+    await pass(15 * MINUTE);
+    assert.equal(attempts, before + 1, 'the next trouble is retried after a quarter of an hour, not after an hour');
+    buffer.stop();
+  } finally {
+    console.error = original;
+  }
+}));

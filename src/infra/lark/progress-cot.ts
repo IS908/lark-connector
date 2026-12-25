@@ -18,8 +18,19 @@ export interface ProgressCotClient {
 const COT_URL = '/open-apis/im/v1/message_cot';
 /** A request that takes longer is given up: progress must not hold a turn back. */
 const API_TIMEOUT_MS = 8_000;
-/** After the platform refused to create a bubble, it is not asked again for this long. */
+/** Creating the bubble gets less: when it does not come, the card that stands in still has to be put up in time. */
+const CREATE_TIMEOUT_MS = 4_000;
+/** After the platform refused to create bubbles, it is not asked again for this long. */
 const RETRY_AFTER_MS = 10 * 60_000;
+/**
+ * This many refused creations in a row are taken to mean that the app may not use the interface.
+ * One alone may be about its own message (a question that was withdrawn meanwhile).
+ */
+const REFUSALS_BEFORE_PAUSE = 2;
+/** Tool calls written at once. A turn that ran more since the last write shows the latest; the rest are counted, not listed. */
+const MAX_CALLS_PER_WRITE = 15;
+/** A closing that failed is tried once more after this long. */
+const CLOSE_RETRY_DELAY_MS = 1_000;
 /** One write takes at most this many events. */
 const MAX_EVENTS_PER_WRITE = 50;
 /** What an event carries is a JSON string of at most this many characters. */
@@ -41,9 +52,12 @@ interface Bubble {
   messageId: string;
   /** The line the steps hang under. */
   headId: string;
-  /** Tool calls sent so far, the ones no longer listed in a view included. */
+  /** What the run was started as; it is finished under the same two ids. */
+  threadId: string;
+  runId: string;
+  /** Tool calls Feishu has taken so far, the ones no longer listed in a view included. */
   sent: number;
-  /** The tool call that was started and not settled yet: the step that is running. */
+  /** The tool call Feishu has as started and not settled yet: the step that is running. */
   open: string | null;
   /** The closing was written, or is being written: nothing may follow it. */
   ended: boolean;
@@ -107,9 +121,13 @@ export class ProgressCot {
   private readonly log: (line: string) => void;
   private readonly now: () => number;
   private readonly apiTimeoutMs: number;
+  private readonly createTimeoutMs: number;
+  private readonly retryDelayMs: number;
   private readonly bubbles = new Map<string, Bubble>();
   /** Creating bubbles is not attempted before this time. */
   private pausedUntil = 0;
+  /** Creations the platform refused in a row. */
+  private refusals = 0;
   /** The timestamp of the last event: the client orders events by it, so no two may share one. */
   private lastStamp = 0;
 
@@ -118,11 +136,14 @@ export class ProgressCot {
     log?: (line: string) => void;
     now?: () => number;
     apiTimeoutMs?: number;
+    retryDelayMs?: number;
   }) {
     this.client = deps.client;
     this.log = deps.log ?? (() => {});
     this.now = deps.now ?? Date.now;
     this.apiTimeoutMs = deps.apiTimeoutMs ?? API_TIMEOUT_MS;
+    this.createTimeoutMs = Math.min(this.apiTimeoutMs, CREATE_TIMEOUT_MS);
+    this.retryDelayMs = deps.retryDelayMs ?? CLOSE_RETRY_DELAY_MS;
   }
 
   /**
@@ -132,21 +153,32 @@ export class ProgressCot {
   async open(target: { chat_id: string; reply_to?: string; thread_id?: string }, view: ProgressView): Promise<ProgressHandle | null> {
     if (this.now() < this.pausedUntil) return null;
     let bubble: Bubble;
+    // Kept apart from the wait for it: a bubble that is created after the wait was given up has to be closed.
+    const creating = this.request('POST', COT_URL, {
+      params: { receive_id_type: 'chat_id' },
+      data: {
+        receive_id: target.chat_id,
+        ...(target.reply_to ? { origin_message_id: target.reply_to } : {}),
+        ...(target.reply_to && target.thread_id ? { reply_in_thread: true } : {}),
+      },
+    }).then((response) => {
+      const data = (response as { data?: { cot_id?: unknown; message_id?: unknown } })?.data;
+      if (typeof data?.cot_id !== 'string' || !data.cot_id || typeof data.message_id !== 'string' || !data.message_id) throw new Error('no bubble id');
+      return { cotId: data.cot_id, messageId: data.message_id };
+    });
     try {
-      const response = await this.call('POST', COT_URL, {
-        params: { receive_id_type: 'chat_id' },
-        data: {
-          receive_id: target.chat_id,
-          ...(target.reply_to ? { origin_message_id: target.reply_to } : {}),
-          ...(target.reply_to && target.thread_id ? { reply_in_thread: true } : {}),
-        },
-      }) as { data?: { cot_id?: unknown; message_id?: unknown } };
-      const cotId = response?.data?.cot_id;
-      const messageId = response?.data?.message_id;
-      if (typeof cotId !== 'string' || !cotId || typeof messageId !== 'string' || !messageId) throw new Error('no bubble id');
-      bubble = { cotId, messageId, headId: `head-${cotId}`, sent: 0, open: null, ended: false };
+      const { cotId, messageId } = await this.within(creating, this.createTimeoutMs);
+      bubble = { cotId, messageId, headId: `head-${cotId}`, threadId: target.chat_id, runId: target.reply_to ?? cotId, sent: 0, open: null, ended: false };
+      this.refusals = 0;
     } catch (err) {
-      if (isRefusal(err)) {
+      if (err instanceof Error && err.message === 'timed out') {
+        void creating.then((late) => this.complete(late, 'error')).catch(() => {});
+      }
+      const refused = isRefusal(err);
+      const { status } = failureOf(err);
+      if (refused) this.refusals++;
+      if (refused && (status === 401 || status === 403 || this.refusals >= REFUSALS_BEFORE_PAUSE)) {
+        this.refusals = 0;
         this.pausedUntil = this.now() + RETRY_AFTER_MS;
         this.log(`[progress] the thinking bubble could not be created (${reason(err)}); for the next ${RETRY_AFTER_MS / 60_000} minutes progress is shown another way. The interface behind it (message_cot) is not open to every tenant and app.`);
       } else {
@@ -155,22 +187,26 @@ export class ProgressCot {
       return null;
     }
     try {
-      await this.write(bubble, [
-        this.event('RUN_STARTED', { threadId: target.chat_id, runId: target.reply_to ?? bubble.cotId }),
+      // In this order: events are stamped as they are made, and the client sorts by the stamp.
+      const head = [
+        this.event('RUN_STARTED', { threadId: bubble.threadId, runId: bubble.runId }),
         this.event('REASONING_START', { messageId: bubble.headId }),
         ...this.line(bubble.headId, view.label ? `Working · ${view.label}` : 'Working'),
-        ...this.newSteps(bubble, view),
-      ]);
+      ];
+      const steps = this.plan(bubble, view);
+      await this.write(bubble, [...head, ...steps.events]);
+      this.commit(bubble, steps);
     } catch (err) {
       // An empty bubble that goes on "thinking" above the card that replaces it would mislead.
       this.log(`[progress] the thinking bubble could not be written to (${reason(err)}); this turn's progress is shown another way`);
-      await this.complete(bubble, 'error').catch(() => {});
+      await this.closeForSure(bubble, 'error');
       return null;
     }
     const id = `${HANDLE_PREFIX}${bubble.cotId}`;
     this.bubbles.set(id, bubble);
-    while (this.bubbles.size > MAX_BUBBLES) this.bubbles.delete(this.bubbles.keys().next().value as string);
-    return { id, unlimited: true };
+    this.forgetOldest();
+    // Nothing in a bubble moves without a new step: it is not rewritten just to move a clock.
+    return { id, unlimited: true, stepsOnly: true };
   }
 
   /** Adds what the view has that the bubble does not, and closes the bubble with the last view. Throws when that could not be written. */
@@ -179,55 +215,88 @@ export class ProgressCot {
     if (!bubble) throw new Error('unknown thinking bubble');
     if (bubble.ended) return;
     if (!view.ended) {
-      const events = this.newSteps(bubble, view);
-      if (events.length > 0) await this.write(bubble, events);
+      const steps = this.plan(bubble, view);
+      if (steps.events.length === 0) return;
+      await this.write(bubble, steps.events);
+      this.commit(bubble, steps);
       return;
     }
     // Kept, as ended: a write that was held up and arrives after the closing is then left out.
     bubble.ended = true;
     const done = (view.end ?? 'done') === 'done';
     try {
+      // First the steps that are still missing, on their own: when that write fails, the closing
+      // below still settles what the bubble really holds.
+      let missed: unknown;
+      const steps = this.plan(bubble, view);
+      if (steps.events.length > 0) {
+        try {
+          await this.write(bubble, steps.events);
+          this.commit(bubble, steps);
+        } catch (err) {
+          missed = err;
+        }
+      }
       await this.write(bubble, [
-        ...this.newSteps(bubble, view),
-        ...this.settle(bubble),
+        ...this.settle(bubble.open),
         ...this.line(`end-${bubble.cotId}`, view.status),
         this.event('REASONING_END', { messageId: bubble.headId }),
         // A finished run closes the bubble by itself, as completed.
-        ...(done ? [this.event('RUN_FINISHED', { threadId: bubble.cotId, runId: bubble.cotId, status: 'done' })] : []),
+        ...(done ? [this.event('RUN_FINISHED', { threadId: bubble.threadId, runId: bubble.runId, status: 'done' })] : []),
       ]);
+      bubble.open = null;
+      if (missed) throw missed;
     } catch (err) {
       // The bubble must not go on "thinking" above a finished answer.
-      await this.complete(bubble, done ? 'done' : 'error');
+      await this.closeForSure(bubble, done ? 'done' : 'error');
       throw err;
     }
-    if (!done) await this.complete(bubble, 'error');
+    if (!done) await this.closeForSure(bubble, 'error');
   }
 
-  /** The events for the tool calls of a view that were not sent yet. The call that is running stays open. */
-  private newSteps(bubble: Bubble, view: ProgressView): CotEvent[] {
+  /**
+   * The events for the tool calls of a view that Feishu does not have yet, and what the bubble holds
+   * once they are written. Nothing is counted as written before it is: see `commit`. A call keeps
+   * its id however often its write is repeated. The call that is running stays open.
+   */
+  private plan(bubble: Bubble, view: ProgressView): { events: CotEvent[]; sent: number; open: string | null } {
     const total = view.omitted + view.steps.reduce((sum, step) => sum + step.count, 0);
-    const calls = latestCalls(view, total - bubble.sent);
-    if (calls.length === 0) return [];
+    const calls = latestCalls(view, Math.min(total - bubble.sent, MAX_CALLS_PER_WRITE));
+    if (calls.length === 0) return { events: [], sent: bubble.sent, open: bubble.open };
     const events: CotEvent[] = [];
-    for (const step of calls) {
-      events.push(...this.settle(bubble));
-      const toolCallId = `step-${bubble.cotId}-${++bubble.sent}`;
+    let open = bubble.open;
+    calls.forEach((step, i) => {
+      events.push(...this.settle(open));
+      // Numbered from the end: what is not listed any more, or was too much for one write, keeps its number unused.
+      const toolCallId = `step-${bubble.cotId}-${total - calls.length + i + 1}`;
       events.push(
         this.event('TOOL_CALL_START', { toolCallId, icon: iconOf(step.name), title: titleOf(step), toolCallName: step.name, parentMessageId: bubble.headId }),
         this.event('TOOL_CALL_END', { toolCallId }),
       );
-      bubble.open = toolCallId;
-    }
-    // What was not listed any more when it would have been sent is counted as sent: it cannot be told what it was.
-    bubble.sent = total;
-    return events;
+      open = toolCallId;
+    });
+    return { events, sent: total, open };
   }
 
-  /** Marks the running step as done. */
-  private settle(bubble: Bubble): CotEvent[] {
-    if (!bubble.open) return [];
-    const toolCallId = bubble.open;
-    bubble.open = null;
+  private commit(bubble: Bubble, written: { sent: number; open: string | null }): void {
+    bubble.sent = written.sent;
+    bubble.open = written.open;
+  }
+
+  /** A bubble that is still open is not forgotten for one that was closed. */
+  private forgetOldest(): void {
+    while (this.bubbles.size > MAX_BUBBLES) {
+      let victim: string | undefined;
+      for (const [id, bubble] of this.bubbles) {
+        if (bubble.ended) { victim = id; break; }
+      }
+      this.bubbles.delete(victim ?? (this.bubbles.keys().next().value as string));
+    }
+  }
+
+  /** Marks a step that was started as done. */
+  private settle(toolCallId: string | null): CotEvent[] {
+    if (!toolCallId) return [];
     return [this.event('TOOL_CALL_RESULT', { messageId: `result-${toolCallId}`, toolCallId, role: 'tool', content: JSON.stringify({ type: 'text', text: 'done' }) })];
   }
 
@@ -254,20 +323,40 @@ export class ProgressCot {
   }
 
   /** Closes a bubble whose run did not finish by its own events. */
-  private async complete(bubble: Bubble, how: 'done' | 'error'): Promise<void> {
+  private async complete(bubble: { cotId: string; messageId: string }, how: 'done' | 'error'): Promise<void> {
     await this.call('POST', `${COT_URL}/complete/${encodeURIComponent(bubble.cotId)}`, { params: { message_id: bubble.messageId, reason: how } });
   }
 
-  /** One request, given up after the time limit. An answer that carries an error code is a failure like a refused request. */
-  private async call(method: string, url: string, rest: { params?: Record<string, unknown>; data?: unknown }): Promise<unknown> {
-    let timer: NodeJS.Timeout | undefined;
-    const response = await Promise.race([
-      this.client().request({ method, url, ...rest }),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), this.apiTimeoutMs); }),
-    ]).finally(() => clearTimeout(timer)) as { code?: unknown } | undefined;
+  /** `complete`, tried a second time when the first fails. Never throws: there is nothing left to do then. */
+  private async closeForSure(bubble: { cotId: string; messageId: string }, how: 'done' | 'error'): Promise<void> {
+    try {
+      await this.complete(bubble, how);
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, this.retryDelayMs));
+      await this.complete(bubble, how).catch((err) => this.log(`[progress] a thinking bubble could not be closed (${reason(err)}); it may go on showing as running`));
+    }
+  }
+
+  /** One request. An answer that carries an error code is a failure like a refused request. */
+  private async request(method: string, url: string, rest: { params?: Record<string, unknown>; data?: unknown }): Promise<unknown> {
+    const response = await this.client().request({ method, url, ...rest }) as { code?: unknown } | undefined;
     if (response && typeof response.code === 'number' && response.code !== 0) {
       throw Object.assign(new Error('the interface answered with an error code'), { response: { data: { code: response.code } } });
     }
     return response;
+  }
+
+  /** What `pending` resolves with, unless it takes longer than `ms`. */
+  private async within<T>(pending: Promise<T>, ms: number): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    return await Promise.race([
+      pending,
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), ms); }),
+    ]).finally(() => clearTimeout(timer));
+  }
+
+  /** One request, given up after the time limit. */
+  private call(method: string, url: string, rest: { params?: Record<string, unknown>; data?: unknown }): Promise<unknown> {
+    return this.within(this.request(method, url, rest), this.apiTimeoutMs);
   }
 }

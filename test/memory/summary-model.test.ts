@@ -130,3 +130,11 @@ test('LARK_MEMORY_TIMEOUT_MS sets the time limit of a summary', async () => {
   await flush();
   assert.deepEqual(limits, [90_000]);
 });
+
+test('a summary never gets longer than a chat turn does', async () => {
+  const limits: number[] = [];
+  const spawn: SpawnFn = async (opts) => { limits.push((opts as { timeoutMs: number }).timeoutMs); return okRun('s', 'They agreed to ship on Friday.'); };
+  const { flush } = await setup(spawn, { env: { LARK_AGENT_TIMEOUT_MS: '60000' } });
+  await flush();
+  assert.deepEqual(limits, [60_000]);
+});

@@ -179,7 +179,9 @@ class DefaultLarkTransport implements LarkTransport {
     } catch (err) {
       const code = getFeishuApiCode(err);
       const why = code !== null ? `code ${code}` : httpStatus(err) !== undefined ? `HTTP ${httpStatus(err)}` : 'no answer';
-      if (isRefusal(err)) {
+      // Only a missing permission will still be missing a moment later; a rate limit or an error about this one thread will not.
+      const status = httpStatus(err);
+      if (code === 230027 || code === 99991672 || status === 401 || status === 403) {
         this.threadLookupPausedUntil = Date.now() + THREAD_LOOKUP_PAUSE_MS;
         console.error(`[lark-transport] the messages of a thread could not be looked up (${why}); not tried again for ${THREAD_LOOKUP_PAUSE_MS / 60_000} minutes. Reading a group's messages needs the permission im:message.group_msg besides im:message:readonly.`);
       } else {

@@ -356,3 +356,11 @@ test('outside a thread nothing is looked up', async () => {
   await quietly(() => sendFeishuReply(deps, { chat_id: 'oc_group', reply_to: 'om_withdrawn', thread_id: 'om_first_quoted', text: 'the answer' }));
   assert.equal(calls.some((call) => call.startsWith('list:')), false);
 });
+
+test('a lookup that fails for a reason that is not about permission is tried again for the next answer', async () => {
+  const busy = () => Object.assign(new Error('Request failed with status code 429'), { response: { status: 429, data: { code: 99991400, msg: 'request trigger frequency limit' } } });
+  const { deps, calls } = setup(['om_a', 'om_b'], {}, { refused: busy });
+  await quietly(() => sendFeishuReply(deps, { chat_id: 'oc_group', reply_to: 'om_a', thread_id: 'omt_topic', text: 'the answer', retry: { attempts: 1 } }));
+  await quietly(() => sendFeishuReply(deps, { chat_id: 'oc_group', reply_to: 'om_b', thread_id: 'omt_topic', text: 'another', retry: { attempts: 1 } }));
+  assert.equal(calls.filter((call) => call.startsWith('list:')).length, 2);
+});
