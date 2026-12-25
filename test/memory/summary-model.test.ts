@@ -113,3 +113,20 @@ test('the summary written to hand a group chat over to another agent stays on th
   assert.equal((await memory.flush('oc_1', { reason: 'agent_switch' })).status, 'flushed');
   assert.deepEqual(kit.adapters.a.requests.map((r) => r.model), ['big', 'small'], 'the reason alone does not decide it');
 });
+
+test('a summary gets a time limit of its own, well below what a chat turn gets', async () => {
+  const limits: number[] = [];
+  const spawn: SpawnFn = async (opts) => { limits.push((opts as { timeoutMs: number }).timeoutMs); return okRun('s', 'They agreed to ship on Friday.'); };
+  const { kit, flush } = await setup(spawn, { env: { LARK_AGENT_TIMEOUT_MS: '1200000' } });
+  await flush();
+  await kit.runner.runChatTurn({ chatId: 'oc_1', buildPrompt: () => 'hi', imagePaths: [], extraWritableDirs: [], extraReadableDirs: [], env: {} });
+  assert.deepEqual(limits, [300_000, 1_200_000]);
+});
+
+test('LARK_MEMORY_TIMEOUT_MS sets the time limit of a summary', async () => {
+  const limits: number[] = [];
+  const spawn: SpawnFn = async (opts) => { limits.push((opts as { timeoutMs: number }).timeoutMs); return okRun('s', 'They agreed to ship on Friday.'); };
+  const { flush } = await setup(spawn, { env: { LARK_MEMORY_TIMEOUT_MS: '90000' } });
+  await flush();
+  assert.deepEqual(limits, [90_000]);
+});

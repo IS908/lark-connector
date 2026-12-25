@@ -8,13 +8,57 @@ import { redactErrorForLog } from './safe-log.js';
 // connection, and "it stopped answering after I changed networks" cannot be traced without it.
 function makeSdkChannelLogger(prefix: string) {
   const at = () => new Date().toISOString();
+  let noticeShown = false;
   return {
-    info: (...args: any[]) => console.error(`[${prefix}] ${at()}`, ...args),
+    info: (...args: any[]) => {
+      // Added for lark-connector: the SDK explains at every connect, in eleven lines, where long
+      // connections are switched on. Once is enough; a laptop reconnects dozens of times a day.
+      if (args.some((arg) => typeof arg === 'string' && arg.startsWith(SUBSCRIPTION_NOTICE))) {
+        if (noticeShown) return;
+        noticeShown = true;
+      }
+      console.error(`[${prefix}] ${at()}`, ...args);
+    },
     warn: (...args: any[]) => console.error(`[${prefix}][warn] ${at()}`, ...args),
-    error: (...args: any[]) => console.error(`[${prefix}][error] ${at()}`, ...args.map(redactErrorForLog)),
+    error: (...args: any[]) => {
+      const refused = describeRefusedRequest(args);
+      if (refused) console.error(`[${prefix}][error] ${at()} ${refused}`);
+      else console.error(`[${prefix}][error] ${at()}`, ...args.map(redactErrorForLog));
+    },
     debug: (...args: any[]) => console.error(`[${prefix}][debug] ${at()}`, ...args),
     trace: (...args: any[]) => console.error(`[${prefix}][trace] ${at()}`, ...args),
   };
+}
+
+const SUBSCRIPTION_NOTICE = 'receive events or callbacks through persistent connection';
+
+/**
+ * Added for lark-connector: a request Feishu answered with a refusal, as one line: the HTTP status,
+ * the platform's code and words, what was asked (without its query) and the id to quote to support.
+ * Null for anything else. The SDK hands such a failure over as a list of nested objects, which the
+ * log printed over fifteen lines.
+ */
+function describeRefusedRequest(args: unknown[]): string | null {
+  const parts = (args.flat(3) as unknown[]).map(redactErrorForLog).filter((part): part is Record<string, any> => !!part && typeof part === 'object');
+  const failure = parts.find((part) => typeof part.status === 'number');
+  if (!failure) return null;
+  const answer = failure.feishu ?? parts.find((part) => part !== failure && typeof part.code === 'number');
+  const code = answer?.code;
+  const words = typeof answer?.msg === 'string' ? answer.msg : typeof answer?.message === 'string' && answer !== failure ? answer.message : '';
+  const request = failure.request as { method?: unknown; url?: unknown } | undefined;
+  let what = '';
+  if (typeof request?.url === 'string') {
+    const path = request.url.replace(/^[a-z]+:\/\/[^/]+/i, '').replace(/[?#].*$/, '');
+    what = `${typeof request.method === 'string' ? `${request.method.toUpperCase()} ` : ''}${path}`;
+  }
+  const logId = failure.feishu?.log_id;
+  return [
+    `request failed: HTTP ${failure.status}`,
+    ...(code !== undefined ? [`code ${code}`] : []),
+    ...(words ? [String(words).replace(/\s+/g, ' ').slice(0, 200)] : []),
+    ...(what ? [what] : []),
+    ...(typeof logId === 'string' && logId ? [`log_id ${logId}`] : []),
+  ].join(' · ');
 }
 
 // Added for lark-connector: what keeps a long connection from staying dead. All three are off in the

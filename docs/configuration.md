@@ -86,6 +86,7 @@
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `LARK_MEMORY_ENABLED` | `true` | 是否开启记忆（对话缓冲、摘要、用户画像、检索注入）。 |
+| `LARK_MEMORY_TIMEOUT_MS` | `300000` | 一次归档摘要或画像提炼最长运行多久（毫秒）。到时间就终止，稍后重试，待归档的对话不会丢。和聊天回合的 LARK_AGENT_TIMEOUT_MS 分开：摘要不需要那么久，卡住时也不该占着一个 agent 进程。 |
 | `LARK_MEMORY_AGENT` | (LARK_DEFAULT_AGENT) | 负责归档摘要和画像提炼的 agent，默认与全局默认 agent 相同。 |
 | `LARK_MIN_SEARCH_SCORE` | `0.3` | 摘要和技能检索结果的最低相关度分数（0 到 1）。 |
 | `LARK_MAX_SEARCH_RESULTS` | `2` | 每个范围每轮最多注入几条检索结果。 |

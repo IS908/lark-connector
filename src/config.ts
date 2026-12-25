@@ -86,6 +86,7 @@ export interface AppConfig {
 
   memoryEnabled: boolean;
   memoryAgent: string;
+  memoryTimeoutMs: number;
   minSearchScore: number;
   maxSearchResults: number;
   inactivityHours: number;

@@ -151,6 +151,9 @@ export const GLOBAL_CONFIG_ITEMS: readonly ConfigItem[] = [
 
   item({ env: 'LARK_MEMORY_ENABLED', field: 'memoryEnabled', kind: 'bool', group: 'Memory', default: true,
     zh: '是否开启记忆（对话缓冲、摘要、用户画像、检索注入）。', en: 'Enable memory: conversation buffer, summaries, user profiles and retrieval.' }),
+  item({ env: 'LARK_MEMORY_TIMEOUT_MS', field: 'memoryTimeoutMs', kind: 'int', min: 10_000, group: 'Memory', default: 300_000,
+    zh: '一次归档摘要或画像提炼最长运行多久（毫秒）。到时间就终止，稍后重试，待归档的对话不会丢。和聊天回合的 LARK_AGENT_TIMEOUT_MS 分开：摘要不需要那么久，卡住时也不该占着一个 agent 进程。',
+    en: 'How long one summary or profile distillation may run. It is stopped then and tried again later; nothing waiting to be archived is lost. Separate from LARK_AGENT_TIMEOUT_MS: a summary needs far less, and one that hangs should not hold an agent process.' }),
   item({ env: 'LARK_MEMORY_AGENT', field: 'memoryAgent', kind: 'string', group: 'Memory',
     default: (ctx: ConfigContext) => ctx.get('defaultAgent'), defaultDisplay: '(LARK_DEFAULT_AGENT)',
     zh: '负责归档摘要和画像提炼的 agent，默认与全局默认 agent 相同。', en: 'Agent that writes summaries and distills profiles. Defaults to the default agent.' }),

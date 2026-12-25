@@ -31,7 +31,7 @@ class SummaryRunError extends Error {
   constructor(message: string, readonly aborted: boolean) { super(message); }
 }
 
-type MemoryConfig = Pick<AppConfig, 'memoryEnabled' | 'memoryAgent' | 'agentCwd' | 'memoryDedupWindowMs' | 'privacyRulesPath' | 'memoriesDir'
+type MemoryConfig = Pick<AppConfig, 'memoryEnabled' | 'memoryAgent' | 'memoryTimeoutMs' | 'agentCwd' | 'memoryDedupWindowMs' | 'privacyRulesPath' | 'memoriesDir'
   | 'profileDistillationEnabled' | 'profileDistillationMinEpisodes' | 'profileDistillationMaxEpisodes' | 'profileDistillationCooldownMs'>;
 
 export interface DistillationResult {
@@ -402,6 +402,8 @@ export class MemoryService {
       model,
       sandbox: tiers.includes('read-only') ? 'read-only' : this.registry.effectiveSandbox(agentId),
       cwd: path.join(this.config.agentCwd, MEMORY_WORKDIR),
+      // A summary is a short job. Left to a chat turn's limit, one that hangs holds an agent process for that long.
+      timeoutMs: this.config.memoryTimeoutMs,
       ...limits,
     });
     const summaryModel = useSummaryModel ? this.registry.summaryModel(agentId) : null;
