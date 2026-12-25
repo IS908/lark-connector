@@ -406,3 +406,42 @@ test('a bubble that is still open is not forgotten for one that was closed', asy
   }
   await cot.update(live!.id, view([{ name: 'a', count: 1 }], { status: 'Completed · 1step · ⏱️1s', ended: true, end: 'done' }));
 });
+
+test('when the connector shuts down, bubbles that are still open are closed and closings under way are waited for', async () => {
+  const { cot, calls } = setup({ slow: (call) => (call.method === 'PUT' && String(JSON.stringify(call.data)).includes('RUN_FINISHED') ? 30 : 0) });
+  const open = await cot.open({ chat_id: 'oc_running' }, view([{ name: 'a', count: 1 }]));
+  const closing = await cot.open({ chat_id: 'oc_closing' }, view([{ name: 'a', count: 1 }]));
+  // One turn is just being closed by its own reporter; the other is still running.
+  const underWay = cot.update(closing!.id, view([{ name: 'a', count: 1 }], { status: 'Completed · 1step · ⏱️1s', ended: true, end: 'done' }));
+  await cot.shutdown(1000);
+  await underWay;
+
+  const completes = calls.filter((c) => c.url.includes('/complete/'));
+  assert.deepEqual(completes.map((c) => [c.url.split('/').pop(), c.params!.reason]), [['cot_1', 'error']], 'the bubble of the running turn is closed as interrupted; the other closed by itself');
+  assert.ok(calls.some((c) => c.method === 'PUT' && JSON.stringify(c.data).includes('RUN_FINISHED')), 'the closing under way went through');
+  // The bubble that was closed here takes nothing more.
+  const before = calls.length;
+  await cot.update(open!.id, view([{ name: 'a', count: 1 }, { name: 'b', count: 1 }]));
+  assert.equal(calls.length, before);
+});
+
+test('shutting down does not wait longer than it is given', async () => {
+  const { cot } = setup({ hang: (call) => call.url.includes('/complete/') });
+  await cot.open({ chat_id: 'oc_running' }, view([{ name: 'a', count: 1 }]));
+  const started = Date.now();
+  await cot.shutdown(60);
+  assert.ok(Date.now() - started < 1000, `took ${Date.now() - started}ms`);
+});
+
+test('a closing whose last write went through is not closed a second time because an earlier write failed', async () => {
+  let failNext = false;
+  const { cot, calls } = setup({ fail: (call) => {
+    if (failNext && call.method === 'PUT') { failNext = false; return Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); }
+    return null;
+  } });
+  const handle = await cot.open({ chat_id: 'oc_chat' }, view([{ name: 'a', count: 1 }]));
+  failNext = true;
+  // The write of the missing step fails, the closing write after it succeeds.
+  await cot.update(handle!.id, view([{ name: 'a', count: 1 }, { name: 'b', count: 1 }], { status: 'Completed · 2steps · ⏱️3s', ended: true, end: 'done' })).catch(() => {});
+  assert.equal(calls.some((c) => c.url.includes('/complete/')), false, 'the run was finished by its own events');
+});

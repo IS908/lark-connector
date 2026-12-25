@@ -31,6 +31,8 @@ const REFUSALS_BEFORE_PAUSE = 2;
 const MAX_CALLS_PER_WRITE = 15;
 /** A closing that failed is tried once more after this long. */
 const CLOSE_RETRY_DELAY_MS = 1_000;
+/** How long a shutdown waits for open bubbles to be closed. */
+const SHUTDOWN_WAIT_MS = 3_000;
 /** One write takes at most this many events. */
 const MAX_EVENTS_PER_WRITE = 50;
 /** What an event carries is a JSON string of at most this many characters. */
@@ -128,6 +130,8 @@ export class ProgressCot {
   private pausedUntil = 0;
   /** Creations the platform refused in a row. */
   private refusals = 0;
+  /** Closings that are under way. */
+  private readonly closing = new Set<Promise<void>>();
   /** The timestamp of the last event: the client orders events by it, so no two may share one. */
   private lastStamp = 0;
 
@@ -224,22 +228,33 @@ export class ProgressCot {
     }
     // Kept, as ended: a write that was held up and arrives after the closing is then left out.
     bubble.ended = true;
+    const closing = this.close(bubble, view);
+    // Known while it runs, so that a shutdown can wait for it.
+    this.closing.add(closing);
+    try {
+      await closing;
+    } finally {
+      this.closing.delete(closing);
+    }
+  }
+
+  private async close(bubble: Bubble, view: ProgressView): Promise<void> {
     // A turn the user stopped did not fail: its bubble is finished like any other, and its last line
     // says that it was stopped. Only a turn that failed closes as an error.
     const done = view.end !== 'failed';
-    try {
-      // First the steps that are still missing, on their own: when that write fails, the closing
-      // below still settles what the bubble really holds.
-      let missed: unknown;
-      const steps = this.plan(bubble, view);
-      if (steps.events.length > 0) {
-        try {
-          await this.write(bubble, steps.events);
-          this.commit(bubble, steps);
-        } catch (err) {
-          missed = err;
-        }
+    // First the steps that are still missing, on their own: when that write fails, the closing
+    // below still settles what the bubble really holds.
+    let missed: unknown;
+    const steps = this.plan(bubble, view);
+    if (steps.events.length > 0) {
+      try {
+        await this.write(bubble, steps.events);
+        this.commit(bubble, steps);
+      } catch (err) {
+        missed = err;
       }
+    }
+    try {
       await this.write(bubble, [
         ...this.settle(bubble.open),
         ...this.line(`end-${bubble.cotId}`, view.status),
@@ -248,13 +263,30 @@ export class ProgressCot {
         ...(done ? [this.event('RUN_FINISHED', { threadId: bubble.threadId, runId: bubble.runId, status: 'done' })] : []),
       ]);
       bubble.open = null;
-      if (missed) throw missed;
     } catch (err) {
       // The bubble must not go on "thinking" above a finished answer.
       await this.closeForSure(bubble, done ? 'done' : 'error');
       throw err;
     }
     if (!done) await this.closeForSure(bubble, 'error');
+    // Reported, but the bubble is closed: its own events finished the run.
+    if (missed) throw missed;
+  }
+
+  /**
+   * For when the connector stops: waits for the closings that are under way and closes every bubble
+   * that is still open, as interrupted. A bubble nobody closes goes on showing as running, with a
+   * stop button that stops nothing. Never throws, and takes no longer than `timeoutMs`.
+   */
+  async shutdown(timeoutMs = SHUTDOWN_WAIT_MS): Promise<void> {
+    const work: Array<Promise<unknown>> = [...this.closing];
+    for (const bubble of this.bubbles.values()) {
+      if (bubble.ended) continue;
+      bubble.ended = true;
+      work.push(this.closeForSure(bubble, 'error'));
+    }
+    if (work.length === 0) return;
+    await this.within(Promise.allSettled(work), timeoutMs).catch(() => {});
   }
 
   /**

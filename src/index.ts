@@ -78,6 +78,8 @@ async function main(): Promise<void> {
       // Give the agent processes their grace period to end; whatever is left is killed on exit below.
       await app.runner.waitIdle(SHUTDOWN_WAIT_MS);
     }
+    // A thinking bubble nobody closes goes on showing as running: the ones still open are closed, within a few seconds.
+    await app.closeProgress();
     // A report that is on its way out gets a moment to arrive; one that does not make it is sent again on the next start.
     if (app.jobs) await Promise.race([app.jobs.runner.idle(), new Promise((resolve) => setTimeout(resolve, JOB_DELIVERY_WAIT_MS))]);
     try {

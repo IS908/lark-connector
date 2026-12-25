@@ -59,6 +59,8 @@ export interface App {
   handlers: ReturnType<typeof createInboundHandlers>;
   /** Removes turn directories left by crashed turns and trims the attachment inbox. */
   housekeeping(): Promise<void>;
+  /** For shutdown: closes the progress displays that would otherwise go on showing as running. Never throws. */
+  closeProgress(timeoutMs?: number): Promise<void>;
 }
 
 /**
@@ -223,5 +225,6 @@ export async function createApp(opts: AppOptions): Promise<App> {
     }
   };
 
-  return { channel, registry, runner, sessions, access: accessControlStore, memory, jobs, handlers, housekeeping };
+  const closeProgress = async (timeoutMs?: number): Promise<void> => { await progressCot?.shutdown(timeoutMs); };
+  return { channel, registry, runner, sessions, access: accessControlStore, memory, jobs, handlers, housekeeping, closeProgress };
 }

@@ -75,7 +75,7 @@ export const GLOBAL_CONFIG_ITEMS: readonly ConfigItem[] = [
     zh: '进度退回文本消息时，头两次写入的间隔（毫秒）。之后每次间隔比上一次长三成。进度卡片固定为有新步骤时最快 3 秒刷新一次。', en: 'Text fallback only: gap between the first two progress writes; each later gap is 30% longer.' }),
   item({ env: 'LARK_PROGRESS_CARD', field: 'progressCard', kind: 'bool', group: 'Messaging', default: true,
     zh: '进度用卡片展示：一行状态，步骤收在可展开的面板里。需要应用有 cardkit:card:write 权限；建不了卡片时自动退回文本消息。已由 LARK_PROGRESS_MODE 取代：没有设置 LARK_PROGRESS_MODE 时，这里设 false 等于 LARK_PROGRESS_MODE=text。',
-    en: 'Show progress as a card with a collapsible step list. Needs the cardkit:card:write permission; falls back to a text message when a card cannot be created.' }),
+    en: 'Show progress as a card with a collapsible step list. Needs the cardkit:card:write permission; falls back to a text message when a card cannot be created. Superseded by LARK_PROGRESS_MODE: false means LARK_PROGRESS_MODE=text while that is not set.' }),
   item({ env: 'LARK_PROGRESS_MODE', field: 'progressMode', kind: 'choice', choices: ['cot', 'card', 'text', 'off'], group: 'Messaging',
     // The older switch still counts while no mode is chosen: it has to stand before this item.
     default: (ctx: ConfigContext) => (ctx.get('progressCard') === false ? 'text' : 'cot'), defaultDisplay: 'cot',

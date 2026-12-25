@@ -166,3 +166,17 @@ test('LARK_PROGRESS_CARD=false does not switch off the card a bubble falls back 
   await answered(calls);
   assert.equal(calls.filter((c) => c.method === 'card.create').length, 1);
 });
+
+test('the app closes the bubbles that are still open when it is told to wind down', async () => {
+  const { app, calls } = await makeApp({ progressMode: 'cot' });
+  // A turn that is still running when the connector stops.
+  void app.channel.handleSdkMessageEvent(sdkMessage({ content: 'run the tests' }));
+  await until(() => cotCalls(calls).some((c) => c.method.startsWith('request PUT')), 'the bubble is up');
+  await app.closeProgress(500);
+  assert.ok(cotCalls(calls).some((c) => c.method.includes('/complete/') || JSON.stringify(c.args.data ?? {}).includes('RUN_FINISHED')), 'the bubble was closed');
+});
+
+test('winding down is nothing to do when progress is not a bubble', async () => {
+  const { app } = await makeApp({ progressMode: 'card' });
+  await app.closeProgress(100);
+});

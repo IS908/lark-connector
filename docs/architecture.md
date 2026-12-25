@@ -53,7 +53,7 @@ lark-connector 是一个独立常驻进程：收飞书消息，按会话选一�
 答复按 `chat_id` 的前缀改走评论接口，拆成每条不超过 1000 字的纯文本回复（`src/infra/lark/doc-comment.ts`）。
 
 运行期间的进度由通道主体自己生成，不依赖 agent：`ProgressReporter`（`src/app/progress-reporter.ts`）从统一事件流里的工具调用事件攒出一个视图（状态行 + 步骤列表），
-交给一个「可以原地改写的地方」。默认是飞书的卡片实体（`src/infra/lark/progress-card.ts`，可以无限次更新），建不了卡片时是一条文本消息（最多编辑 20 次，所以写得越来越稀）。
+交给一个「可以原地改写的地方」，由 `LARK_PROGRESS_MODE` 决定。默认是飞书自带的「思考过程」气泡（`src/infra/lark/progress-cot.ts`：只在有新步骤时追加事件，不重写），气泡建不出来时是卡片实体（`src/infra/lark/progress-card.ts`，可以无限次更新），建不了卡片时是一条文本消息（最多编辑 20 次，所以写得越来越稀）。
 每一步显示的内容来自适配层给的 `detail`（工具输入里的一个字段），显示前在 `src/app/step-detail.ts` 去掉识别得出的凭据。
 
 ## 谁拥有什么状态
