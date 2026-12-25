@@ -224,7 +224,9 @@ export class ProgressCot {
     }
     // Kept, as ended: a write that was held up and arrives after the closing is then left out.
     bubble.ended = true;
-    const done = (view.end ?? 'done') === 'done';
+    // A turn the user stopped did not fail: its bubble is finished like any other, and its last line
+    // says that it was stopped. Only a turn that failed closes as an error.
+    const done = view.end !== 'failed';
     try {
       // First the steps that are still missing, on their own: when that write fails, the closing
       // below still settles what the bubble really holds.

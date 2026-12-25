@@ -187,21 +187,34 @@ test('a turn that ends well closes the run: the last step is settled, the closin
   assert.equal(calls.some((c) => c.url.includes('/complete/')), false, 'a finished run needs no further call');
 });
 
-test('a turn that was stopped or failed ends the bubble as an error', async () => {
-  for (const [end, status] of [['stopped', 'Stopped · 1step · ⏱️9s'], ['failed', 'Failed · 1step · ⏱️9s']] as const) {
-    const { cot, calls, events } = setup();
-    const steps = [{ name: 'shell', count: 1 }];
-    const handle = await cot.open({ chat_id: 'oc_chat' }, view(steps));
-    const before = calls.length;
-    await cot.update(handle!.id, view(steps, { status, ended: true, end }));
+test('a turn the user stopped closes its bubble as finished, with a last line that says it was stopped', async () => {
+  // Nothing went wrong: the user asked for it. "Task failed" over it would say otherwise.
+  const { cot, calls, events } = setup();
+  const steps = [{ name: 'shell', count: 1 }];
+  const handle = await cot.open({ chat_id: 'oc_chat' }, view(steps));
+  const before = calls.length;
+  await cot.update(handle!.id, view(steps, { status: 'Stopped · 1step · ⏱️9s', ended: true, end: 'stopped' }));
 
-    assert.equal(events(before).some((e) => e.event_type === 'RUN_FINISHED'), false);
-    assert.equal(events(before).find((e) => e.event_type === 'REASONING_MESSAGE_CONTENT')!.content.delta, status);
-    const complete = calls.at(-1)!;
-    assert.deepEqual({ method: complete.method, url: complete.url, params: complete.params }, {
-      method: 'POST', url: '/open-apis/im/v1/message_cot/complete/cot_1', params: { message_id: 'om_cot_1', reason: 'error' },
-    });
-  }
+  const closing = events(before);
+  assert.equal(closing.find((e) => e.event_type === 'REASONING_MESSAGE_CONTENT')!.content.delta, 'Stopped · 1step · ⏱️9s');
+  assert.deepEqual(types(closing).slice(-2), ['REASONING_END', 'RUN_FINISHED']);
+  assert.equal(closing.at(-1)!.content.status, 'done');
+  assert.equal(calls.some((c) => c.url.includes('/complete/')), false);
+});
+
+test('a turn that failed ends the bubble as an error', async () => {
+  const { cot, calls, events } = setup();
+  const steps = [{ name: 'shell', count: 1 }];
+  const handle = await cot.open({ chat_id: 'oc_chat' }, view(steps));
+  const before = calls.length;
+  await cot.update(handle!.id, view(steps, { status: 'Failed · 1step · ⏱️9s', ended: true, end: 'failed' }));
+
+  assert.equal(events(before).some((e) => e.event_type === 'RUN_FINISHED'), false);
+  assert.equal(events(before).find((e) => e.event_type === 'REASONING_MESSAGE_CONTENT')!.content.delta, 'Failed · 1step · ⏱️9s');
+  const complete = calls.at(-1)!;
+  assert.deepEqual({ method: complete.method, url: complete.url, params: complete.params }, {
+    method: 'POST', url: '/open-apis/im/v1/message_cot/complete/cot_1', params: { message_id: 'om_cot_1', reason: 'error' },
+  });
 });
 
 test('nothing is written to a bubble after it was closed', async () => {
