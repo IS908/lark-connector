@@ -50,6 +50,11 @@ export interface LarkTransportSendRequest {
    * takes a reply, so that it stays in the thread.
    */
   threadAnchors?: string[];
+  /**
+   * Added for lark-connector: the thread `replyTo` is in. With it, when neither `replyTo` nor any of
+   * `threadAnchors` takes the message, Feishu is asked which messages of the thread are still there.
+   */
+  threadId?: string;
   uuid?: string;
   receiveIdType?: 'chat_id' | 'open_id' | 'user_id';
   forceRaw?: boolean;

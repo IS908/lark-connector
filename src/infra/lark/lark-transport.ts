@@ -37,6 +37,12 @@ import type {
 export { isPlaceholderCardText } from './message-content.js';
 export type * from './lark-transport-contracts.js';
 
+/** Added for lark-connector: looking up what is still in a thread. */
+const THREAD_LOOKUP_PAGE = 20;
+const THREAD_LOOKUP_TRIES = 3;
+const THREAD_LOOKUP_TIMEOUT_MS = 8_000;
+const THREAD_LOOKUP_PAUSE_MS = 10 * 60_000;
+
 /** Added for lark-connector: how many reply targets that are gone are remembered, with what became of the reply. */
 const GONE_TARGETS = 200;
 
@@ -76,6 +82,8 @@ class DefaultLarkTransport implements LarkTransport {
    * reply instead, or, when none did, which messages were asked.
    */
   private readonly goneTargets = new Map<string, { anchor?: string; asked: string }>();
+  /** Added for lark-connector: the app may not read the messages of a thread; it is not asked again before this time. */
+  private threadLookupPausedUntil = 0;
 
   constructor(opts: LarkTransportOptions) {
     this.sdkChannel = opts.sdkChannel;
@@ -104,30 +112,81 @@ class DefaultLarkTransport implements LarkTransport {
       ? [...(known.anchor ? [known.anchor] : []), ...anchors.filter((id) => id !== known.anchor)]
       : [target, ...anchors];
     for (const candidate of candidates) {
-      const standsIn = candidate !== target;
-      try {
-        const sent = await sendMessageViaRaw(this.requireRawClient(), {
-          ...request,
-          replyTo: candidate,
-          // The target itself is answered as it always was; any other message has to be told to keep the answer in the thread.
-          ...(standsIn ? { replyInThread: true } : {}),
-          // A key Feishu has seen with a reply it refused is not offered again with another message.
-          ...(standsIn && request.uuid ? { uuid: createHash('sha256').update(`${request.uuid}:${candidate}`).digest('hex').slice(0, 32) } : {}),
-        });
-        if (standsIn && known?.anchor !== candidate) {
-          console.error(`[lark-transport] reply target ${target} is gone; the message stays in its thread as a reply to ${candidate}`);
-          this.rememberGone(target, { anchor: candidate, asked });
-        }
+      const sent = await this.replyTo(request, target, candidate);
+      if (!sent) continue;
+      if (candidate !== target && known?.anchor !== candidate) this.rememberStandIn(target, candidate, asked);
+      return sent;
+    }
+    // Nothing the connector remembers takes it. What it remembers is little after a restart, and
+    // what it took for the thread's first message may be gone too: Feishu is asked what is there.
+    if (request.threadId) {
+      for (const candidate of await this.messagesStillInThread(request.threadId, new Set([target, ...candidates]))) {
+        const sent = await this.replyTo(request, target, candidate);
+        if (!sent) continue;
+        this.rememberStandIn(target, candidate, asked);
         return sent;
-      } catch (err) {
-        // The target: only its being gone sends the reply elsewhere. A stand-in: any refusal passes
-        // it over. A timeout or a broken connection is never passed over: the message may have arrived.
-        if (standsIn ? !isRefusal(err) : !isReplyTargetGone(err)) throw err;
       }
     }
     console.error(`[lark-transport] reply target ${target} is gone and no other message of its thread takes a reply`);
     this.rememberGone(target, { asked });
     return null;
+  }
+
+  /**
+   * One attempt to hang the message on `candidate`. Null when that message does not take it: the
+   * target, because it is gone; a stand-in, for whatever reason it gives. A timeout or a broken
+   * connection is thrown, never passed over: the message may have arrived.
+   */
+  private async replyTo(request: LarkTransportSendRequest, target: string, candidate: string): Promise<LarkTransportSendResult | null> {
+    const standsIn = candidate !== target;
+    try {
+      return await sendMessageViaRaw(this.requireRawClient(), {
+        ...request,
+        replyTo: candidate,
+        // The target itself is answered as it always was; any other message has to be told to keep the answer in the thread.
+        ...(standsIn ? { replyInThread: true } : {}),
+        // A key Feishu has seen with a reply it refused is not offered again with another message.
+        ...(standsIn && request.uuid ? { uuid: createHash('sha256').update(`${request.uuid}:${candidate}`).digest('hex').slice(0, 32) } : {}),
+      });
+    } catch (err) {
+      if (standsIn ? !isRefusal(err) : !isReplyTargetGone(err)) throw err;
+      return null;
+    }
+  }
+
+  private rememberStandIn(target: string, candidate: string, asked: string): void {
+    console.error(`[lark-transport] reply target ${target} is gone; the message stays in its thread as a reply to ${candidate}`);
+    this.rememberGone(target, { anchor: candidate, asked });
+  }
+
+  /**
+   * The latest messages of a thread that were neither withdrawn nor deleted, newest first, without
+   * `except`. Empty when Feishu does not say: reading a chat's messages needs a permission of its
+   * own, and an app without it is not asked again for a while.
+   */
+  private async messagesStillInThread(threadId: string, except: ReadonlySet<string>): Promise<string[]> {
+    if (Date.now() < this.threadLookupPausedUntil) return [];
+    try {
+      const response = await feishuApiCall('lark_transport.thread_messages.list', () =>
+        this.requireRawClient().im.v1.message.list({
+          params: { container_id_type: 'thread', container_id: threadId, sort_type: 'ByCreateTimeDesc', page_size: THREAD_LOOKUP_PAGE },
+        } as any), { attempts: 1, timeoutMs: THREAD_LOOKUP_TIMEOUT_MS });
+      const items = ((response as { data?: { items?: Array<{ message_id?: unknown; deleted?: unknown }> } })?.data?.items ?? []);
+      return items
+        .filter((item) => item.deleted !== true && typeof item.message_id === 'string' && !except.has(item.message_id))
+        .map((item) => item.message_id as string)
+        .slice(0, THREAD_LOOKUP_TRIES);
+    } catch (err) {
+      const code = getFeishuApiCode(err);
+      const why = code !== null ? `code ${code}` : httpStatus(err) !== undefined ? `HTTP ${httpStatus(err)}` : 'no answer';
+      if (isRefusal(err)) {
+        this.threadLookupPausedUntil = Date.now() + THREAD_LOOKUP_PAUSE_MS;
+        console.error(`[lark-transport] the messages of a thread could not be looked up (${why}); not tried again for ${THREAD_LOOKUP_PAUSE_MS / 60_000} minutes. Reading a group's messages needs the permission im:message.group_msg besides im:message:readonly.`);
+      } else {
+        console.error(`[lark-transport] the messages of a thread could not be looked up (${why})`);
+      }
+      return [];
+    }
   }
 
   private rememberGone(target: string, what: { anchor?: string; asked: string }): void {
@@ -146,7 +205,7 @@ class DefaultLarkTransport implements LarkTransport {
       // Where the SDK would send it, it would find the target gone once more and then post to the
       // chat; that is done here without asking again.
       const viaSdk = !request.forceRaw && !request.uuid && this.sdkChannel?.send && ('text' in request.input || 'card' in request.input);
-      const { replyTo: _gone, replyInThread: _thread, threadAnchors: _asked, ...toChat } = request;
+      const { replyTo: _gone, replyInThread: _thread, threadAnchors: _asked, threadId: _topic, ...toChat } = request;
       const posted = viaSdk ? await sendMessageViaRaw(this.requireRawClient(), toChat) : await this.sendAnywhere(request);
       return { ...posted, outsideThread: true };
     }

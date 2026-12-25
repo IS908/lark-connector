@@ -8,7 +8,7 @@ import { createSdkLarkTransport } from '../../src/infra/lark/lark-transport.js';
 import { BotMessageTracker, LatestMessageTracker } from '../../src/infra/lark/message-trackers.js';
 import { sendFeishuReply } from '../../src/infra/lark/reply-sender.js';
 
-function setup(withdrawn: string[], failing: Record<string, () => unknown> = {}) {
+function setup(withdrawn: string[], failing: Record<string, () => unknown> = {}, thread: { items?: Array<{ message_id: string; deleted?: boolean }>; refused?: () => unknown } = {}) {
   const quiet = { info() {}, warn() {}, error() {}, debug() {}, trace() {} };
   const channel = createLarkChannel({ appId: 'cli_test', appSecret: 'test', transport: 'websocket', logger: quiet } as never) as any;
   const calls: string[] = [];
@@ -24,6 +24,12 @@ function setup(withdrawn: string[], failing: Record<string, () => unknown> = {})
     if (withdrawn.includes(target)) { calls.push(`reply:${target}:withdrawn`); throw gone(); }
     calls.push(`reply:${target}${req.data.reply_in_thread ? ':in-thread' : ''}:${req.data.msg_type}`);
     return { data: { message_id: `om_sent_${++sent}` } };
+  };
+  // What Feishu says is in the thread, newest first.
+  channel.rawClient.im.v1.message.list = async (req: any) => {
+    calls.push(`list:${req.params.container_id_type}:${req.params.container_id}:${req.params.sort_type}`);
+    if (thread.refused) throw thread.refused();
+    return { code: 0, data: { items: thread.items ?? [], has_more: false } };
   };
   channel.rawClient.im.v1.message.create = async (req: any) => { calls.push(`create:${req.data.msg_type}`); return { data: { message_id: `om_sent_${++sent}` } }; };
   channel.rawClient.im.v1.messageReaction = { create: async () => ({ data: {} }), delete: async () => ({}), list: async () => ({ data: { items: [] } }) };
@@ -251,7 +257,7 @@ test('a long answer to a withdrawn message that opened its topic goes to the cha
   const result = await quietly(() => sendFeishuReply(deps, { chat_id: 'oc_group', reply_to: 'om_opening', thread_id: 'omt_topic', text: `${'a'.repeat(3900)}\n\n${'b'.repeat(3900)}` }));
 
   assert.equal(result.sentCount, 2);
-  assert.deepEqual(calls.filter((call) => !call.endsWith(':withdrawn')), ['create:text', 'create:text'], calls.join(' '));
+  assert.deepEqual(calls.filter((call) => !call.endsWith(':withdrawn') && !call.startsWith('list:')), ['create:text', 'create:text'], calls.join(' '));
 });
 
 test('a long answer in a thread whose question was withdrawn stays in the thread in all its pieces', async () => {
@@ -275,4 +281,78 @@ test('a send that must not be repeated keeps its key, and the message that stand
   assert.equal(first.length, 2);
   assert.ok(first[0] && first[1] && first[0] !== first[1], 'a key that was refused once is not offered again for another message');
   assert.deepEqual(first, second, 'the same send has the same keys every time');
+});
+
+test('when nothing the connector remembers takes the answer, Feishu is asked what is still in the thread', async () => {
+  // What happened on 2026-12-20: the question and the message taken for the thread's first were both gone.
+  const { deps, calls, latestMessageTracker } = setup(['om_withdrawn', 'om_root'], {}, {
+    items: [{ message_id: 'om_withdrawn', deleted: true }, { message_id: 'om_still_there' }, { message_id: 'om_older' }, { message_id: 'om_root', deleted: true }],
+  });
+  latestMessageTracker.record('oc_group', { messageId: 'om_withdrawn', threadId: 'omt_topic', rootMessageId: 'om_root', timestamp: Date.now() });
+
+  const result = await quietly(() => sendFeishuReply(deps, { chat_id: 'oc_group', reply_to: 'om_withdrawn', thread_id: 'omt_topic', text: 'the answer' }));
+
+  assert.equal(result.sentCount, 1);
+  assert.deepEqual(calls, ['reply:om_withdrawn:withdrawn', 'reply:om_root:withdrawn', 'list:thread:omt_topic:ByCreateTimeDesc', 'reply:om_still_there:in-thread:text']);
+});
+
+test('after a restart nothing is remembered: the thread is looked up and the answer stays in it', async () => {
+  const { deps, calls } = setup(['om_opening'], {}, { items: [{ message_id: 'om_bot_before_restart' }, { message_id: 'om_opening', deleted: true }] });
+
+  await quietly(() => sendFeishuReply(deps, { chat_id: 'oc_group', reply_to: 'om_opening', thread_id: 'omt_topic', text: 'the answer' }));
+
+  assert.deepEqual(calls, ['reply:om_opening:withdrawn', 'list:thread:omt_topic:ByCreateTimeDesc', 'reply:om_bot_before_restart:in-thread:text']);
+});
+
+test('a message Feishu still lists that refuses the answer is passed over for the next one', async () => {
+  const { deps, calls } = setup(['om_opening', 'om_gone_meanwhile'], {}, { items: [{ message_id: 'om_gone_meanwhile' }, { message_id: 'om_fine' }] });
+
+  await quietly(() => sendFeishuReply(deps, { chat_id: 'oc_group', reply_to: 'om_opening', thread_id: 'omt_topic', text: 'the answer' }));
+
+  assert.equal(calls.at(-1), 'reply:om_fine:in-thread:text');
+});
+
+test('the thread is not looked up while something the connector remembers takes the answer', async () => {
+  const { deps, calls, latestMessageTracker } = setup(['om_withdrawn'], {}, { items: [{ message_id: 'om_other' }] });
+  latestMessageTracker.record('oc_group', { messageId: 'om_withdrawn', threadId: 'omt_topic', rootMessageId: 'om_root', timestamp: Date.now() });
+
+  await quietly(() => sendFeishuReply(deps, { chat_id: 'oc_group', reply_to: 'om_withdrawn', thread_id: 'omt_topic', text: 'the answer' }));
+  await quietly(() => sendFeishuReply(deps, { chat_id: 'oc_group', reply_to: 'om_question_still_there', thread_id: 'omt_topic', text: 'another answer' }));
+
+  assert.equal(calls.some((call) => call.startsWith('list:')), false);
+});
+
+test('an app that may not read the chat gets the answer in the chat as before, is told which permission is missing, and is not asked again for a while', async () => {
+  const denied = () => Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: { code: 230027, msg: 'Lack of necessary permissions' } } });
+  const { deps, calls } = setup(['om_a', 'om_b'], {}, { refused: denied });
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => { lines.push(args.map(String).join(' ')); };
+  try {
+    const first = await sendFeishuReply(deps, { chat_id: 'oc_group', reply_to: 'om_a', thread_id: 'omt_topic', text: 'the answer' });
+    assert.equal(first.sentCount, 1);
+    assert.equal(calls.at(-1), 'create:text');
+    await sendFeishuReply(deps, { chat_id: 'oc_group', reply_to: 'om_b', thread_id: 'omt_topic', text: 'another' });
+  } finally {
+    console.error = original;
+  }
+  assert.equal(calls.filter((call) => call.startsWith('list:')).length, 1, 'asked once, not for every answer');
+  const said = lines.filter((line) => /could not be looked up/.test(line));
+  assert.equal(said.length, 1);
+  assert.match(said[0]!, /code 230027/);
+  assert.match(said[0]!, /im:message\.group_msg/);
+});
+
+test('a thread in which Feishu lists nothing that is still there sends the answer to the chat', async () => {
+  const { deps, calls } = setup(['om_opening'], {}, { items: [{ message_id: 'om_opening', deleted: true }, { message_id: 'om_x', deleted: true }] });
+  const result = await quietly(() => sendFeishuReply(deps, { chat_id: 'oc_group', reply_to: 'om_opening', thread_id: 'omt_topic', text: 'the answer' }));
+  assert.equal(result.sentCount, 1);
+  assert.deepEqual(calls, ['reply:om_opening:withdrawn', 'list:thread:omt_topic:ByCreateTimeDesc', 'create:text']);
+});
+
+test('outside a thread nothing is looked up', async () => {
+  const { deps, calls } = setup(['om_withdrawn'], {}, { items: [{ message_id: 'om_other' }] });
+  await quietly(() => sendFeishuReply(deps, { chat_id: 'oc_group', reply_to: 'om_withdrawn', text: 'the answer' }));
+  await quietly(() => sendFeishuReply(deps, { chat_id: 'oc_group', reply_to: 'om_withdrawn', thread_id: 'om_first_quoted', text: 'the answer' }));
+  assert.equal(calls.some((call) => call.startsWith('list:')), false);
 });
