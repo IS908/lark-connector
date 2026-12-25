@@ -16,15 +16,25 @@ export interface ProgressCotClient {
 }
 
 const COT_URL = '/open-apis/im/v1/message_cot';
+const MESSAGES_URL = '/open-apis/im/v1/messages';
 /** A request that takes longer is given up: progress must not hold a turn back. */
 const API_TIMEOUT_MS = 8_000;
-/** Creating the bubble gets less: when it does not come, the card that stands in still has to be put up in time. */
-const CREATE_TIMEOUT_MS = 4_000;
-/** After the platform refused to create bubbles, it is not asked again for this long. */
+/**
+ * Creating the bubble gets much longer. While that request is unanswered nobody knows whether a
+ * bubble will appear, and whatever is put up in its place meanwhile ends as a second progress
+ * message next to it. On a slow connection the answer was seen to take 7 seconds. Nothing but the
+ * progress waits for it: the turn runs on.
+ */
+const CREATE_TIMEOUT_MS = 20_000;
+/** A creation that took this long is noted in the log: it is why progress appeared late. */
+const SLOW_CREATE_MS = 5_000;
+/** After the platform refused to create bubbles, or did not answer, it is not asked again for this long. */
 const RETRY_AFTER_MS = 10 * 60_000;
 /**
  * This many refused creations in a row are taken to mean that the app may not use the interface.
- * One alone may be about its own message (a question that was withdrawn meanwhile).
+ * One alone may be about its own message (a question that was withdrawn meanwhile). The same number
+ * of creations in a row that got no answer in time: the interface is not usable for now, and no
+ * further turn waits for it.
  */
 const REFUSALS_BEFORE_PAUSE = 2;
 /** Tool calls written at once. A turn that ran more since the last write shows the latest; the rest are counted, not listed. */
@@ -128,7 +138,7 @@ export class ProgressCot {
   private readonly bubbles = new Map<string, Bubble>();
   /** Creating bubbles is not attempted before this time. */
   private pausedUntil = 0;
-  /** Creations the platform refused in a row. */
+  /** Creations in a row that gave no bubble because the platform refused or did not answer in time. */
   private refusals = 0;
   /** Closings that are under way. */
   private readonly closing = new Set<Promise<void>>();
@@ -140,13 +150,14 @@ export class ProgressCot {
     log?: (line: string) => void;
     now?: () => number;
     apiTimeoutMs?: number;
+    createTimeoutMs?: number;
     retryDelayMs?: number;
   }) {
     this.client = deps.client;
     this.log = deps.log ?? (() => {});
     this.now = deps.now ?? Date.now;
     this.apiTimeoutMs = deps.apiTimeoutMs ?? API_TIMEOUT_MS;
-    this.createTimeoutMs = Math.min(this.apiTimeoutMs, CREATE_TIMEOUT_MS);
+    this.createTimeoutMs = deps.createTimeoutMs ?? CREATE_TIMEOUT_MS;
     this.retryDelayMs = deps.retryDelayMs ?? CLOSE_RETRY_DELAY_MS;
   }
 
@@ -157,7 +168,8 @@ export class ProgressCot {
   async open(target: { chat_id: string; reply_to?: string; thread_id?: string }, view: ProgressView): Promise<ProgressHandle | null> {
     if (this.now() < this.pausedUntil) return null;
     let bubble: Bubble;
-    // Kept apart from the wait for it: a bubble that is created after the wait was given up has to be closed.
+    const askedAt = this.now();
+    // Kept apart from the wait for it: a bubble that is created after the wait was given up has to go.
     const creating = this.request('POST', COT_URL, {
       params: { receive_id_type: 'chat_id' },
       data: {
@@ -174,17 +186,19 @@ export class ProgressCot {
       const { cotId, messageId } = await this.within(creating, this.createTimeoutMs);
       bubble = { cotId, messageId, headId: `head-${cotId}`, threadId: target.chat_id, runId: target.reply_to ?? cotId, sent: 0, open: null, ended: false };
       this.refusals = 0;
+      const took = this.now() - askedAt;
+      if (took >= SLOW_CREATE_MS) this.log(`[progress] the thinking bubble took ${Math.round(took / 1000)}s to create; progress appeared that much later`);
     } catch (err) {
-      if (err instanceof Error && err.message === 'timed out') {
-        void creating.then((late) => this.complete(late, 'error')).catch(() => {});
-      }
+      const unanswered = err instanceof Error && err.message === 'timed out';
+      // By now something else shows this turn's progress: a bubble that still comes would be a second one.
+      if (unanswered) void creating.then((late) => this.discard(late)).catch(() => {});
       const refused = isRefusal(err);
       const { status } = failureOf(err);
-      if (refused) this.refusals++;
-      if (refused && (status === 401 || status === 403 || this.refusals >= REFUSALS_BEFORE_PAUSE)) {
+      if (refused || unanswered) this.refusals++;
+      if ((refused || unanswered) && (status === 401 || status === 403 || this.refusals >= REFUSALS_BEFORE_PAUSE)) {
         this.refusals = 0;
         this.pausedUntil = this.now() + RETRY_AFTER_MS;
-        this.log(`[progress] the thinking bubble could not be created (${reason(err)}); for the next ${RETRY_AFTER_MS / 60_000} minutes progress is shown another way. The interface behind it (message_cot) is not open to every tenant and app.`);
+        this.log(`[progress] the thinking bubble could not be created (${reason(err)}); for the next ${RETRY_AFTER_MS / 60_000} minutes progress is shown another way.${refused ? ' The interface behind it (message_cot) is not open to every tenant and app.' : ''}`);
       } else {
         this.log(`[progress] the thinking bubble could not be created (${reason(err)}); this turn's progress is shown another way`);
       }
@@ -202,9 +216,9 @@ export class ProgressCot {
       await this.write(bubble, [...head, ...steps.events]);
       this.commit(bubble, steps);
     } catch (err) {
-      // An empty bubble that goes on "thinking" above the card that replaces it would mislead.
+      // An empty bubble above the card that replaces it would mislead, whether it goes on "thinking" or says it failed.
       this.log(`[progress] the thinking bubble could not be written to (${reason(err)}); this turn's progress is shown another way`);
-      await this.closeForSure(bubble, 'error');
+      await this.discard(bubble);
       return null;
     }
     const id = `${HANDLE_PREFIX}${bubble.cotId}`;
@@ -360,6 +374,21 @@ export class ProgressCot {
   /** Closes a bubble whose run did not finish by its own events. */
   private async complete(bubble: { cotId: string; messageId: string }, how: 'done' | 'error'): Promise<void> {
     await this.call('POST', `${COT_URL}/complete/${encodeURIComponent(bubble.cotId)}`, { params: { message_id: bubble.messageId, reason: how } });
+  }
+
+  /**
+   * Takes a bubble off the screen that shows nothing and that something else stands in for: its
+   * message is withdrawn. When that cannot be done it is closed, so that it at least stops showing
+   * as running. Never throws.
+   */
+  private async discard(bubble: { cotId: string; messageId: string }): Promise<void> {
+    try {
+      await this.call('DELETE', `${MESSAGES_URL}/${encodeURIComponent(bubble.messageId)}`, {});
+    } catch (err) {
+      // Said in the log: this is how a chat comes to show a bubble that failed next to the progress that took its place.
+      this.log(`[progress] a thinking bubble that is not used could not be withdrawn (${reason(err)}); it is closed and stays in the chat`);
+      await this.closeForSure(bubble, 'error');
+    }
   }
 
   /** `complete`, tried a second time when the first fails. Never throws: there is nothing left to do then. */
