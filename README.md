@@ -360,6 +360,7 @@ agent 可以把图片放进答复里，和前后的文字、表格在同一条�
 
 **电脑休眠醒来或换了网络之后没有反应。** 正常情况下不用管：实例发现电脑睡过或者网络地址变了，会等飞书能连通后立刻重建长连接，一般十几秒内恢复，日志里有 `[connection] … connected again` 一行。
 连接不通而又看不出休眠或换网时（例如两个网络分到同一个地址），最坏两分钟多之后被丢弃重连。如果几分钟后仍然没有反应，看日志里 `[connection]` 和 `[ws]` 开头的行（都带时间）停在哪一步，再 `lark-agent restart`。
+重连失败时实例不会退出，隔一会儿再试。如果 `lark-agent status` 显示「没有在运行」而你没有停过它，看日志最后几行：不是被要求停止的结束会留一行 `[lark-connector] ending without having been asked to stop (exit code N)`。
 断线期间发来的消息能不能在恢复后补到，取决于飞书是否重推，connector 自己不补。不想要主动重连时设 `LARK_CONNECTION_WATCH=false`。
 
 **在文档评论里 @ 了机器人没有反应。** 依次看：应用是否订阅了 `drive.notice.comment_add_v1` 并开了评论相关的权限（改完要发布版本）；评论的人是否在允许名单里；文档类型是否支持（文档、表格、文件支持，幻灯片和多维表格不支持）。日志里 `Dropped comment event` 一行会写明丢弃的原因。
