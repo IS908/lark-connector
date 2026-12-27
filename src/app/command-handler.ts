@@ -38,6 +38,8 @@ export interface MemoryCommands {
   }): Promise<{ status: 'flushed' | 'empty' | 'busy' | 'failed'; summary?: string; messageCount?: number; reason?: string; aborted?: boolean }>;
   resetInjection(chatId: string, threadId?: string): void;
   listOwnMemory(userId: string, includePrivate: boolean): Promise<Array<{ tier: 'public' | 'private'; hash: string; text: string }>>;
+  /** What of a chat waits to be archived, and why it has not been. */
+  archiveState?(chatId: string): { pending: number; waitingFor?: string; lastFailure?: { at: number; reason: string }; nextAttemptAt?: number };
   forget(userId: string, tier: 'public' | 'private', hash: string, promoteToRule: boolean): Promise<{ removed: boolean; ruleAdded: boolean; warning?: string }>;
 }
 
@@ -469,6 +471,18 @@ export class CommandHandler {
     if (priv.length) out.push('', '私密（只在和你的单聊里使用）：', ...priv);
     if (!isPrivateChat) out.push('', '私密的部分不在群里显示，请到和我的单聊里发 /memory 查看。');
     if (pub.length || priv.length) out.push('', '删除某一条：/forget <编号>（私密层的加 --private）');
+    // Only when something is in the way: turns that wait for the conversation to go quiet are the normal state.
+    const archive = this.memory.archiveState?.(ctx.chatId);
+    if (archive && archive.pending > 0 && (archive.waitingFor || archive.lastFailure)) {
+      const now = Date.now();
+      const inMinutes = (ms: number): number => Math.max(1, Math.round(ms / 60_000));
+      if (archive.waitingFor) {
+        out.push('', `这个会话有 ${archive.pending} 条消息等待归档：电脑刚唤醒或没有联网，联网后会自动归档。`);
+      } else if (archive.lastFailure) {
+        const next = archive.nextAttemptAt !== undefined && archive.nextAttemptAt > now ? `约 ${inMinutes(archive.nextAttemptAt - now)} 分钟后自动重试，` : '';
+        out.push('', `这个会话有 ${archive.pending} 条消息等待归档。上次自动归档失败（${inMinutes(now - archive.lastFailure.at)} 分钟前）：${archive.lastFailure.reason.slice(0, 200)}。${next}也可以发 /flush 立即归档。`);
+      }
+    }
     return out.join('\n');
   }
 

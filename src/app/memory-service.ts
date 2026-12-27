@@ -5,7 +5,7 @@ import { buildSessionKey, sessionThreadId } from '../domain/session.js';
 import type { AgentRegistry } from '../infra/agents/registry.js';
 import type { LarkMessage } from '../infra/lark/lark-message.js';
 import type { BoundaryReader } from '../infra/memory/boundary.js';
-import type { ConversationBuffer, ConversationFlushReason } from '../infra/memory/buffer.js';
+import type { ArchiveState, ConversationBuffer, ConversationFlushReason } from '../infra/memory/buffer.js';
 import { buildFlushPrompt, buildProfileDistillationPrompt, parseTieredProfile } from '../infra/memory/distiller.js';
 import { MemoryCredentialMaterialError, type MemoryStore } from '../infra/memory/file.js';
 import { createMemoryDedupScopeKey, MemoryContextDeduper } from '../infra/memory/memory-context-dedup.js';
@@ -276,6 +276,11 @@ export class MemoryService {
     if (!this.enabled) return false;
     const scoped = threadId;
     return this.buffer.getMessages(chatId).some((m) => !scoped || m.threadId === scoped);
+  }
+
+  /** What of this chat waits to be archived, and why it has not been. */
+  archiveState(chatId: string): ArchiveState {
+    return this.buffer.archiveState(chatId);
   }
 
   /** What is remembered about one user: their own lines only. */
