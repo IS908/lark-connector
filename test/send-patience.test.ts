@@ -2,6 +2,7 @@
 // kind, how long sending again stays safe, and what is waited for in between.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { withFeishuRetry } from '../src/infra/lark/feishu-retry.js';
 import { createPatience, networkFailureKind } from '../src/app/send-patience.js';
 
 const coded = (code: string, message = code): Error => Object.assign(new Error(message), { code });
@@ -84,4 +85,25 @@ test('a probe that throws counts as not reachable, and nothing is thrown', async
   const patience = createPatience({ now: c.now, sleep: c.sleep, firstDelayMs: 5_000, online: async () => { if (++looks < 3) throw new Error('boom'); return true; } });
   assert.equal(await patience.afterFailure('not-sent'), 'again');
   assert.equal(looks, 3);
+});
+
+test('a send whose first try may have arrived counts as that, whatever the tries after it ran into', async () => {
+  let n = 0;
+  const original = console.error;
+  console.error = () => {};
+  const failure = await withFeishuRetry('send', async () => {
+    throw ++n === 1 ? Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }) : Object.assign(new Error('getaddrinfo ENOTFOUND open.feishu.cn'), { code: 'ENOTFOUND' });
+  }, { attempts: 3, baseDelayMs: 1 }).then(() => null, (err: unknown) => err).finally(() => { console.error = original; });
+  assert.equal(n, 3);
+  assert.equal(networkFailureKind(failure), 'unknown-outcome');
+  // Wrapped once more, as the reply sender does.
+  assert.equal(networkFailureKind(Object.assign(new Error('reply failed'), { cause: failure })), 'unknown-outcome');
+});
+
+test('a connection that was never made is not-sent: a captive portal, a proxy that answers with its own certificate, no address to send from', () => {
+  for (const code of ['ERR_TLS_CERT_ALTNAME_INVALID', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'EPROTO', 'EADDRNOTAVAIL']) {
+    assert.equal(networkFailureKind(Object.assign(new Error(`request failed: ${code}`), { code })), 'not-sent', code);
+  }
+  assert.equal(networkFailureKind(Object.assign(new Error('connect ETIMEDOUT 1.2.3.4:443'), { code: 'ETIMEDOUT', syscall: 'connect' })), 'not-sent');
+  assert.equal(networkFailureKind(Object.assign(new Error('read ETIMEDOUT'), { code: 'ETIMEDOUT', syscall: 'read' })), 'unknown-outcome');
 });

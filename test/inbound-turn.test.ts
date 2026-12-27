@@ -725,7 +725,7 @@ async function withSends(outcomes: Array<Error | 'ok'>, spawn: SpawnFn = echoAge
 }
 const noNetwork = (): Error => Object.assign(new Error('getaddrinfo ENOTFOUND open.feishu.cn'), { code: 'ENOTFOUND' });
 
-test('an answer that is ready while the network is not there is not dropped: it is sent again until it goes out, and cannot arrive twice', async () => {
+test('an answer that is ready while the network is not there is not dropped: it is sent again, under the same id, until it goes out', async () => {
   const { message, attempts, logs, revoked } = await withSends([noNetwork(), Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }), 'ok']);
   await message(msg());
   assert.equal(attempts.length, 3);

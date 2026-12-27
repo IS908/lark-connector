@@ -413,6 +413,16 @@ export class CommandHandler {
   private async startNewConversation(ctx: CommandContext, key: string): Promise<string> {
     let summary: string | undefined;
     let note = '';
+    // The line between the two conversations is drawn before the archive starts. A message that arrives
+    // while it runs has its context read at once, and must not be handed what was said before /new.
+    await this.update(ctx, key, (r) => ({
+      ...r,
+      boundary: {
+        generation: (r.boundary?.generation ?? 0) + 1,
+        ...(ctx.messageId ? { cutoffMessageId: ctx.messageId } : {}),
+        cutoffTimestampMs: ctx.timestampMs ?? Date.now(),
+      },
+    }));
     if (this.memory?.hasBuffered(ctx.chatId, ctx.threadId)) {
       await ctx.notify?.('正在归档上一段对话，稍等。不想等可以发 /stop：新会话照常开始，只是不带摘要。').catch(() => undefined);
       // The summary run is a turn of this session: /stop reaches it. Stopping it does not undo /new — the
@@ -429,11 +439,6 @@ export class CommandHandler {
       const next = clearHandoff(withNewSession(r));
       return {
         ...next,
-        boundary: {
-          generation: (r.boundary?.generation ?? 0) + 1,
-          ...(ctx.messageId ? { cutoffMessageId: ctx.messageId } : {}),
-          cutoffTimestampMs: ctx.timestampMs ?? Date.now(),
-        },
         ...(summary ? { pendingHandoff: { from: '上一段对话', summary: summary.slice(0, HANDOFF_MAX_CHARS), createdAt: Date.now() } } : {}),
       };
     });

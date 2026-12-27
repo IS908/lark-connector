@@ -172,4 +172,6 @@ test('a run whose report did not arrive is not shown as a plain success: get_job
   assert.match(notice, /报告没有送达/);
   assert.match(notice, /ENOTFOUND/);
   assert.doesNotMatch((await act({ type: 'get_job', job_id: sent.meta.id })).notice ?? '', /没有送达/);
+  const waiting = await seedJob({ meta: { name: 'Noon note', created_by: 'ou_alice', target_chat_id: 'oc_dm_alice' }, runtime: { last_run_at: '2026-06-01T01:00:00.000Z', run_status: 'success', delivery_status: 'sending', delivery_error: null } });
+  assert.match((await act({ type: 'get_job', job_id: waiting.meta.id })).notice ?? '', /报告还没有送达/);
 });

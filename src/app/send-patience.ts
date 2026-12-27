@@ -11,7 +11,10 @@ import { getFeishuApiCode } from '../infra/lark/feishu-retry.js';
  */
 export type NetworkFailure = 'not-sent' | 'unknown-outcome';
 
-const NOT_SENT = /\b(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EHOSTDOWN)\b/;
+// The second line: the connection was made to something that is not Feishu (a captive portal, a proxy that
+// answers with a certificate of its own), or there was no address to send from. The request was never written.
+const NOT_SENT = new RegExp('\\b(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EHOSTDOWN'
+  + '|EADDRNOTAVAIL|EPROTO|ERR_TLS_CERT_ALTNAME_INVALID|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_VERIFY_LEAF_SIGNATURE|UNABLE_TO_GET_ISSUER_CERT_LOCALLY)\\b');
 const UNKNOWN_OUTCOME = /\b(ECONNRESET|ETIMEDOUT|ECONNABORTED|ESOCKETTIMEDOUT|EPIPE|ERR_NETWORK)\b|socket hang up|timed out|timeout of \d+ ?ms exceeded|network error/i;
 
 /** Feishu drops a repeat of the same id for an hour; the margin covers the time a send itself takes. */
@@ -30,12 +33,17 @@ export function networkFailureKind(failure: unknown): NetworkFailure | null {
   if (typeof failure === 'string') return NOT_SENT.test(failure) ? 'not-sent' : UNKNOWN_OUTCOME.test(failure) ? 'unknown-outcome' : null;
   let status: number | undefined;
   const texts: string[] = [];
+  let neverConnected = false;
+  let earlierMayHaveArrived = false;
   // A wrapped error keeps what it wraps as its cause.
   let current: unknown = failure;
   for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
-    const err = current as { code?: unknown; status?: unknown; response?: { status?: unknown }; message?: unknown; cause?: unknown };
+    const err = current as { code?: unknown; status?: unknown; response?: { status?: unknown }; message?: unknown; cause?: unknown; syscall?: unknown; earlierErrors?: unknown };
     if (typeof err.code === 'string') texts.push(err.code);
     if (typeof err.message === 'string') texts.push(err.message);
+    if (err.syscall === 'connect') neverConnected = true;
+    // The transport tried more than once and tells of the last try; any earlier one may have got through.
+    if (Array.isArray(err.earlierErrors) && err.earlierErrors.some((earlier) => networkFailureKind(earlier) === 'unknown-outcome')) earlierMayHaveArrived = true;
     const seen = typeof err.response?.status === 'number' ? err.response.status : typeof err.status === 'number' ? err.status : undefined;
     status ??= seen;
     current = err.cause;
@@ -44,7 +52,8 @@ export function networkFailureKind(failure: unknown): NetworkFailure | null {
   // Feishu answered with a code of its own: a refusal, whatever the wording.
   if (getFeishuApiCode(failure) !== null) return null;
   const text = texts.join(' ');
-  return NOT_SENT.test(text) ? 'not-sent' : UNKNOWN_OUTCOME.test(text) ? 'unknown-outcome' : null;
+  const kind = NOT_SENT.test(text) ? 'not-sent' : UNKNOWN_OUTCOME.test(text) ? (neverConnected ? 'not-sent' : 'unknown-outcome') : null;
+  return kind === 'not-sent' && earlierMayHaveArrived ? 'unknown-outcome' : kind;
 }
 
 export type AfterFailure =

@@ -76,7 +76,9 @@ export function createJobDelivery(deps: {
     },
   };
 
-  async function send(request: ReplyRequest): Promise<JobDeliveryResult> {
+  async function send(asked: ReplyRequest): Promise<JobDeliveryResult> {
+    // What Feishu confirmed is kept across the tries: a part that arrived is not sent again.
+    const request: ReplyRequest = asked.idempotencyKey ? { ...asked, delivered: new Map() } : asked;
     let delay = FIRST_RETRY_DELAY_MS;
     // Only a report with an id can be repeated after a failure on the network: Feishu drops the repeat of a
     // part that did arrive. That holds for a failure that was only reported, after some parts went out, too.

@@ -158,7 +158,8 @@ export function createInboundHandlers(deps: InboundDeps): {
    * was not delivered. Waiting holds this message's handler, and so the chat's next message, in order.
    */
   const sendPatiently = async (request: ReplyRequest, what: string): Promise<boolean> => {
-    const keyed: ReplyRequest = { ...request, idempotencyKey: `turn:${randomUUID()}` };
+    // The map keeps what Feishu confirmed: a part that arrived is not sent again, however late the rest goes out.
+    const keyed: ReplyRequest = { ...request, idempotencyKey: `turn:${randomUUID()}`, delivered: new Map() };
     const patience = createPatience({ online: deps.online, sleep: deps.sleep, now: deps.now });
     let waiting = false;
     for (;;) {
@@ -326,7 +327,7 @@ export function createInboundHandlers(deps: InboundDeps): {
       // hands over one message of a chat at a time, so waiting here would hold back everything else in the
       // chat — including the /stop that is meant to cancel this very command. It runs on its own instead.
       const work: Promise<void> = carryOut()
-        .catch((err) => log(`[inbound] switch failed: ${err instanceof Error ? err.message : String(err)}`))
+        .catch((err) => log(`[inbound] command ${command.kind} failed: ${err instanceof Error ? err.message : String(err)}`))
         .finally(() => background.delete(work));
       background.add(work);
       return true;

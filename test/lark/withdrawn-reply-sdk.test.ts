@@ -15,11 +15,13 @@ function setup() {
   const withdrawn = () => Object.assign(new Error('Request failed with status code 400'), {
     response: { status: 400, data: { code: 230011, msg: 'The message was withdrawn.' } },
   });
-  channel.rawClient.im.v1.message.reply = async () => { calls.push('reply'); throw withdrawn(); };
-  channel.rawClient.im.v1.message.create = async (req: any) => { calls.push(`create:${req.data.msg_type}`); return { data: { message_id: 'om_new' } }; };
+  const uuids: string[] = [];
+  channel.rawClient.im.v1.message.reply = async (req: any) => { calls.push('reply'); uuids.push(req.data.uuid); throw withdrawn(); };
+  channel.rawClient.im.v1.message.create = async (req: any) => { calls.push(`create:${req.data.msg_type}`); uuids.push(req.data.uuid); return { data: { message_id: 'om_new' } }; };
+  channel.rawClient.im.v1.message.list = async () => ({ data: { items: [] } });
   channel.rawClient.im.v1.messageReaction = { create: async () => ({ data: {} }), delete: async () => ({}), list: async () => ({ data: { items: [] } }) };
   const transport = createSdkLarkTransport(channel, channel.rawClient, {});
-  return { channel, transport, calls };
+  return { channel, transport, calls, uuids };
 }
 
 async function quietly<T>(run: () => Promise<T>): Promise<T> {
@@ -43,3 +45,17 @@ test('a message that answers nothing in particular still goes through the SDK', 
   assert.equal(result.isError, undefined);
   assert.deepEqual(calls, ['create:text']);
 });
+
+// An answer that waits for the network carries a fixed id, and with an id the transport sends it itself
+// instead of handing it to the SDK. What happens to it when its question is gone must not depend on that.
+for (const [where, extra] of [['outside a topic', {}], ['inside a topic with nothing else to hang on', { thread_id: 'omt_topic' }]] as const) {
+  test(`an answer with a fixed id to a withdrawn message, ${where}, is posted in the chat like one without`, async () => {
+    const { channel, transport, calls, uuids } = setup();
+    const result = await quietly(() => sendFeishuReply({ client: channel.rawClient, transport }, { chat_id: 'oc_group', reply_to: 'om_withdrawn', text: 'the answer to the withdrawn question', idempotencyKey: 'turn:abc', ...extra }));
+    assert.equal(result.isError, undefined);
+    assert.equal(result.skippedReason, undefined);
+    assert.deepEqual([calls[0], calls.at(-1)], ['reply', 'create:text']);
+    assert.notEqual(uuids.at(-1), uuids[0], 'an id Feishu has seen with a reply it refused is not offered again with another request');
+    assert.equal(result.messageIds?.[0], 'om_new');
+  });
+}

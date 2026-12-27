@@ -206,9 +206,7 @@ class DefaultLarkTransport implements LarkTransport {
       // Nothing in the thread takes the message: from here on as for a message outside a thread.
       // Where the SDK would send it, it would find the target gone once more and then post to the
       // chat; that is done here without asking again.
-      const viaSdk = !request.forceRaw && !request.uuid && this.sdkChannel?.send && ('text' in request.input || 'card' in request.input);
-      const { replyTo: _gone, replyInThread: _thread, threadAnchors: _asked, threadId: _topic, ...toChat } = request;
-      const posted = viaSdk ? await sendMessageViaRaw(this.requireRawClient(), toChat) : await this.sendAnywhere(request);
+      const posted = this.sdkWouldSend(request) ? await this.postToChat(request) : await this.sendAnywhere(request);
       return { ...posted, outsideThread: true };
     }
     return await this.sendAnywhere(request);
@@ -242,7 +240,34 @@ class DefaultLarkTransport implements LarkTransport {
       }
     }
 
+    // Added for lark-connector: a message with an id is sent here and not by the SDK, so that a repeat of
+    // it can be told. What becomes of it when its target is gone must not depend on that: the SDK posts
+    // it to the chat, and so does this.
+    if (request.uuid && request.replyTo && this.sdkWouldSend(request)) {
+      try {
+        return await sendMessageViaRaw(this.requireRawClient(), request);
+      } catch (err) {
+        if (!isReplyTargetGone(err)) throw err;
+        console.error(`[lark-transport] reply target ${request.replyTo} is gone; the message is posted to the chat`);
+        return await this.postToChat(request);
+      }
+    }
     return await sendMessageViaRaw(this.requireRawClient(), request);
+  }
+
+  /** Added for lark-connector: text and cards are what the SDK sends when the message carries no id. */
+  private sdkWouldSend(request: LarkTransportSendRequest): boolean {
+    return !request.forceRaw && Boolean(this.sdkChannel?.send) && ('text' in request.input || 'card' in request.input);
+  }
+
+  /** Added for lark-connector: the message on its own in the chat, after the one it answered turned out to be gone. */
+  private async postToChat(request: LarkTransportSendRequest): Promise<LarkTransportSendResult> {
+    const { replyTo: _gone, replyInThread: _thread, threadAnchors: _asked, threadId: _topic, ...toChat } = request;
+    return await sendMessageViaRaw(this.requireRawClient(), {
+      ...toChat,
+      // An id Feishu has seen with a reply it refused is not offered again with another request.
+      ...(request.uuid ? { uuid: createHash('sha256').update(`${request.uuid}:chat`).digest('hex').slice(0, 32) } : {}),
+    });
   }
 
   async getChatMembers(chatId: string): Promise<LarkChatMember[]> {

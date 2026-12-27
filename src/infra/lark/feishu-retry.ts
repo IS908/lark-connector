@@ -49,8 +49,9 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function retryExhaustedError(label: string, attempts: number, err: unknown): Error {
+function retryExhaustedError(label: string, attempts: number, err: unknown, earlier: unknown[] = []): Error {
   const wrapped = new Error(`${label} failed after ${attempts} attempts: ${errorMessage(err)}`) as Error & {
+    earlierErrors?: unknown[];
     code?: unknown;
     status?: unknown;
     response?: unknown;
@@ -58,6 +59,10 @@ function retryExhaustedError(label: string, attempts: number, err: unknown): Err
     cause?: unknown;
   };
   wrapped.cause = err;
+  // Added for lark-connector: the error only tells of the last try. A caller that must know whether the
+  // request may have arrived needs the earlier ones too: the first can have reached Feishu and lost its
+  // answer, and the ones after it found no network at all.
+  if (earlier.length) wrapped.earlierErrors = earlier;
 
   if (typeof err === 'object' && err !== null) {
     const original = err as any;
@@ -179,6 +184,7 @@ export async function withFeishuRetry<T>(
   const baseDelayMs = positiveInt(options.baseDelayMs, appConfig.feishuApiRetryBaseDelayMs);
   const timeoutMs = positiveInt(options.timeoutMs, appConfig.feishuApiTimeoutMs);
   let lastErr: unknown;
+  const earlier: unknown[] = []; // Added for lark-connector, see retryExhaustedError.
 
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
@@ -190,6 +196,7 @@ export async function withFeishuRetry<T>(
       lastErr = err;
       if (isFeishuTimeoutError(err) && options.retryTimeout === false) throw err;
       if (!isRetryableFeishuError(err) || attempt >= attempts) break;
+      earlier.push(err);
 
       const delay = baseDelayMs * 2 ** (attempt - 1);
       console.error(
@@ -202,7 +209,7 @@ export async function withFeishuRetry<T>(
   if (!isRetryableFeishuError(lastErr)) {
     throw lastErr;
   }
-  throw retryExhaustedError(label, attempts, lastErr);
+  throw retryExhaustedError(label, attempts, lastErr, earlier);
 }
 
 export const feishuApiCall = withFeishuRetry;
