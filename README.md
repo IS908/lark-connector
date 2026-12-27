@@ -99,6 +99,7 @@ lark-agent stop           # 停止；等不到它退出时可以加 --force
 
 **5. 配允许名单。** 名单为空时，任何能找到机器人的人都可以对话，而 agent 以你的身份在本机运行。
 `install.sh` 里选了「把自己加入允许名单」的话这一步已经做完。否则启动后先在飞书里给机器人发 `/access add user <你的 open_id>`，之后只有名单里的人和群能用。
+要让一个群能用，不必去查群的 id：把机器人拉进群，在群里 @ 它发 `/access add chat current`，`current` 就是这个群（免 @ 用 `/access add no-mention current`）。前提是你自己在「允许的用户」里，否则这条指令在还没加进名单的群里到不了机器人。
 
 其他：
 
@@ -126,7 +127,7 @@ lark-agent stop           # 停止；等不到它退出时可以加 --force
 | `/memory` | 查看机器人记住的关于你的内容，每行带编号 |
 | `/forget <编号>` | 删除一条记忆；加 `--private` 删私密层的，加 `--rule` 同时加入隐私规则 |
 | `/stop` | 终止正在运行的这一轮 |
-| `/access` | 查看或修改名单，仅 owner |
+| `/access` | 查看或修改名单，仅 owner。在群里可以用 `current` 代替这个群的 id：`/access add chat current` |
 | `/help` | 指令说明 |
 
 ## 一条消息里切换并提问
