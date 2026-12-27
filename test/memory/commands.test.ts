@@ -175,6 +175,30 @@ test('/forget removes exactly one line; --rule adds it to the private rules; an 
   assert.match((await run(`/forget ${target.hash}`, { senderId: 'ou_bob' })).reply, /没有找到/, 'one user cannot delete another user\'s line');
 });
 
+test('/memory says when this conversation has turns that could not be archived yet, and why', async () => {
+  const { memory, buffer, run } = await setup(async () => okRun('s', 'ok'));
+  assert.doesNotMatch((await run('/memory')).reply, /归档/, 'nothing to say while nothing waits');
+  memory.recordUserMessage(msg({ text: 'plan A or B?' }));
+  assert.doesNotMatch((await run('/memory')).reply, /归档/, 'turns that simply wait for the conversation to go quiet are the normal state');
+
+  const now = Date.now();
+  buffer.archiveState = () => ({ pending: 3, waitingFor: 'no network' });
+  const waiting = (await run('/memory')).reply;
+  assert.match(waiting, /3 条消息等待归档/);
+  assert.match(waiting, /联网/);
+
+  buffer.archiveState = () => ({ pending: 3, lastFailure: { at: now - 12 * 60_000, reason: 'Antigravity: timeout (no result within 300s)' }, nextAttemptAt: now + 18 * 60_000 });
+  const failed = (await run('/memory')).reply;
+  assert.match(failed, /3 条消息等待归档/);
+  assert.match(failed, /12 分钟前/);
+  assert.match(failed, /Antigravity: timeout/);
+  assert.match(failed, /18 分钟后/);
+  assert.match(failed, /\/flush/);
+  // Another conversation is told nothing about this one.
+  buffer.archiveState = (chatId: string) => (chatId === 'oc_1' ? { pending: 3, waitingFor: 'no network' } : { pending: 0 });
+  assert.doesNotMatch((await run('/memory', { chatId: 'oc_other' })).reply, /归档/);
+});
+
 test('memory disabled: /flush, /memory, /forget say so; /new still works', async () => {
   const { kit, run } = await setup(async () => okRun('s', 'x'), { env: { LARK_MEMORY_ENABLED: 'false' } });
   for (const text of ['/flush', '/memory', '/forget ab12cd34']) assert.match((await run(text)).reply, /记忆功能未开启/);

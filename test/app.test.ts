@@ -318,3 +318,13 @@ test('a file is uploaded from a copy in a directory of the connector\'s own, whi
   await until(() => fs.readdirSync(outbox).length === 0, 'copy removed');
   assert.ok(protectedPaths(appConfig).includes(outbox));
 });
+
+test('automatic archiving waits for the network by the same switch as the watch on the connection', async () => {
+  const gateOf = (app: App): unknown => (app.memory!.buffer as unknown as { gate: unknown }).gate;
+  const build = (connectionWatch: boolean): Promise<App> => createApp({
+    config: { ...appConfig, defaultAgent: 'a', agentRulesFile: null, progressMaxUpdates: 0, connectionWatch },
+    adapters: [fakeAdapter('a')], spawn: replyAgent, log: () => {},
+  });
+  assert.notEqual(gateOf(await build(true)), null);
+  assert.equal(gateOf(await build(false)), null);
+});

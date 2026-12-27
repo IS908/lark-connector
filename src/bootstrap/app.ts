@@ -30,6 +30,8 @@ import { sweepInbox } from '../infra/lark/resource-governance.js';
 import { accessControlStore, type AccessControlStore } from '../infra/lark/runtime-access-control.js';
 import { BufferJournal } from '../infra/memory/buffer-journal.js';
 import { ConversationBuffer } from '../infra/memory/buffer.js';
+import { createFlushGate } from '../infra/memory/flush-gate.js';
+import { feishuReachable } from '../infra/lark/connection-watch.js';
 import { MemoryStore } from '../infra/memory/file.js';
 import { ChatDefaultsStore } from '../infra/store/chat-defaults.js';
 import { FileSessionStore } from '../infra/store/session-store.js';
@@ -93,7 +95,12 @@ export async function createApp(opts: AppOptions): Promise<App> {
     const store = new MemoryStore(config.memoriesDir);
     // Inside the memory directory: protected the way the memory files are, which holds for an agent whose
     // sandbox can deny reads and for no other.
-    const buffer = new ConversationBuffer({ journal: new BufferJournal(path.join(config.memoriesDir, '.buffer'), log) });
+    const buffer = new ConversationBuffer({
+      journal: new BufferJournal(path.join(config.memoriesDir, '.buffer'), log),
+      // An automatic archive waits for a machine that is awake and online. Off together with the
+      // watch on the connection: both go by the same probe, and where that one is no use, neither is this.
+      ...(config.connectionWatch ? { gate: createFlushGate({ reachable: feishuReachable }) } : {}),
+    });
     const service = new MemoryService({ config, store, buffer, runner, registry, sessions, log });
     service.start();
     memory = { service, store, buffer };

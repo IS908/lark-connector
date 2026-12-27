@@ -49,7 +49,8 @@ export function networkFingerprint(interfaces: NodeJS.Dict<os.NetworkInterfaceIn
   return found.sort().join(',');
 }
 
-async function feishuReachable(): Promise<boolean> {
+/** Whether Feishu answers at all. Also what tells an automatic archive that the machine has a network. */
+export async function feishuReachable(): Promise<boolean> {
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), PROBE_TIMEOUT_MS);
   try {

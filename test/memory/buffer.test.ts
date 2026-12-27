@@ -9,6 +9,7 @@ import {
   type BufferedMessage,
   type ConversationFlushRequest,
 } from '../../src/infra/memory/buffer.js';
+import type { FlushGate } from '../../src/infra/memory/flush-gate.js';
 
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -180,7 +181,7 @@ test('a failed flush keeps the messages and re-arms the timer', withFakeTimers(a
     assert.equal(requests.length, 2);
     assert.equal(requests[1].reason, 'auto');
     assert.deepEqual(texts(buffer, 'oc_retry'), ['one', 'two']);
-    assert.ok(logged.some((line) => line.includes('Flush failed')), 'an automatic flush failure is logged, not thrown');
+    assert.ok(logged.some((line) => /flush failed/.test(line)), 'an automatic flush failure is logged, not thrown');
 
     // The next automatic attempt succeeds and empties the buffer; no timer is left behind.
     failing = false;
@@ -522,5 +523,377 @@ test('a flush that worked, whoever asked for it, ends the count of failures', wi
     buffer.stop();
   } finally {
     console.error = original;
+  }
+}));
+
+// ---- Added for lark-connector: archiving waits for a machine that is awake and online ----
+
+const MINUTE = 60_000;
+
+/** A buffer on a clock the test moves, with a gate the test answers for. */
+function gated(t: { after(fn: () => void): void }, over: { online?: () => boolean; disturbed?: () => string | null } = {}) {
+  const lines = captureStderr(t);
+  const clock = { now: 1_800_000_000_000 };
+  const watches = { started: 0, stopped: 0 };
+  const probes = { count: 0 };
+  const gate: FlushGate = {
+    online: async () => { probes.count++; return over.online ? over.online() : true; },
+    watch: () => {
+      watches.started++;
+      let done = false;
+      const stop = (): void => { if (!done) { done = true; watches.stopped++; } };
+      return { stop, disturbed: async () => { stop(); return over.disturbed ? over.disturbed() : null; } };
+    },
+  };
+  const buffer = new ConversationBuffer({ gate, now: () => clock.now });
+  const attempts: number[] = [];
+  const state = { failing: false };
+  buffer.setFlushHandler(async () => {
+    attempts.push(clock.now);
+    if (state.failing) throw new Error('Antigravity: timeout (no result within 300s)');
+    return { summary: 'ok' };
+  });
+  /** Time passes with the machine awake: the timers and the clock move together, a few seconds at a time. */
+  const pass = async (ms: number): Promise<void> => {
+    for (let left = ms; left > 0; left -= 10_000) {
+      const step = Math.min(left, 10_000);
+      clock.now += step;
+      mock.timers.tick(step);
+      await settle();
+    }
+  };
+  /** The lid is closed for `ms`: the clock moves on, the timers do not. */
+  const sleep = (ms: number): void => { clock.now += ms; };
+  return { buffer, attempts, state, lines, clock, watches, probes, pass, sleep };
+}
+const period = (): number => appConfig.inactivityHours * HOUR_MS;
+
+test('a flush that comes due while there is no network waits for it, and is no failure', withFakeTimers(async () => {
+  const t = { after: (fn: () => void) => cleanup.push(fn) };
+  const cleanup: Array<() => void> = [];
+  try {
+    let online = false;
+    const { buffer, attempts, lines, pass } = gated(t, { online: () => online });
+    buffer.record('oc_offline', message('one'));
+    await pass(period());
+    assert.equal(attempts.length, 0, 'nothing is started with no network');
+    assert.equal(buffer.archiveState('oc_offline').waitingFor, 'no network');
+    // Looked at again after a minute, then after two.
+    await pass(MINUTE);
+    await pass(2 * MINUTE);
+    assert.equal(attempts.length, 0);
+    assert.equal(lines.filter((line) => /put off/.test(line)).length, 1, 'said once, not at every look');
+    online = true;
+    await pass(4 * MINUTE);
+    assert.equal(attempts.length, 1, 'started once the network is back');
+    assert.deepEqual(buffer.getMessages('oc_offline'), []);
+    assert.equal(lines.filter((line) => /flush failed/.test(line)).length, 0);
+    buffer.stop();
+  } finally {
+    cleanup.forEach((fn) => fn());
+  }
+}));
+
+test('a flush whose time came while the machine slept is not started the moment it wakes, but a minute later', withFakeTimers(async () => {
+  const cleanup: Array<() => void> = [];
+  try {
+    const { buffer, attempts, probes, pass, sleep } = gated({ after: (fn) => cleanup.push(fn) });
+    buffer.record('oc_asleep', message('one'));
+    await pass(period() - MINUTE);
+    sleep(8 * HOUR_MS);
+    // What is left of the timer runs out right after the wake-up: by the clock it is hours late.
+    await pass(MINUTE);
+    assert.equal(attempts.length, 0, 'the network is not up yet at that moment, whatever a probe says');
+    assert.equal(probes.count, 0);
+    assert.equal(buffer.archiveState('oc_asleep').waitingFor, 'the machine was asleep');
+    await pass(MINUTE - 1);
+    assert.equal(attempts.length, 0);
+    await pass(1);
+    assert.equal(attempts.length, 1);
+    buffer.stop();
+  } finally {
+    cleanup.forEach((fn) => fn());
+  }
+}));
+
+test('a probe that never gets through does not keep a conversation from being archived for ever', withFakeTimers(async () => {
+  const cleanup: Array<() => void> = [];
+  try {
+    // A network on which the probe's address is blocked, say: the summary itself may work all the same.
+    const { buffer, attempts, pass } = gated({ after: (fn) => cleanup.push(fn) }, { online: () => false });
+    buffer.record('oc_blocked', message('one'));
+    await pass(period());
+    await pass(30 * MINUTE);
+    assert.equal(attempts.length, 0, 'half an hour is waited');
+    await pass(30 * MINUTE);
+    assert.equal(attempts.length, 1, 'then it is tried regardless');
+    buffer.stop();
+  } finally {
+    cleanup.forEach((fn) => fn());
+  }
+}));
+
+test('a message that arrives while the network is looked for starts the quiet period over', withFakeTimers(async () => {
+  const cleanup: Array<() => void> = [];
+  try {
+    let answer!: (online: boolean) => void;
+    const lines = captureStderr({ after: (fn) => cleanup.push(fn) });
+    const gate: FlushGate = {
+      online: () => new Promise<boolean>((resolve) => { answer = resolve; }),
+      watch: () => ({ stop() {}, disturbed: async () => null }),
+    };
+    const buffer = new ConversationBuffer({ gate });
+    let attempts = 0;
+    buffer.setFlushHandler(async () => { attempts++; return { summary: 'ok' }; });
+    buffer.record('oc_race', message('one'));
+    mock.timers.tick(period());
+    await settle();
+    buffer.record('oc_race', message('two'));
+    answer(true);
+    await settle();
+    assert.equal(attempts, 0, 'the conversation is going on: nothing is archived now');
+    mock.timers.tick(period() - 1);
+    await settle();
+    assert.equal(attempts, 0);
+    mock.timers.tick(1);
+    await settle();
+    answer(true);
+    await settle();
+    assert.equal(attempts, 1);
+    assert.equal(lines.filter((line) => /flush failed/.test(line)).length, 0);
+    buffer.stop();
+  } finally {
+    cleanup.forEach((fn) => fn());
+  }
+}));
+
+test('a flush that failed because the machine slept or lost its network under it is tried again within a minute, not a quarter of an hour later', withFakeTimers(async () => {
+  const cleanup: Array<() => void> = [];
+  try {
+    let disturbed: string | null = 'the machine was asleep meanwhile';
+    const { buffer, attempts, state, watches, pass } = gated({ after: (fn) => cleanup.push(fn) }, { disturbed: () => disturbed });
+    state.failing = true;
+    buffer.record('oc_disturbed', message('one'));
+    await pass(period());
+    assert.equal(attempts.length, 1);
+    await pass(MINUTE - 1);
+    assert.equal(attempts.length, 1);
+    await pass(1);
+    assert.equal(attempts.length, 2, 'a minute later');
+    await pass(2 * MINUTE);
+    assert.equal(attempts.length, 3, 'then twice as long: a machine that keeps dropping out does not get a summary run a minute');
+    // The same failure with the machine awake and online all along is the agent's: that waits as before.
+    disturbed = null;
+    await pass(4 * MINUTE);
+    assert.equal(attempts.length, 4);
+    await pass(8 * MINUTE);
+    assert.equal(attempts.length, 4, 'not after minutes any more');
+    state.failing = false;
+    await pass(period());
+    assert.deepEqual(buffer.getMessages('oc_disturbed'), []);
+    assert.equal(watches.stopped, watches.started, 'every run that was watched is let go of');
+    buffer.stop();
+  } finally {
+    cleanup.forEach((fn) => fn());
+  }
+}));
+
+test('a failed automatic flush is one line in the log: why, what got in its way, and when it is tried again', withFakeTimers(async () => {
+  const cleanup: Array<() => void> = [];
+  try {
+    const { buffer, state, lines, pass } = gated({ after: (fn) => cleanup.push(fn) }, { disturbed: () => 'the network was gone' });
+    state.failing = true;
+    buffer.record('oc_line', message('a secret plan'));
+    buffer.record('oc_line', message('another line'));
+    await pass(period());
+    const failed = lines.filter((line) => /flush failed/.test(line));
+    assert.deepEqual(failed, ['[buffer] automatic flush failed for chat oc_line (2 messages): Antigravity: timeout (no result within 300s); the network was gone; next attempt in 1min']);
+    assert.doesNotMatch(lines.join('\n'), /secret plan/);
+    buffer.stop();
+  } finally {
+    cleanup.forEach((fn) => fn());
+  }
+}));
+
+test('without a gate the failure is one line too, and the waits are the ones there were', withFakeTimers(async () => {
+  const cleanup: Array<() => void> = [];
+  try {
+    const lines = captureStderr({ after: (fn) => cleanup.push(fn) });
+    const buffer = new ConversationBuffer();
+    buffer.setFlushHandler(async () => { throw Object.assign(new Error('boom\n  at somewhere'), { response: { status: 502 } }); });
+    buffer.record('oc_plain', message('one'));
+    mock.timers.tick(period());
+    await settle();
+    assert.deepEqual(lines.filter((line) => /flush failed/.test(line)), ['[buffer] automatic flush failed for chat oc_plain (1 messages): boom at somewhere (HTTP 502); next attempt in 15min']);
+    buffer.stop();
+  } finally {
+    cleanup.forEach((fn) => fn());
+  }
+}));
+
+test('what is waiting to be archived, why, and since which failure can be asked for', withFakeTimers(async () => {
+  const cleanup: Array<() => void> = [];
+  try {
+    const { buffer, state, clock, pass } = gated({ after: (fn) => cleanup.push(fn) });
+    assert.deepEqual(buffer.archiveState('oc_state'), { pending: 0 });
+    buffer.record('oc_state', message('one'));
+    assert.deepEqual(buffer.archiveState('oc_state'), { pending: 1 });
+    state.failing = true;
+    await pass(period());
+    const failedAt = clock.now;
+    assert.deepEqual(buffer.archiveState('oc_state'), {
+      pending: 1,
+      lastFailure: { at: failedAt, reason: 'Antigravity: timeout (no result within 300s)' },
+      nextAttemptAt: failedAt + 15 * MINUTE,
+    });
+    state.failing = false;
+    await pass(15 * MINUTE);
+    assert.deepEqual(buffer.archiveState('oc_state'), { pending: 0 }, 'a flush that worked leaves nothing to tell');
+    buffer.stop();
+  } finally {
+    cleanup.forEach((fn) => fn());
+  }
+}));
+
+test('with no network the first look comes a minute later, the next after two', withFakeTimers(async () => {
+  const cleanup: Array<() => void> = [];
+  try {
+    const { buffer, probes, pass } = gated({ after: (fn) => cleanup.push(fn) }, { online: () => false });
+    buffer.record('oc_looks', message('one'));
+    await pass(period());
+    assert.equal(probes.count, 1);
+    await pass(MINUTE - 10_000);
+    assert.equal(probes.count, 1);
+    await pass(10_000);
+    assert.equal(probes.count, 2, 'after one minute');
+    await pass(MINUTE);
+    assert.equal(probes.count, 2);
+    await pass(MINUTE);
+    assert.equal(probes.count, 3, 'then after two');
+    buffer.stop();
+  } finally {
+    cleanup.forEach((fn) => fn());
+  }
+}));
+
+test('a timer that is a few seconds late is not taken for a sleep; one that is most of a minute late is', withFakeTimers(async () => {
+  const cleanup: Array<() => void> = [];
+  try {
+    const busy = gated({ after: (fn) => cleanup.push(fn) });
+    busy.buffer.record('oc_busy', message('one'));
+    await busy.pass(period() - 10_000);
+    busy.sleep(20_000); // a machine under load, not a closed lid
+    await busy.pass(10_000);
+    assert.equal(busy.attempts.length, 1);
+    busy.buffer.stop();
+
+    const slept = gated({ after: (fn) => cleanup.push(fn) });
+    slept.buffer.record('oc_slept', message('one'));
+    await slept.pass(period() - 10_000);
+    slept.sleep(40_000);
+    await slept.pass(10_000);
+    assert.equal(slept.attempts.length, 0);
+    slept.buffer.stop();
+  } finally {
+    cleanup.forEach((fn) => fn());
+  }
+}));
+
+test('a message that arrives while a flush is put off ends the waiting: the next time is a new one, said again and looked at from the start', withFakeTimers(async () => {
+  const cleanup: Array<() => void> = [];
+  try {
+    let online = false;
+    const { buffer, attempts, lines, probes, pass } = gated({ after: (fn) => cleanup.push(fn) }, { online: () => online });
+    buffer.record('oc_again', message('one'));
+    await pass(period());
+    await pass(MINUTE);
+    assert.equal(buffer.archiveState('oc_again').waitingFor, 'no network');
+    // The person is back and writes: the conversation goes on, nothing waits for a network any more.
+    online = true;
+    buffer.record('oc_again', message('two'));
+    assert.deepEqual(buffer.archiveState('oc_again'), { pending: 2 });
+    await pass(period() - MINUTE);
+    assert.equal(attempts.length, 0, 'a whole quiet period from the new message');
+    // The next night: offline again when the time comes.
+    online = false;
+    const before = probes.count;
+    await pass(MINUTE);
+    assert.equal(lines.filter((line) => /put off/.test(line)).length, 2, 'the second time is said too');
+    await pass(MINUTE);
+    assert.equal(probes.count, before + 2, 'and looked at again after one minute, not after four');
+    buffer.stop();
+  } finally {
+    cleanup.forEach((fn) => fn());
+  }
+}));
+
+test('a manual flush that fails while an automatic one is put off ends the waiting too', withFakeTimers(async () => {
+  const cleanup: Array<() => void> = [];
+  try {
+    const { buffer, state, pass } = gated({ after: (fn) => cleanup.push(fn) }, { online: () => false });
+    buffer.record('oc_manual', message('one'));
+    await pass(period());
+    assert.equal(buffer.archiveState('oc_manual').waitingFor, 'no network');
+    state.failing = true;
+    await assert.rejects(() => buffer.flushNow('oc_manual', { reason: 'manual' }));
+    assert.equal(buffer.archiveState('oc_manual').waitingFor, undefined, 'what is armed now is a whole quiet period, not a wait for the network');
+    buffer.stop();
+  } finally {
+    cleanup.forEach((fn) => fn());
+  }
+}));
+
+test('a message that arrives while a flush runs keeps the conversation going: when that flush fails, the next comes a quiet period later, not a minute later', withFakeTimers(async () => {
+  const cleanup: Array<() => void> = [];
+  try {
+    const lines = captureStderr({ after: (fn) => cleanup.push(fn) });
+    const clock = { now: 1_800_000_000_000 };
+    let fail!: (err: Error) => void;
+    const gate: FlushGate = { online: async () => true, watch: () => ({ stop() {}, disturbed: async () => 'the network was gone' }) };
+    const buffer = new ConversationBuffer({ gate, now: () => clock.now });
+    let attempts = 0;
+    buffer.setFlushHandler(() => { attempts++; return new Promise((_, reject) => { fail = reject; }); });
+    const pass = async (ms: number): Promise<void> => {
+      for (let left = ms; left > 0; left -= 10_000) { const step = Math.min(left, 10_000); clock.now += step; mock.timers.tick(step); await settle(); }
+    };
+    buffer.record('oc_talking', message('one'));
+    await pass(period());
+    assert.equal(attempts, 1);
+    buffer.record('oc_talking', message('two'));
+    fail(new Error('Antigravity: timeout (no result within 300s)'));
+    await settle();
+    assert.match(lines.join('\n'), /next attempt in 3h/);
+    await pass(period() - 10_000);
+    assert.equal(attempts, 1);
+    await pass(10_000);
+    assert.equal(attempts, 2);
+    buffer.stop();
+  } finally {
+    cleanup.forEach((fn) => fn());
+  }
+}));
+
+test('after a flush that worked nothing of the earlier failure is told, also once new turns wait', withFakeTimers(async () => {
+  const cleanup: Array<() => void> = [];
+  try {
+    const { buffer, state, pass } = gated({ after: (fn) => cleanup.push(fn) });
+    buffer.record('oc_healed', message('one'));
+    state.failing = true;
+    await pass(period());
+    assert.ok(buffer.archiveState('oc_healed').lastFailure);
+    state.failing = false;
+    await pass(15 * MINUTE);
+    buffer.record('oc_healed', message('two'));
+    assert.deepEqual(buffer.archiveState('oc_healed'), { pending: 1 });
+    // The same after the chat was cleared with a failure on record.
+    state.failing = true;
+    await pass(period());
+    buffer.clear('oc_healed');
+    buffer.record('oc_healed', message('three'));
+    assert.deepEqual(buffer.archiveState('oc_healed'), { pending: 1 });
+    buffer.stop();
+    assert.equal(buffer.archiveState('oc_healed').nextAttemptAt, undefined);
+  } finally {
+    cleanup.forEach((fn) => fn());
   }
 }));
