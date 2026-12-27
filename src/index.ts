@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { LarkChannel as SdkLarkChannel } from '@larksuite/channel';
 import { chatAreas } from './app/agent-turn-runner.js';
 import { createApp } from './bootstrap/app.js';
+import { noticeUnexpectedEnd, type ExitNotice } from './bootstrap/exit-notice.js';
 import { appConfig } from './config.js';
 import { killAllAgentProcesses } from './infra/agents/process-runner.js';
 import { acquireLarkInstanceLock } from './infra/lark/instance-lock.js';
@@ -14,6 +15,7 @@ const HOUSEKEEPING_INTERVAL_MS = 60 * 60 * 1000;
 const SHUTDOWN_WAIT_MS = 8_000;
 const JOB_DELIVERY_WAIT_MS = 5_000;
 const say = (line: string): void => { console.error(`[lark-connector] ${line}`); };
+let exitNotice: ExitNotice | null = null;
 
 async function main(): Promise<void> {
   const dryRun = process.argv.includes('--dry-run');
@@ -48,6 +50,8 @@ async function main(): Promise<void> {
 
   await app.housekeeping();
   setInterval(() => { void app.housekeeping(); }, HOUSEKEEPING_INTERVAL_MS).unref();
+  // From here on the process is meant to stay until it is told to stop; an end that comes otherwise is said.
+  exitNotice = noticeUnexpectedEnd(process, say);
 
   let sdkChannel: Pick<SdkLarkChannel, 'disconnect'> | null = null;
   let schedulerStarted = false;
@@ -67,6 +71,7 @@ async function main(): Promise<void> {
 
   registerLockCleanup(homeLock, ['SIGINT', 'SIGTERM', 'SIGHUP'], async () => {
     say('shutting down');
+    exitNotice?.expected();
     runtime.stop();
     // No new job runs from here on; what was waiting stays queued for the next start.
     app.jobs?.scheduler.stop();
@@ -99,5 +104,6 @@ async function main(): Promise<void> {
 main().catch((err) => {
   // Configuration errors name the variable, never its value.
   say(`fatal: ${err instanceof Error ? err.message : String(err)}`);
+  exitNotice?.expected();
   process.exit(1);
 });

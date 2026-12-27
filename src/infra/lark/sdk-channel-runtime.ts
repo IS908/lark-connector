@@ -57,6 +57,8 @@ export interface SdkRuntimeRetryController {
 }
 
 const DEFAULT_RETRY_DELAY_MS = 10_000;
+/** Added for lark-connector: how often the timer that keeps the process fires. It does nothing; a day is as good as any. */
+const HOLD_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const MAX_RETRY_DELAY_MS = 60_000;
 
 function retryDelay(options: SdkRuntimeRetryOptions, attempt: number, err: unknown): number {
@@ -141,6 +143,11 @@ export function startSdkChannelRuntimeWithRetry(
   let retryTimer: NodeJS.Timeout | null = null;
   let wakeRetry: (() => void) | null = null;
   let watch: { stop(): void } | null = null;
+  // Added for lark-connector. A runtime that was started is a reason for the process to stay, connected or
+  // not. Without this the only things that keep it are the socket and the SDK's reconnect timers: a forced
+  // reconnect that fails leaves neither, every other timer here and in the SDK is unreferenced, and the
+  // process ends, with exit code 0 and nothing in the log.
+  let hold: NodeJS.Timeout | null = setInterval(() => {}, HOLD_INTERVAL_MS);
 
   const waitForRetry = (delayMs: number) => new Promise<void>((resolve) => {
     if (delayMs <= 0 || stopped) {
@@ -218,6 +225,8 @@ export function startSdkChannelRuntimeWithRetry(
       wakeRetry = null;
       watch?.stop();
       watch = null;
+      if (hold) clearInterval(hold);
+      hold = null;
     },
   };
 }
