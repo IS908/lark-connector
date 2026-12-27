@@ -682,7 +682,7 @@ if [ -z "$owner_id" ]; then
 elif [ ! -e "$access_file" ]; then
   say "  3. 允许名单还是空的：启动后给机器人发 /access add user ${owner_id}"
 else
-  say "  3. 要让别人或某个群也能用：给机器人发 /access add user <open_id> 或 /access add chat <chat_id>。"
+  say "  3. 要让别人或某个群也能用：给机器人发 /access add user <open_id>；群则是在那个群里 @ 机器人发 /access add chat current。"
 fi
 
 [ "$doctor_failed" = 0 ] || exit 2

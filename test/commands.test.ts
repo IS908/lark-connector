@@ -239,6 +239,35 @@ test('/access rejects malformed input and an unset owner', async () => {
   assert.doesNotMatch((await noOwner.run('/access', 'on_union_id_1')).reply, /open_id 是/);
 });
 
+test('/access … current stands for the group the command is sent in', async () => {
+  const { access, handler } = await setup(async () => okRun('s', 'x'));
+  const inGroup = (text: string, chatId = 'oc_this_group') => handler.handle(parseCommand(text)!, { chatId, senderId: 'ou_owner', chatType: 'group', threadId: 'omt_topic' });
+  const added = (await inGroup('/access add chat current')).reply;
+  assert.match(added, /oc_this_group/, 'the reply names the id that was used');
+  await inGroup('/access add no-mention current');
+  await inGroup('/access remove chat CURRENT');
+  assert.deepEqual(access.calls.map((c) => [(c as { action: string }).action, (c as { list: string }).list, (c as { value: string }).value]), [
+    ['add', 'allowed_chat_ids', 'oc_this_group'],
+    ['add', 'group_no_mention_chat_ids', 'oc_this_group'],
+    ['remove', 'allowed_chat_ids', 'oc_this_group'],
+  ]);
+});
+
+test('/access … current is refused where there is no group to name, and for the user list', async () => {
+  const { access, handler, run } = await setup(async () => okRun('s', 'x'));
+  // A private chat is let in through the user list; listing its id as a group would let in nobody.
+  const inPrivate = (await run('/access add chat current', 'ou_owner')).reply;
+  assert.match(inPrivate, /群里/);
+  const inComment = (await handler.handle(parseCommand('/access add chat current')!, { chatId: 'doc:abc', senderId: 'ou_owner', chatType: 'doc_comment' })).reply;
+  assert.match(inComment, /群里/);
+  const forUser = (await handler.handle(parseCommand('/access add user current')!, { chatId: 'oc_g', senderId: 'ou_owner', chatType: 'group' })).reply;
+  assert.match(forUser, /ou_/);
+  assert.equal(access.calls.length, 0);
+  // Somebody else's `current` changes nothing either.
+  await handler.handle(parseCommand('/access add chat current')!, { chatId: 'oc_g', senderId: 'ou_user', chatType: 'group' });
+  assert.equal(access.calls.length, 0);
+});
+
 test('/help lists every command; invalid input explains itself', async () => {
   const { run } = await setup(async () => okRun('s', 'x'));
   const help = (await run('/help')).reply;

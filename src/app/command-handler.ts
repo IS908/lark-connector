@@ -67,7 +67,9 @@ const ACCESS_LISTS: Record<string, { list: AccessListName; label: string; prefix
   chat: { list: 'allowed_chat_ids', label: '允许的群', prefix: 'oc_' },
   'no-mention': { list: 'group_no_mention_chat_ids', label: '免 @ 的群', prefix: 'oc_' },
 };
-const ACCESS_USAGE = '用法：/access 查看名单；/access add|remove user <ou_…>；/access add|remove chat <oc_…>；/access add|remove no-mention <oc_…>。';
+/** Stands for the group the command is sent in, in place of its id. */
+const ACCESS_CURRENT = 'current';
+const ACCESS_USAGE = `用法：/access 查看名单；/access add|remove user <ou_…>；/access add|remove chat <oc_…>；/access add|remove no-mention <oc_…>。在群里可以用 ${ACCESS_CURRENT} 代替这个群的 id，例如 /access add chat ${ACCESS_CURRENT}。`;
 
 const UNSAFE_MODEL_NAME = `这个模型名不能用：模型名不能以 - 开头，不能包含控制字符，长度不超过 ${MAX_MODEL_NAME_LENGTH} 个字符。`;
 
@@ -542,14 +544,22 @@ export class CommandHandler {
 
     if (args.length === 0 || (args.length === 1 && args[0] === 'list')) return this.renderAccess(this.access.snapshot());
 
-    const [action, kind, value, ...extra] = args;
+    const [action, kind, given, ...extra] = args;
     const spec = ACCESS_LISTS[kind ?? ''];
-    if ((action !== 'add' && action !== 'remove') || !spec || !value || extra.length) return ACCESS_USAGE;
+    if ((action !== 'add' && action !== 'remove') || !spec || !given || extra.length) return ACCESS_USAGE;
+    let value = given;
+    // `current` is the group the command was sent in: its id is not something a user can look up in Feishu.
+    if (given.toLowerCase() === ACCESS_CURRENT) {
+      if (spec.prefix !== 'oc_') return `「${spec.label}」不能用 ${ACCESS_CURRENT}，请写出 ${spec.prefix} 开头的 id。`;
+      // A private chat is let in through the user list; its id in a list of groups would let in nobody.
+      if (ctx.chatType !== 'group' || !ctx.chatId.startsWith('oc_')) return `${ACCESS_CURRENT} 指发这条指令的群，只能在群里使用：到那个群里 @ 机器人发这条指令，或者在这里写出群的 id（oc_…）。`;
+      value = ctx.chatId;
+    }
     if (!value.startsWith(spec.prefix) || !/^[A-Za-z0-9_-]{4,128}$/.test(value)) return `${spec.label}的 id 应以 ${spec.prefix} 开头。${ACCESS_USAGE}`;
 
     const { changed, snapshot } = await this.access.mutate({ action, list: spec.list, value, updatedBy: ctx.senderId });
     const verb = action === 'add' ? '加入' : '移出';
-    return `${changed ? `已把 ${value} ${verb}「${spec.label}」。` : `「${spec.label}」没有变化。`}\n\n${this.renderAccess(snapshot)}`;
+    return `${changed ? `已把 ${value} ${verb}「${spec.label}」。` : `「${spec.label}」没有变化（${value}）。`}\n\n${this.renderAccess(snapshot)}`;
   }
 
   private renderAccess(snapshot: Record<AccessListName, string[]>): string {
