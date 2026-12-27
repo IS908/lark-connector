@@ -102,3 +102,13 @@ test('a picture that is a list item of its own leaves no empty bullet behind', (
   assert.deepEqual(shape(cards), ['markdown', 'img:img_a', 'markdown']);
   assert.deepEqual(elementsOf(cards).filter((el) => el.tag === 'markdown').map((el) => el.content), ['- first', '- last']);
 });
+
+test('code in a fenced block reaches the card as it was written, whatever dollar signs it holds', () => {
+  const code = ["grep -E '^foo$' file.txt", 'echo $$HOME', 'sed "s/a/$&b/"', 'echo $`x'];
+  const answer = `Steps:\n\n\`\`\`bash\n${code.join('\n')}\n\`\`\`\n\nThe closing remark TAIL.`;
+  for (const cards of [buildCards(answer), buildCards(`## Title\n\n${answer}`)]) {
+    const text = JSON.stringify(cards);
+    for (const line of code) assert.ok(text.includes(JSON.stringify(line).slice(1, -1)), `missing: ${line}`);
+    assert.equal(text.split('TAIL').length - 1, 1, 'nothing of the answer is repeated');
+  }
+});

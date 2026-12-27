@@ -92,15 +92,24 @@ export async function downloadInboundResource(
   transport: InboundDownloadTransport,
   request: ResourceDownloadRequest,
   options: InboundAttachmentDownloadOptions = {},
+  /** Added for lark-connector: told why, when nothing was downloaded. */
+  onFailure?: (reason: string) => void,
 ): Promise<string | undefined> {
   const log = options.log ?? debugLog;
+  // Added for lark-connector: a time limit on the request itself. Without one, a request that gets no
+  // answer (the lid was closed, the network changed) holds the whole chat: the channel hands over one
+  // message of a chat at a time, and this runs before the message is queued.
+  const timeoutMs = positiveOr(options.timeoutMs, appConfig.downloadTimeoutMs);
   try {
-    const data = await transport.downloadResource(
-      request.messageId,
-      request.fileKey,
-      request.resourceType,
+    const data = await withTimeout(
+      transport.downloadResource(request.messageId, request.fileKey, request.resourceType),
+      timeoutMs,
+      `inbound ${request.resourceType} download`,
     );
-    if (!data) return undefined;
+    if (!data) {
+      onFailure?.('download failed: empty response');
+      return undefined;
+    }
 
     const filePath = path.join(chatInboxDir(options, request.chatId), request.fileName);
     await (options.writeResource ?? writeSdkResource)(data, filePath, {
@@ -111,6 +120,7 @@ export async function downloadInboundResource(
     return filePath;
   } catch (err) {
     log(`${request.logPrefix} Failed to download ${request.resourceType} ${request.fileKey}: ${err}`);
+    onFailure?.(describeFileDownloadFailure(err, options.maxBytes ?? appConfig.downloadMaxBytes, timeoutMs));
     return undefined;
   }
 }
@@ -126,6 +136,7 @@ export async function addSdkImageDownloads(
   if (imageResources.length === 0) return;
 
   const downloads: Array<{ path: string; fileKey: string }> = [];
+  const errors: string[] = [];
   for (const resource of imageResources) {
     const fileKey = resource.fileKey!;
     const safeName = safeResourceName(resource.fileName ?? 'image.png', fileKey);
@@ -136,11 +147,14 @@ export async function addSdkImageDownloads(
       resourceType: 'image',
       fileName: `${optionNow(options)}-${fileKey}-${safeName}`,
       logPrefix: '[sdk-channel]',
-    }, options);
+    }, options, (reason) => errors.push(oneLineText(`${safeResourceName(resource.fileName ?? 'image', 'image')}: ${reason}`, 300)));
     if (downloaded) downloads.push({ path: downloaded, fileKey });
   }
 
   setDownloadedImagePaths(message, downloads);
+  // Added for lark-connector: an image that did not arrive is said, like a file. Otherwise the agent
+  // answers as if nothing had been attached.
+  if (errors.length > 0) message.attachmentErrors = [...(message.attachmentErrors ?? []), ...errors];
 }
 
 function positiveOr(value: number | undefined, fallback: number): number {

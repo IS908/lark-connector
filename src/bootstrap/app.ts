@@ -139,18 +139,22 @@ export async function createApp(opts: AppOptions): Promise<App> {
   // Pictures an answer names by a local path: checked as `send_message` checks a file, shown inside the answer.
   const inlineImages = inlineImageResolver({ protectedPaths: protectedPaths(config), chatAreas: chatAreas(config), stagingDir: outboxDir(config) });
 
+  // What waits for the network goes by the probe of the watch on the connection, and is off together with it:
+  // where that probe is no use, the waiting would be none either.
+  const online = config.connectionWatch ? { online: feishuReachable } : {};
+
   let jobs: App['jobs'] = null;
   if (config.cronEnabled) {
     const jobRunner = new JobRunner({
       config, runner, registry, log,
-      delivery: createJobDelivery({ sendReply, inlineImages, workDir: (job) => jobWorkDir(config.agentCwd, job.meta.id), log }),
+      delivery: createJobDelivery({ sendReply, inlineImages, workDir: (job) => jobWorkDir(config.agentCwd, job.meta.id), log, ...online }),
       inlineImages: true,
       loadRules: () => readOperatorRules(config.agentRulesFile),
       // The same rule that decides whether a message is accepted, applied to the job's creator and its chat at run time.
       mayRun: (job) => accessControlStore.allowsMessage(job.meta.created_by, job.meta.target_chat_id),
       followUp: (input) => registerJobFollowUp(sessions, input),
     });
-    jobs = { runner: jobRunner, scheduler: new JobScheduler({ config, jobRunner, log }) };
+    jobs = { runner: jobRunner, scheduler: new JobScheduler({ config, jobRunner, log, ...online }) };
   }
   const jobActions = jobs
     ? jobActionHandlers({
@@ -202,6 +206,7 @@ export async function createApp(opts: AppOptions): Promise<App> {
     revokeAck: (messageId) => revokeAckReactionWithTransport(channel.getLarkTransport(), channel.getAckReactions(), messageId, 'no-reply'),
     acknowledge: (message) => channel.acknowledge(message),
     ...(memory ? { memory: memory.service } : {}),
+    ...online,
     inlineImages,
     actionHandlers: [sendMessageHandler({
       sendReply,

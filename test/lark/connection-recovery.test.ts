@@ -56,6 +56,11 @@ test('a handshake that hangs is given up, so that the next attempt can be made',
   assert.ok(typeof options.handshakeTimeoutMs === 'number' && options.handshakeTimeoutMs > 0 && options.handshakeTimeoutMs <= 60_000);
 });
 
+test('a request to Feishu that gets no answer is given up: nothing the SDK sends waits for ever', () => {
+  const options = buildSdkChannelOptions();
+  assert.ok(typeof options.httpTimeoutMs === 'number' && options.httpTimeoutMs >= 10_000 && options.httpTimeoutMs <= 120_000, `httpTimeoutMs=${options.httpTimeoutMs}`);
+});
+
 test('the SDK keeps checking that the connection is there and makes a new one when it is not', async () => {
   const options = buildSdkChannelOptions();
   assert.equal(options.keepalive?.enabled, true);

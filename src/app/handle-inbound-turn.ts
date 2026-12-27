@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +13,7 @@ import type { InlineImageResolver } from '../infra/actions/inline-images.js';
 import type { LarkMessage } from '../infra/lark/lark-message.js';
 import type { ReplyRequest, ReplySendResult } from '../infra/lark/reply-sender.js';
 import { readOperatorRules } from './operator-rules.js';
+import { createPatience, networkFailureKind } from './send-patience.js';
 import type { AgentTurnRunner, TurnOutcome } from './agent-turn-runner.js';
 import type { CommandHandler } from './command-handler.js';
 import { ProgressReporter, renderProgressText, type ProgressHandle, type ProgressView } from './progress-reporter.js';
@@ -64,6 +66,14 @@ export interface InboundDeps {
    */
   inlineImages?: InlineImageResolver;
   log?: (line: string) => void;
+  /**
+   * Whether Feishu can be reached. An answer that could not be sent because the network was not there
+   * waits for this before it is sent again; without it the wait is by time alone.
+   */
+  online?: () => Promise<boolean>;
+  /** For tests: how the waits between two attempts to send an answer are spent, and the clock they go by. */
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
 }
 
 const MAX_ERROR_CHARS = 300;
@@ -106,6 +116,9 @@ function failureReply(outcome: TurnOutcome): string | null {
  * The two entry points the channel calls for an inbound message:
  * `intercept` (before the queue — in-chat commands) and `message` (inside the per-conversation queue).
  */
+/** Commands that may wait for an agent's summary: carried out in the background, so the chat is not held up meanwhile. */
+const SLOW_COMMANDS: ReadonlySet<string> = new Set(['agent-switch', 'compact', 'new', 'flush']);
+
 export function createInboundHandlers(deps: InboundDeps): {
   /**
    * True when the message was a command and is taken care of. `resume` sends the message on through the
@@ -137,6 +150,48 @@ export function createInboundHandlers(deps: InboundDeps): {
   };
   const safeSend = async (request: ReplyRequest): Promise<boolean> => (await sendForIds(request)) !== null;
 
+  /**
+   * Sends what a turn ends with — its answer, or the notice that it failed — and does not give up because
+   * the network was not there at that moment: a laptop is often between networks, or just awake, when a
+   * long turn ends. It waits until Feishu can be reached and sends again. Every part carries a fixed id of
+   * this one send, so a part that did arrive is not delivered a second time. Never throws; false when it
+   * was not delivered. Waiting holds this message's handler, and so the chat's next message, in order.
+   */
+  const sendPatiently = async (request: ReplyRequest, what: string): Promise<boolean> => {
+    const keyed: ReplyRequest = { ...request, idempotencyKey: `turn:${randomUUID()}` };
+    const patience = createPatience({ online: deps.online, sleep: deps.sleep, now: deps.now });
+    let waiting = false;
+    for (;;) {
+      let failure: unknown;
+      let text: string;
+      try {
+        const result = await deps.sendReply(keyed);
+        if (!result.isError) {
+          if (waiting) log(`[inbound] ${what} went out ${Math.round(patience.waitedMs() / 1000)}s late: the network was not there when it was ready`);
+          return true;
+        }
+        text = result.errorText ?? result.statusText;
+        failure = text;
+      } catch (err) {
+        text = err instanceof Error ? err.message : String(err);
+        failure = err;
+      }
+      const network = networkFailureKind(failure);
+      if (!network) {
+        log(`[inbound] reply failed: ${text}`);
+        return false;
+      }
+      if (!waiting) log(`[inbound] ${what} could not be sent (${clip(text)}); it is sent once the network is back`);
+      waiting = true;
+      const next = await patience.afterFailure(network);
+      if (next !== 'again') {
+        const why = next === 'too-long' ? 'there was no network for too long' : 'it may have arrived, and sending it again now could deliver it twice';
+        log(`[inbound] ${what} was not delivered: ${why} (${clip(text)})`);
+        return false;
+      }
+    }
+  };
+
   const routed = (message: LarkMessage, text: string): ReplyRequest => ({
     chat_id: message.chatId,
     text,
@@ -158,12 +213,17 @@ export function createInboundHandlers(deps: InboundDeps): {
     [...new Set([outcome.cwd, channel.dir, ...(outcome.grantedDirs ?? []), ...await chatInboxDirs(message.chatId)])]
   );
 
+  /** A comment thread takes no id for what is written into it, so a repeat there could not be told from a second answer: one attempt, as before. */
+  const endOfTurn = (message: LarkMessage, request: ReplyRequest, what: string): Promise<boolean> => (
+    isDocComment(message) ? safeSend(request) : sendPatiently(request, what)
+  );
+
   /**
    * Sends the agent's answer. The pictures it names by a local path are checked as files the turn asks
    * to send and go out inside the answer. Never at the read-only tier or in a comment thread, which
    * cannot send files either.
    */
-  const sendAnswer = async (request: ReplyRequest, channel: ActionChannel, message: LarkMessage, outcome: TurnOutcome): Promise<void> => {
+  const sendAnswer = async (request: ReplyRequest, channel: ActionChannel, message: LarkMessage, outcome: TurnOutcome): Promise<boolean> => {
     const resolved = deps.inlineImages && outcome.sandbox !== 'read-only' && !isDocComment(message)
       ? await deps.inlineImages(outcome.text, { cwd: outcome.cwd, ownDirs: await ownDirsOf(channel, message, outcome) }).catch((err) => {
           log(`[inbound] images of the answer to ${message.messageId} were not checked: ${err instanceof Error ? err.message : String(err)}`);
@@ -172,7 +232,8 @@ export function createInboundHandlers(deps: InboundDeps): {
       : null;
     try {
       if (resolved?.problems.length) log(`[inbound] ${resolved.problems.length} image(s) of the answer to ${message.messageId} not sent: ${resolved.problems.map((p) => clip(p)).join(' | ')}`);
-      await safeSend(resolved?.images.length ? { ...request, inlineImages: resolved.images } : request);
+      // The copies of the pictures stay until the answer is out, however long that takes.
+      return await endOfTurn(message, resolved?.images.length ? { ...request, inlineImages: resolved.images } : request, `the answer to ${message.messageId}`);
     } finally {
       await resolved?.cleanup();
     }
@@ -257,13 +318,13 @@ export function createInboundHandlers(deps: InboundDeps): {
         message.currentUserText = continueWith;
         await (resume ?? (() => handlers.message(message)))();
       };
-      if (command.kind !== 'agent-switch' && command.kind !== 'compact') {
+      if (!SLOW_COMMANDS.has(command.kind)) {
         await carryOut();
         return true;
       }
-      // A switch or a compaction can take minutes while the agent writes its summary. The channel hands over one
-      // message of a chat at a time, so waiting here would hold back everything else in the chat —
-      // including the /stop that is meant to cancel this very switch. It runs on its own instead.
+      // A switch, a compaction, /new or /flush can take minutes while an agent writes a summary. The channel
+      // hands over one message of a chat at a time, so waiting here would hold back everything else in the
+      // chat — including the /stop that is meant to cancel this very command. It runs on its own instead.
       const work: Promise<void> = carryOut()
         .catch((err) => log(`[inbound] switch failed: ${err instanceof Error ? err.message : String(err)}`))
         .finally(() => background.delete(work));
@@ -457,7 +518,9 @@ export function createInboundHandlers(deps: InboundDeps): {
             const name = outcome.side ? `[${outcome.agentId}]` : '';
             // The reply sender picks the form: short answers as plain text, structured ones as a card.
             // Only cards show the footer (agent:model · time · tokens); /agent tells the user the agent and model at any time.
-            await sendAnswer({ ...routed(message, `${name ? `${name}\n` : ''}${prefix}${outcome.text}`), runtimeFooter: runtimeFooter(outcome) }, actionChannel, message, outcome);
+            const delivered = await sendAnswer({ ...routed(message, `${name ? `${name}\n` : ''}${prefix}${outcome.text}`), runtimeFooter: runtimeFooter(outcome) }, actionChannel, message, outcome);
+            // Nothing will answer this message any more: it does not go on showing as being worked on.
+            if (!delivered) releaseAck();
             deps.memory?.recordBotReply(message.chatId, sessionThreadId(message), `${name ? `${name} ` : ''}${outcome.text}`);
             result = 'replied';
           }
@@ -467,7 +530,7 @@ export function createInboundHandlers(deps: InboundDeps): {
             if (outcome.failure !== 'aborted') log(`[inbound] no reply for ${message.messageId}: ${outcome.failure} ${clip(outcome.errorSummary)}`);
             releaseAck();
           } else {
-            await safeSend(routed(message, text));
+            if (!await endOfTurn(message, routed(message, text), `the notice that the turn for ${message.messageId} failed`)) releaseAck();
             result = 'replied';
           }
         }

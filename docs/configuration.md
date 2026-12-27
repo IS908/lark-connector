@@ -36,7 +36,7 @@
 | `LARK_PROGRESS_CARD` | `true` | 进度用卡片展示：一行状态，步骤收在可展开的面板里。需要应用有 cardkit:card:write 权限；建不了卡片时自动退回文本消息。已由 LARK_PROGRESS_MODE 取代：没有设置 LARK_PROGRESS_MODE 时，这里设 false 等于 LARK_PROGRESS_MODE=text。 |
 | `LARK_PROGRESS_MODE` | cot | 长任务的进度怎么展示。cot（默认）：飞书自带的「思考过程」气泡，每个步骤是气泡里的一项，结束后自动收起（这个接口飞书没有公开文档，不是每个租户和应用都能用；用不了时自动退回卡片，10 分钟后再试）；card：卡片，一行状态加可展开的步骤；text：一条不断改写的文本消息；off：不展示进度。 可选值：`cot`、`card`、`text`、`off`。 |
 | `LARK_PROGRESS_STEP_DETAIL` | `auto` | 进度卡片的步骤显示到什么程度。names：只显示工具名；commands：执行命令的步骤另外显示用了哪些程序（如 git status、npm test），参数全部不显示；detail：显示命令、路径、搜索词等摘要，显示前去掉识别得出的凭据（识别靠写法，不保证干净）。auto：单聊用 detail，群聊用 commands。 可选值：`auto`、`names`、`commands`、`detail`。 |
-| `LARK_CONNECTION_WATCH` | `true` | 电脑休眠醒来或换了网络之后，主动重建和飞书的长连接，不等旧连接自己超时。适合装在笔记本上的实例。设 false 关闭，连接仍会自行恢复，只是可能要等几分钟。记忆的自动归档也按同一个探测等电脑醒来并联网后再运行；设 false 时到点就运行。 |
+| `LARK_CONNECTION_WATCH` | `true` | 电脑休眠醒来或换了网络之后，主动重建和飞书的长连接，不等旧连接自己超时。适合装在笔记本上的实例。设 false 关闭，连接仍会自行恢复，只是可能要等几分钟。记忆的自动归档和定时任务也按同一个探测等电脑醒来并联网后再运行，发不出去的答复和任务报告按它等联网后补发；设 false 时到点就运行，补发只按时间间隔重试。 |
 | `LARK_ACK_EMOJI` | `MeMeMe` | 群里收到消息时加的确认表情，答复发出后撤掉。没有 @ 机器人的群消息（群在免 @ 名单里时）不在收到时加，等 agent 开始调用工具才加。留空关闭。 |
 | `LARK_DOC_COMMENT_ACK_EMOJI` | `THUMBSUP` | 文档评论里 @ 机器人后，加在那条评论上的确认表情。留空关闭。 |
 | `LARK_TEXT_CHUNK_LIMIT` | `4000` | 单条文本消息的最大字符数，超出自动分段。 |

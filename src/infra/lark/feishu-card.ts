@@ -303,12 +303,13 @@ function _optimizeMarkdownStyle(text: string, cardVersion = 2): string {
     r = r.replace(/(\|[^\n]*\n)\n(<br>\n)((?!#{4,5} )(?!\*\*))/gm, '$1$2$3');
     // 5. Restore code blocks with <br> wrapping
     codeBlocks.forEach((block, i) => {
-      r = r.replace(`${MARK}${i}___`, `\n<br>\n${block}\n<br>\n`);
+      // Changed for lark-connector: a function, so that `$'`, `$&` and `$$` in the code are not read as patterns.
+      r = r.replace(`${MARK}${i}___`, () => `\n<br>\n${block}\n<br>\n`);
     });
   } else {
     // 5. Restore code blocks without <br>
     codeBlocks.forEach((block, i) => {
-      r = r.replace(`${MARK}${i}___`, block);
+      r = r.replace(`${MARK}${i}___`, () => block);
     });
   }
 

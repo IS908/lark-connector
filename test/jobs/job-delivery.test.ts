@@ -4,20 +4,23 @@ import { createJobDelivery } from '../../src/app/job-delivery.js';
 import type { ReplyRequest, ReplySendResult } from '../../src/infra/lark/reply-sender.js';
 import { seedJob } from './kit.js';
 
-function setup(results: Array<Partial<ReplySendResult> | Error>) {
+function setup(results: Array<Partial<ReplySendResult> | Error>, over: { online?: () => Promise<boolean>; elapse?: boolean } = {}) {
   const sent: ReplyRequest[] = [];
   const sleeps: number[] = [];
   let i = 0;
+  let clock = 5_000_000;
   const delivery = createJobDelivery({
+    ...(over.online ? { online: over.online } : {}),
+    now: () => clock,
     sendReply: async (request) => {
       sent.push(request);
       const r = results[Math.min(i++, results.length - 1)];
       if (r instanceof Error) throw r;
       return { sentCount: 1, statusText: 'sent', ...r };
     },
-    sleep: async (ms) => { sleeps.push(ms); },
+    sleep: async (ms) => { sleeps.push(ms); if (over.elapse) clock += ms; },
   });
-  return { delivery, sent, sleeps };
+  return { delivery, sent, sleeps, advance: (ms: number) => { clock += ms; } };
 }
 
 test('a result is a card to the target chat, not a reply to anything; its footer names who ran it, the task it came from and what the conversation of the run holds', async () => {
@@ -73,6 +76,39 @@ test('an outcome that is not known (timeout, 5xx, dropped connection) is not sen
     assert.deepEqual([r.status, sent.length, sleeps.length], ['failed', 1, 0]);
     assert.ok(r.error);
   }
+});
+
+test('a report with a run id that failed on the network is sent again: its id keeps a repeat from arriving twice', async () => {
+  for (const failure of [Object.assign(new Error('getaddrinfo ENOTFOUND open.feishu.cn'), { code: 'ENOTFOUND' }), new Error('send message timed out after 30000ms'),
+    Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }), httpError(504),
+    { isError: true, errorText: 'Failed during rich split delivery after 1 message(s): socket hang up' }]) {
+    const { delivery, sent } = setup([failure as Error, {}]);
+    const r = await delivery.deliver(await seedJob({ runtime: { run_id: 'run-9' } }), { type: 'job_result', text: 'x' });
+    assert.deepEqual([r.status, sent.length], ['sent', 2], String((failure as Error).message ?? (failure as { errorText: string }).errorText));
+    assert.equal(sent[0].idempotencyKey, sent[1].idempotencyKey);
+  }
+});
+
+test('while Feishu cannot be reached the report waits; it goes out when it can be', async () => {
+  const answers = [false, false, true];
+  let looks = 0;
+  const { delivery, sent } = setup([Object.assign(new Error('getaddrinfo ENOTFOUND open.feishu.cn'), { code: 'ENOTFOUND' }), {}], { online: async () => answers[Math.min(looks++, 2)]! });
+  const r = await delivery.deliver(await seedJob({ runtime: { run_id: 'run-9' } }), { type: 'job_result', text: 'x' });
+  assert.deepEqual([r.status, sent.length, looks], ['sent', 2, 3]);
+});
+
+test('a report whose outcome is not known is not repeated once a repeat could arrive twice, and the reason says so', async () => {
+  const { delivery, sent } = setup([httpError(502)], { elapse: true });
+  const r = await delivery.deliver(await seedJob({ runtime: { run_id: 'run-9' } }), { type: 'job_result', text: 'x' });
+  assert.equal(r.status, 'failed');
+  assert.ok(sent.length > 3, `tried ${sent.length} times inside the hour`);
+  assert.match(r.error ?? '', /是否送达未知/);
+});
+
+test('a refusal is still final for a report with a run id', async () => {
+  const { delivery, sent } = setup([apiError(230001, 'invalid request parameter'), {}]);
+  const r = await delivery.deliver(await seedJob({ runtime: { run_id: 'run-9' } }), { type: 'job_result', text: 'x' });
+  assert.deepEqual([r.status, sent.length], ['failed', 1]);
 });
 
 test('a chat that no longer admits the bot is reported as gone', async () => {
