@@ -49,3 +49,36 @@ test('who is in a chat is asked of Feishu at most once in a while, and anything 
   now += 7 * 3_600_000;
   assert.deepEqual([await membership.left('oc_team', 'ou_alice'), await membership.left('oc_team', 'ou_carol')], [true, false]);
 });
+
+test('someone who joined the chat after its members were last read is not taken to have left: a miss is checked against a fresh answer', async () => {
+  let now = 5_000_000;
+  let reads = 0;
+  let roster = [{ id: 'ou_alice' }];
+  const membership = createChatMembership({ members: async () => { reads++; return roster; }, now: () => now });
+  assert.equal(await membership.left('oc_team', 'ou_alice'), false);
+  roster = [{ id: 'ou_alice' }, { id: 'ou_bob' }];
+  now += 10 * 60_000;
+  assert.equal(await membership.left('oc_team', 'ou_bob'), false, 'Bob joined ten minutes after the first read');
+  assert.equal(reads, 2);
+  assert.equal(await membership.left('oc_team', 'ou_alice'), false);
+  assert.equal(reads, 2, 'a hit needs no new read');
+  // Someone who is not in a fresh answer has left.
+  now += 10 * 60_000;
+  assert.equal(await membership.left('oc_team', 'ou_carol'), true);
+  assert.equal(reads, 3);
+});
+
+test('a chat that could not be read is asked about again after a few minutes, not after hours', async () => {
+  let now = 5_000_000;
+  let reads = 0;
+  let fail = true;
+  const membership = createChatMembership({ members: async () => { reads++; if (fail) throw new Error('offline'); return [{ id: 'ou_alice' }]; }, now: () => now, log: () => {} });
+  assert.equal(await membership.left('oc_team', 'ou_gone'), false);
+  fail = false;
+  now += 60_000;
+  assert.equal(await membership.left('oc_team', 'ou_gone'), false, 'not asked again within a minute');
+  assert.equal(reads, 1);
+  now += 6 * 60_000;
+  assert.equal(await membership.left('oc_team', 'ou_gone'), true);
+  assert.equal(reads, 2);
+});

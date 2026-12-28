@@ -542,3 +542,12 @@ test('a closing whose last write went through is not closed a second time becaus
   await cot.update(handle!.id, view([{ name: 'a', count: 1 }, { name: 'b', count: 1 }], { status: 'Completed · 2steps · ⏱️3s', ended: true, end: 'done' })).catch(() => {});
   assert.equal(calls.some((c) => c.url.includes('/complete/')), false, 'the run was finished by its own events');
 });
+
+// The bubble is written through a request of its own, past the transport that checks everything else.
+test('a step whose text names everyone does not carry a mention of everyone into the bubble', async () => {
+  const { cot, calls } = setup();
+  await cot.open({ chat_id: 'oc_chat', reply_to: 'om_question' }, view([{ name: 'shell', count: 1, detail: 'echo <at user_id="all">所有人</at> <at id=all></at>' }]));
+  const sent = JSON.stringify(calls.map((c) => c.data ?? null));
+  assert.match(sent, /echo/);
+  assert.doesNotMatch(sent, /<at[^>]*all/i);
+});

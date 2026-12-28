@@ -25,7 +25,7 @@ import {
   createSdkLarkTransport,
 } from './lark-transport.js';
 import type { LarkTransport, SdkLarkTransportChannel } from './lark-transport-contracts.js';
-import { logSafeError, redactErrorForLog } from './safe-log.js';
+import { logSafeError, redactForLog } from './safe-log.js';
 import type { ReplySendResult } from './reply-sender.js';
 import { processSdkMessage } from './sdk-channel-parity.js';
 import {
@@ -58,13 +58,15 @@ export { resolveMentionPlaceholders } from './message-content.js';
  * verbose, fatal), this factory will need to be extended; otherwise the
  * SDK would throw a TypeError on the missing method.
  */
-function makeSdkLogger(prefix: string) {
+// Changed for lark-connector: every level goes through the removal of credentials, not only errors; exported for its test.
+export function makeSdkLogger(prefix: string) {
+  const safe = (args: any[]): unknown[] => args.map((arg) => redactForLog(arg));
   return {
-    info: (...args: any[]) => console.error(`[${prefix}]`, ...args),
-    warn: (...args: any[]) => console.error(`[${prefix}][warn]`, ...args),
-    error: (...args: any[]) => console.error(`[${prefix}][error]`, ...args.map(redactErrorForLog)),
-    debug: (...args: any[]) => console.error(`[${prefix}][debug]`, ...args),
-    trace: (...args: any[]) => console.error(`[${prefix}][trace]`, ...args),
+    info: (...args: any[]) => console.error(`[${prefix}]`, ...safe(args)),
+    warn: (...args: any[]) => console.error(`[${prefix}][warn]`, ...safe(args)),
+    error: (...args: any[]) => console.error(`[${prefix}][error]`, ...safe(args)),
+    debug: (...args: any[]) => console.error(`[${prefix}][debug]`, ...safe(args)),
+    trace: (...args: any[]) => console.error(`[${prefix}][trace]`, ...safe(args)),
   };
 }
 

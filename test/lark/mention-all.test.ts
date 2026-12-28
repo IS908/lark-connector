@@ -19,7 +19,7 @@ const quietly = async <T>(run: () => Promise<T>): Promise<T> => {
   try { return await run(); } finally { console.error = original; }
 };
 
-test('a mention of everyone is turned into plain words, in every way it can be written', () => {
+test('a mention of everyone is turned into plain words, in the plain spellings of the tag', () => {
   for (const tag of [
     '<at user_id="all">所有人</at>', "<at user_id='all'>everyone</at>", '<at id=all></at>', '<at id="all"></at>', '<AT USER_ID="ALL">x</AT>',
     '<at  user_id = "all" >所有人</at>', '<at open_id="all"></at>', '<at id=all/>',
@@ -53,4 +53,24 @@ test('a message that is rewritten later is checked the same way', async () => {
   await quietly(() => transport.updateCard({ messageId: 'om_1', card: { elements: [{ tag: 'markdown', content: '<at id=all></at>' }] } }));
   assert.equal(sent.length, 2);
   for (const content of sent) assert.doesNotMatch(content, /<at[^>]*all/i, content);
+});
+
+test('a mention of everyone is found whatever else the tag carries and wherever in it the id stands', () => {
+  for (const tag of [
+    '<at name="x" user_id="all">所有人</at>', '<at user_id="all" name="x">所有人</at>', '<at ids=all></at>', '<at ids="ou_x,all"></at>',
+    '<at user_id=" all ">x</at>', '<at\nuser_id="all">x</at>', '<at user_id="ALL" style="bold"></at>',
+  ]) assert.doesNotMatch(withoutMentionAll(`a ${tag} b`) as string, /<at/i, tag);
+  // Not a mention of everyone: the word in the name or the text, or an id that merely starts with it.
+  for (const tag of ['<at user_id="ou_alice" name="all">all</at>', '<at user_id="all_hands_bot">x</at>', '<at ids="ou_a,ou_b"></at>']) assert.equal(withoutMentionAll(tag), tag);
+});
+
+test('only texts are rewritten: what is not plain data passes through as it is', () => {
+  class Card { constructor(readonly content: string) {} }
+  const card = new Card('<at id=all></at>');
+  const buffer = Buffer.from('<at id=all></at>');
+  const out = withoutMentionAll({ card, buffer, when: new Date(0), text: '<at id=all></at>' });
+  assert.equal(out.card, card);
+  assert.equal(out.buffer, buffer);
+  assert.ok(out.when instanceof Date);
+  assert.equal(out.text, '@所有人');
 });

@@ -82,7 +82,7 @@ test('what the SDK says a refused request was for stays in front of the line', (
 
 // The SDK logs more than failures: a warning can carry the request it was about, a debug line the address
 // of the long connection. A credential in any of them would sit in a log file that agents can be asked to read.
-test('no credential reaches the log through any level of the SDK logger, whatever shape it comes in', () => {
+test('no credential reaches the log through any level of the SDK logger: in a text, in a header, in an address, in a field', () => {
   const logger = buildSdkChannelOptions().logger as any;
   const token = 't-g1041bcdEFGHijklMNOPqrstUVWXyz0123456789';
   const lines = capture(() => {
@@ -108,4 +108,59 @@ test('an ordinary line of the SDK is logged as it was', () => {
   const lines = capture(() => { logger.info(['[ws]', 'ws client ready']); logger.warn(['[ws]', 'reconnect in 3 s, attempt 2 of t-minus-zero']); });
   assert.match(lines[0], /\["\[ws\]","ws client ready"\]$/);
   assert.match(lines[1], /t-minus-zero/);
+});
+
+test('the one line about a refused request carries no credential either, whether it came in the SDK\'s words or in Feishu\'s', () => {
+  const logger = buildSdkChannelOptions().logger as any;
+  const token = 't-g1041bcdEFGHijklMNOPqrstUVWXyz0123456789';
+  const lines = capture(() => logger.error(['[http]', `retry with Authorization: Bearer ${token}`, {
+    message: 'Request failed with status code 401',
+    response: { status: 401, data: { code: 99991663, msg: `invalid token ${token}` }, config: { method: 'get', url: 'https://open.feishu.cn/open-apis/bot/v3/info' } },
+  }]));
+  assert.ok(lines.length >= 1);
+  assert.ok(!lines.join('\n').includes(token), lines.join('\n'));
+  assert.match(lines.join('\n'), /99991663/);
+});
+
+test('credentials are found under the names clients give them, and inside a text that is JSON', () => {
+  const logger = buildSdkChannelOptions().logger as any;
+  const secret = 'S3cretValue-0123456789';
+  const lines = capture(() => {
+    for (const key of ['accessToken', 'tenantAccessToken', 'refreshToken', 'accessKey', 'encryptKey', 'verificationToken', 'client_secret', 'app_ticket', 'Proxy-Authorization', 'appSecret']) logger.debug(['[x]', { [key]: secret, kept: 'visible' }]);
+    logger.info(['[x]', `body {"app_secret":"${secret}","app_id":"cli_sdk_log_app_id"}`]);
+    logger.info(['[x]', 'refresh with ur-g1041bcdEFGHijklMNOPqrstUVWXyz0123456789']);
+  });
+  const all = lines.join('\n');
+  assert.ok(!all.includes(secret) && !all.includes('g1041bcdEFGHijklMNOPqrstUVWXyz0123456789'), all);
+  assert.match(all, /visible/);
+  assert.match(all, /cli_sdk_log_app_id/);
+});
+
+test('ordinary words that only look like a credential stay, and a value that is not plain data neither breaks the logger nor floods the log', () => {
+  const logger = buildSdkChannelOptions().logger as any;
+  const cyclic: Record<string, unknown> = { name: 'loop' };
+  cyclic.self = cyclic;
+  const hostile = Object.defineProperty({}, 'boom', { enumerable: true, get() { throw new Error('getter'); } });
+  const lines = capture(() => {
+    logger.info(['[x]', 'using t-distributed-stochastic-neighbor-embedding from /tmp/u-boot-tools-2024.01-rc1 with ticket=42']);
+    logger.warn(['[x]', Buffer.alloc(4 * 1024 * 1024, 1), new Date(0), cyclic, hostile, Object.assign(Object.create(null), { config: 1 })]);
+    logger.info(['[x]', { response: 'a field of this name, not a failed request', kept: 'visible' }]);
+  });
+  assert.equal(lines.length, 3);
+  assert.match(lines[0], /t-distributed-stochastic-neighbor-embedding/);
+  assert.match(lines[0], /u-boot-tools-2024\.01-rc1/);
+  assert.match(lines[0], /ticket=42/);
+  assert.ok(lines[1].length < 2000, `a buffer of 4 MB made a line of ${lines[1].length} characters`);
+  assert.match(lines[1], /1970/);
+  assert.match(lines[2], /visible/);
+});
+
+test('the platform client\'s own logger goes through the same removal of credentials', async () => {
+  const { makeSdkLogger } = await import('../../src/infra/lark/channel.js') as any;
+  assert.equal(typeof makeSdkLogger, 'function');
+  const logger = makeSdkLogger('lark-sdk');
+  const token = 't-g1041bcdEFGHijklMNOPqrstUVWXyz0123456789';
+  const lines = capture(() => { logger.info(`token ${token}`); logger.warn({ Authorization: `Bearer ${token}` }); logger.debug([`Bearer ${token}`]); logger.trace(`access_key=${token}`); });
+  assert.equal(lines.length, 4);
+  assert.ok(!lines.join('\n').includes(token), lines.join('\n'));
 });

@@ -65,15 +65,23 @@ export function logSafeError(message: string, err: unknown): void {
 
 // Added for lark-connector: everything below. The SDK logs more than failures, and its lines go to a
 // file that agents on this machine can be asked to read.
-const SECRET_KEY = /^(authorization|app_?secret|secret|password|cookie|set-cookie|ticket|access_key|(tenant_|user_|app_|refresh_)?access_token|refresh_token|token)$/i;
+// The name of a field that holds a credential, whatever the spelling: accessToken, access_token, Proxy-Authorization.
+const SECRET_NAME = /secret|token|ticket|accesskey|encryptkey|authorization|cookie|password/;
+const holdsSecret = (key: string): boolean => SECRET_NAME.test(key.toLowerCase().replace(/[_-]/g, ''));
+const SECRET_WORD = '[A-Za-z_-]*(?:secret|token|ticket|access_?key|encrypt_?key|authorization|cookie|password)[A-Za-z_-]*';
 const SECRET_IN_TEXT: Array<[RegExp, string]> = [
   [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/g, '$1 [redacted]'],
-  // Tokens Feishu issues: t- for a tenant, u- for a user, a- for an app.
-  [/\b([tua])-[A-Za-z0-9._-]{20,}/g, '$1-[redacted]'],
-  [/\b(access_key|ticket|app_secret|secret|token|tenant_access_token|access_token|refresh_token|authorization)=[^&\s"'<>]+/gi, '$1=[redacted]'],
+  // Tokens Feishu issues: t- for a tenant, u- for a user, a- for an app, ur- to renew one. They start with a
+  // long run without a hyphen, which words like "t-distributed-…" and "u-boot-tools" do not.
+  [/\b(ur|[tua])-[A-Za-z0-9._]{20,}[A-Za-z0-9._-]*/g, '$1-[redacted]'],
+  // name=value, as in an address. A short value is a number or a flag, not a credential.
+  [new RegExp(`\\b(${SECRET_WORD})=[^&\\s"'<>]{8,}`, 'gi'), '$1=[redacted]'],
+  // "name":"value", as in a body printed as text; the quotes may be escaped.
+  [new RegExp(`(\\\\?["'])(${SECRET_WORD})(\\\\?["']\\s*:\\s*\\\\?["'])[^"'\\\\]+`, 'gi'), '$1$2$3[redacted]'],
 ];
 
-function redactText(text: string): string {
+/** A text on its way into the log, with what has the shape of a credential taken out. */
+export function redactText(text: string): string {
   let out = text;
   for (const [pattern, replacement] of SECRET_IN_TEXT) out = out.replace(pattern, replacement);
   return out;
@@ -84,15 +92,31 @@ function redactText(text: string): string {
  * and by their shape inside any text. Errors and failed requests are cut down as {@link redactErrorForLog} does.
  */
 export function redactForLog(value: unknown, depth = 0): unknown {
+  return safely(() => redacted(value, depth));
+}
+
+/** A logger must not fail the code that calls it, whatever it is handed; what cannot be read is named as such, the rest is kept. */
+function safely(read: () => unknown): unknown {
+  try {
+    return read();
+  } catch {
+    return '[unloggable]';
+  }
+}
+
+function redacted(value: unknown, depth: number): unknown {
   if (typeof value === 'string') return redactText(value);
   if (!value || typeof value !== 'object') return value;
+  if (Buffer.isBuffer(value) || ArrayBuffer.isView(value)) return `<${value.byteLength} bytes>`;
+  if (value instanceof Date) return value;
   if (depth > 5) return '[…]';
-  if (Array.isArray(value)) return value.map((item) => redactForLog(item, depth + 1));
+  if (Array.isArray(value)) return value.map((item) => safely(() => redacted(item, depth + 1)));
   const record = value as Record<string, unknown>;
-  // An error, or a failed request: only what says what went wrong.
-  if (value instanceof Error || record.response !== undefined || record.config !== undefined) return redactForLog(redactErrorForLog(value), depth + 1);
+  // An error, or a failed request (it has a message next to what was asked or answered): only what says what went wrong.
+  const failedRequest = typeof record.message === 'string' && (typeof record.response === 'object' || typeof record.config === 'object');
+  if (value instanceof Error || failedRequest) return redacted(redactErrorForLog(value), depth + 1);
   const out: Record<string, unknown> = {};
-  for (const [key, held] of Object.entries(record)) out[key] = SECRET_KEY.test(key) ? '[redacted]' : redactForLog(held, depth + 1);
+  for (const key of Object.keys(record)) out[key] = holdsSecret(key) ? '[redacted]' : safely(() => redacted(record[key], depth + 1));
   return out;
 }
 

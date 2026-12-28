@@ -200,7 +200,8 @@ class DefaultLarkTransport implements LarkTransport {
 
   async sendMessage(asked: LarkTransportSendRequest): Promise<LarkTransportSendResult> {
     // Added for lark-connector: nothing that leaves here notifies everyone in a chat. Checked at the last
-    // step, so that it holds for answers, notices, progress and whatever is added later.
+    // step, so that it holds for answers, notices, reports and whatever is added later. The "thinking"
+    // bubble writes through a request of its own and does the same check there.
     const request = { ...asked, input: withoutMentionAll(asked.input) };
     // Added for lark-connector: a reply inside a thread.
     if (request.replyTo && request.threadAnchors && this.rawClient) {

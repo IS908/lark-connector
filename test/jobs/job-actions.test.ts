@@ -233,3 +233,14 @@ test('a schedule that would run more often than every five minutes is refused, w
   assert.equal((await readJob(job.meta.id))?.meta.schedule, job.meta.schedule, 'the job keeps the schedule it had');
   assert.equal((await act({ type: 'upsert_job', name: job.meta.name, job_type: 'prompt', schedule: 'every 1m', prompt: 'x' })).ok, false);
 });
+
+test('a schedule that is dense in one part of the hour is refused whenever it is created, not only when the dense part comes next', async () => {
+  const { shortestScheduleGapMs } = await import('../../src/infra/jobs/job-store.js');
+  const dense = '0,5,10,15,20,25,30,35,40,45,50,55,56,57,58,59 * * * *';
+  for (const minute of [1, 30, 59]) {
+    const gap = shortestScheduleGapMs(dense, 'UTC', new Date(Date.UTC(2026, 5, 1, 10, minute, 30)));
+    assert.equal(gap, 60_000, `asked at minute ${minute}`);
+  }
+  assert.equal(shortestScheduleGapMs('0 9 * * *', 'UTC', new Date(Date.UTC(2026, 5, 1, 10, 0, 0))), 24 * 3_600_000);
+  assert.equal(shortestScheduleGapMs('0 0 29 2 *', 'UTC') >= 365 * 24 * 3_600_000, true);
+});

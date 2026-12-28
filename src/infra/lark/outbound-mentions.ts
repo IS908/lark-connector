@@ -220,8 +220,22 @@ function appendInlineCodeRanges(line: string, offset: number, ranges: ProtectedR
 }
 
 // Added for lark-connector: everything below.
-// In a JSON text the quotes around the value are escaped, hence the optional backslashes.
-const MENTION_ALL = /<at\s+(?:user_id|open_id|id|email)\s*=\s*\\?["']?all\\?["']?\s*(?:\/>|>(?:([^<]*)<\/at\s*>)?)/gi;
+// Any at tag, with what stands inside it. Which of them means everyone is told from its attributes, so that
+// the order of the attributes, further attributes and a list of ids make no difference.
+const AT_TAG = /<at\b([^<>]*?)\/?>(?:([^<]*)<\/at\s*>)?/gi;
+// In a JSON text the quotes around a value are escaped, hence the optional backslashes.
+const ATTRIBUTE = /([\w-]+)\s*=\s*(?:\\?"([^"\\]*)\\?"|\\?'([^'\\]*)\\?'|([^\s"'\\>]+))/g;
+/** The attributes that say who is mentioned; a display name of "all" mentions nobody. */
+const WHO = /^(user_id|open_id|union_id|id|ids|email)$/i;
+
+function mentionsEveryone(attributes: string): boolean {
+  for (const match of attributes.matchAll(ATTRIBUTE)) {
+    if (!WHO.test(match[1] ?? '')) continue;
+    const value = match[2] ?? match[3] ?? match[4] ?? '';
+    if (value.split(',').some((id) => id.trim().toLowerCase() === 'all')) return true;
+  }
+  return false;
+}
 
 /**
  * What is about to be sent, with every mention of everyone in the chat turned into plain words. The text
@@ -230,10 +244,16 @@ const MENTION_ALL = /<at\s+(?:user_id|open_id|id|email)\s*=\s*\\?["']?all\\?["']
  */
 export function withoutMentionAll<T>(value: T, depth = 0): T {
   if (typeof value === 'string') {
-    return value.replace(MENTION_ALL, (_tag, inner: string | undefined) => `@${(inner ?? '').replace(/^@/, '').trim() || '所有人'}`) as T;
+    if (!/<at\b/i.test(value)) return value;
+    return value.replace(AT_TAG, (tag: string, attributes: string, inner: string | undefined) => (
+      mentionsEveryone(attributes) ? `@${(inner ?? '').replace(/^@/, '').trim() || '所有人'}` : tag
+    )) as T;
   }
-  if (!value || typeof value !== 'object' || depth > 12) return value;
+  if (!value || typeof value !== 'object' || depth > 32) return value;
   if (Array.isArray(value)) return value.map((item) => withoutMentionAll(item, depth + 1)) as T;
+  // Only plain data is taken apart: a buffer, a date or an instance of a class is not a holder of texts to send.
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value;
   return Object.fromEntries(Object.entries(value).map(([key, held]) => [key, withoutMentionAll(held, depth + 1)])) as T;
 }
 

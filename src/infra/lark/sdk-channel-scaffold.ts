@@ -2,7 +2,7 @@
 import { createLarkChannel, type LarkChannelOptions } from '@larksuite/channel';
 import { LoggerLevel } from '@larksuiteoapi/node-sdk';
 import { appConfig } from '../../config.js';
-import { redactErrorForLog, redactForLog } from './safe-log.js';
+import { redactErrorForLog, redactForLog, redactText } from './safe-log.js';
 
 // Changed for lark-connector: every line carries the time. Most of what the SDK logs is about the
 // connection, and "it stopped answering after I changed networks" cannot be traced without it.
@@ -24,7 +24,8 @@ function makeSdkChannelLogger(prefix: string) {
     warn: (...args: any[]) => console.error(`[${prefix}][warn] ${at()}`, ...args.map((arg) => redactForLog(arg))),
     error: (...args: any[]) => {
       const refused = describeRefusedRequest(args);
-      if (refused) console.error(`[${prefix}][error] ${at()} ${refused}`);
+      // The line is put together from the SDK's words and Feishu's: both are texts that can carry a token.
+      if (refused) console.error(`[${prefix}][error] ${at()} ${redactText(refused)}`);
       else console.error(`[${prefix}][error] ${at()}`, ...args.map((arg) => redactForLog(arg)));
     },
     debug: (...args: any[]) => console.error(`[${prefix}][debug] ${at()}`, ...args.map((arg) => redactForLog(arg))),
