@@ -111,6 +111,9 @@ function details(job: Job, bodyReadable: boolean): string {
     `上一次运行：${job.runtime.last_run_at ? formatJobNextRun({ ...job, runtime: { ...job.runtime, next_run_at: job.runtime.last_run_at } }) : '还没有运行过'}`
       + (job.runtime.run_status ? `（${job.runtime.run_status === 'success' ? '成功' : job.runtime.run_status === 'failed' ? '失败' : job.runtime.run_status === 'queued' ? '排队中' : '运行中'}）` : ''),
     ...(job.runtime.last_error ? [`最近的错误：${job.runtime.last_error.replace(/\s+/g, ' ').slice(0, 200)}`] : []),
+    // A run can succeed and its report still not arrive; without this line such a run reads as a plain success.
+    ...(job.runtime.delivery_status === 'sending' ? ['上一次的报告还没有送达：正在发送，没有网络时会等联网后再发。'] : []),
+    ...(job.runtime.delivery_status === 'failed' ? [`上一次的报告没有送达：${(job.runtime.delivery_error ?? '原因未知').replace(/\s+/g, ' ').slice(0, 200)}`] : []),
     ...(bodyReadable && body ? ['', job.meta.type === 'prompt' ? '任务内容：' : '消息内容：', body] : []),
     ...(!bodyReadable ? ['', '任务内容只有创建者可以查看。'] : []),
   ].join('\n');

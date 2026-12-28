@@ -383,7 +383,9 @@ export class MemoryService {
           replacement = '';
         }
       }
-      out = out.replace(match[0], replacement.trim());
+      // A function: `$'`, `$&` and `$$` in a skill's text are not replacement patterns.
+      const inlined = replacement.trim();
+      out = out.replace(match[0], () => inlined);
     }
     return out;
   }

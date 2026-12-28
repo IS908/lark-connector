@@ -86,8 +86,8 @@ export const GLOBAL_CONFIG_ITEMS: readonly ConfigItem[] = [
     en: 'How much a step in the progress card shows. names: the tool only; commands: also which programs a shell command runs, never their arguments; detail: the command, path or query, with recognised secrets removed (by pattern only). auto: detail in direct chats, commands elsewhere.' }),
 
   item({ env: 'LARK_CONNECTION_WATCH', field: 'connectionWatch', kind: 'bool', group: 'Messaging', default: true,
-    zh: '电脑休眠醒来或换了网络之后，主动重建和飞书的长连接，不等旧连接自己超时。适合装在笔记本上的实例。设 false 关闭，连接仍会自行恢复，只是可能要等几分钟。记忆的自动归档也按同一个探测等电脑醒来并联网后再运行；设 false 时到点就运行。',
-    en: 'After the machine wakes up or joins another network, make the long connection to Feishu anew at once instead of waiting for the old one to time out. false: the connection still recovers by itself, within a few minutes. The automatic archiving of conversations waits by the same probe until the machine is awake and online; with false it runs as soon as it is due.' }),
+    zh: '电脑休眠醒来或换了网络之后，主动重建和飞书的长连接，不等旧连接自己超时。适合装在笔记本上的实例。设 false 关闭，连接仍会自行恢复，只是可能要等几分钟。记忆的自动归档和定时任务也按同一个探测等电脑醒来并联网后再运行，发不出去的答复和任务报告按它等联网后补发；设 false 时不做联网探测（电脑刚醒来的那一次任务扫描仍然不启动任务），补发只按时间间隔重试。',
+    en: 'After the machine wakes up or joins another network, make the long connection to Feishu anew at once instead of waiting for the old one to time out. false: the connection still recovers by itself, within a few minutes. The automatic archiving of conversations waits by the same probe until the machine is awake and online; with false it runs as soon as it is due. Scheduled jobs wait the same way, and an answer or a job report that could not be sent waits by this probe before it is sent again; with false nothing is probed (the one job scan right after a wake-up still starts nothing) and a failed send is retried by time alone.' }),
 
   // Keys below keep the names and defaults of codex-lark-plugin v2.22.0 because the ported channel code reads them.
   item({ env: 'LARK_ACK_EMOJI', field: 'ackEmoji', kind: 'string', group: 'Messaging', default: 'MeMeMe', emptyAllowed: true,

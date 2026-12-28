@@ -666,6 +666,27 @@ test('a failed turn logs its reason, and a command that takes long tells the use
   assert.deepEqual(sent.map((s) => [s.text, s.routing]), [['working on it', 'standalone'], ['done', 'standalone']]);
 });
 
+test('/new and /flush do not hold up the chat while they archive: the next message of the chat is taken meanwhile', async () => {
+  const kit = await makeKit({ spawn: echoAgent, agents: { a: {} }, env: { LARK_AGENT_RULES_FILE: '' } });
+  for (const text of ['/new', '/flush']) {
+    let release!: () => void;
+    const archived = new Promise<void>((resolve) => { release = resolve; });
+    const commands = { agentIds: () => [], handle: async () => { await archived; return { reply: 'done' }; } };
+    const sent: ReplyRequest[] = [];
+    const { intercept, settled } = createInboundHandlers({
+      runner: kit.runner, commands: commands as unknown as CommandHandler, config: kit.config, actionHandlers: [], revokeAck: () => {},
+      sendReply: async (request) => { sent.push(request); return { sentCount: 1, statusText: 'sent' }; },
+    });
+    // The channel hands over one message of a chat at a time: only when this returns does it look at the next, /stop included.
+    const taken = await Promise.race([intercept(msg({ text })), new Promise<'held'>((resolve) => setTimeout(() => resolve('held'), 200))]);
+    assert.equal(taken, true, `${text} held the chat until the archive was done`);
+    assert.equal(sent.length, 0);
+    release();
+    await settled();
+    assert.deepEqual(sent.map((s) => s.text), ['done']);
+  }
+});
+
 test('actions are not executed when the turn failed', async () => {
   const handled: unknown[] = [];
   const handler: ActionHandler = { type: 'send_message', usage: 'u', handle: async (a) => { handled.push(a); return { ok: true, message: '' }; } };
@@ -676,6 +697,84 @@ test('actions are not executed when the turn failed', async () => {
   }, { actionHandlers: [handler] });
   await message(msg());
   assert.equal(handled.length, 0);
+});
+
+/** Handlers whose sends fail as given, one outcome per attempt (the last one repeats), with waits that take no time. */
+async function withSends(outcomes: Array<Error | 'ok'>, spawn: SpawnFn = echoAgent, online?: () => Promise<boolean>) {
+  const kit = await makeKit({ spawn, agents: { a: {} }, env: { LARK_AGENT_RULES_FILE: '' } });
+  const access = { snapshot: () => ({ allowed_user_ids: [], allowed_chat_ids: [], group_no_mention_chat_ids: [] }), mutate: async () => ({ changed: false, snapshot: access.snapshot() }) };
+  const commands = new CommandHandler({ runner: kit.runner, registry: kit.registry, sessions: kit.sessions, chatDefaults: kit.chatDefaults, access, config: kit.config });
+  const logs: string[] = [];
+  const attempts: ReplyRequest[] = [];
+  const revoked: string[] = [];
+  const waits: number[] = [];
+  let clock = 9_000_000;
+  const handlers = createInboundHandlers({
+    runner: kit.runner, commands, config: kit.config, actionHandlers: [], revokeAck: (id) => { revoked.push(id); }, log: (l) => logs.push(l),
+    sendReply: async (request) => {
+      attempts.push(request);
+      const outcome = outcomes[Math.min(attempts.length - 1, outcomes.length - 1)]!;
+      if (outcome !== 'ok') throw outcome;
+      return { sentCount: 1, statusText: 'sent', messageIds: [`om_reply_${attempts.length}`] };
+    },
+    sleep: async (ms) => { waits.push(ms); clock += ms; },
+    now: () => clock,
+    ...(online ? { online } : {}),
+  });
+  return { ...handlers, logs, attempts, revoked, waits };
+}
+const noNetwork = (): Error => Object.assign(new Error('getaddrinfo ENOTFOUND open.feishu.cn'), { code: 'ENOTFOUND' });
+
+test('an answer that is ready while the network is not there is not dropped: it is sent again, under the same id, until it goes out', async () => {
+  const { message, attempts, logs, revoked } = await withSends([noNetwork(), Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }), 'ok']);
+  await message(msg());
+  assert.equal(attempts.length, 3);
+  assert.deepEqual(attempts.map((a) => a.text), ['reply from fake-a', 'reply from fake-a', 'reply from fake-a']);
+  assert.ok(attempts[0].idempotencyKey, 'every part gets a fixed id, so that Feishu drops a repeat of a part that did arrive');
+  assert.equal(new Set(attempts.map((a) => a.idempotencyKey)).size, 1);
+  assert.ok(logs.some((l) => /sent once the network is back/.test(l)), logs.join('\n'));
+  assert.ok(logs.some((l) => /late/.test(l)), logs.join('\n'));
+  assert.deepEqual(revoked, [], 'the acknowledgement is left to the send that went out');
+});
+
+test('two answers never share an id: a second turn about the same message is not taken for a repeat of the first', async () => {
+  const { message, attempts } = await withSends(['ok']);
+  const m = msg();
+  await message(m);
+  await message({ ...m });
+  assert.equal(attempts.length, 2);
+  assert.notEqual(attempts[0].idempotencyKey, attempts[1].idempotencyKey);
+});
+
+test('while Feishu cannot be reached the answer waits; a refusal is final and takes the acknowledgement off', async () => {
+  const answers = [false, false, true];
+  let looks = 0;
+  const waited = await withSends([noNetwork(), 'ok'], echoAgent, async () => answers[Math.min(looks++, 2)]!);
+  await waited.message(msg());
+  assert.deepEqual([waited.attempts.length, looks], [2, 3]);
+
+  const refused = await withSends([Object.assign(new Error('invalid request parameter'), { response: { status: 400, data: { code: 230001, msg: 'invalid request parameter' } } })]);
+  const m = msg();
+  await refused.message(m);
+  assert.equal(refused.attempts.length, 1);
+  assert.deepEqual(refused.revoked, [m.messageId], 'nothing will answer this message any more: it does not go on showing as being worked on');
+});
+
+test('an answer that may have arrived is not sent again once a repeat could arrive twice; the log says what happened', async () => {
+  const { message, attempts, logs, revoked } = await withSends([Object.assign(new Error('Request failed with status code 502'), { response: { status: 502, data: {} } })]);
+  const m = msg();
+  await message(m);
+  assert.ok(attempts.length > 3 && attempts.length < 200, `tried ${attempts.length} times`);
+  assert.ok(logs.some((l) => /not delivered/.test(l)), logs.join('\n'));
+  assert.deepEqual(revoked, [m.messageId]);
+});
+
+test('the notice of a failed turn waits for the network like an answer: a turn that failed because there was none still gets its notice', async () => {
+  const { message, attempts } = await withSends([noNetwork(), 'ok'], async () => failedRun('stderr', 'no route to host'));
+  await message(msg());
+  assert.equal(attempts.length, 2);
+  assert.match(attempts[1].text, /运行失败/);
+  assert.equal(attempts[0].idempotencyKey, attempts[1].idempotencyKey);
 });
 
 test('a failing reply send does not crash the handler and still cleans up', async () => {

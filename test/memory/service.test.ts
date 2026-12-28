@@ -201,6 +201,14 @@ test('a matched skill is put into the block as text; no file path is handed to t
   assert.ok(!(enriched.memory?.full ?? '').includes(kit.config.memoriesDir));
 });
 
+test('a skill that holds dollar signs is put into the block as it was written', async () => {
+  const { store, memory } = await setup(async () => okRun('s', 'x'));
+  const body = "run: echo $$ && grep -E '^x$' f\nthen: sed \"s/a/$&b/\" and echo $`y";
+  await store.saveSkill('deploy checklist', 'steps to deploy the service safely', body);
+  const full = (await memory.enrich(msg({ text: 'walk me through the deploy checklist' }))).memory?.full ?? '';
+  for (const line of body.split('\n')) assert.ok(full.includes(line), `missing: ${line}\n${full}`);
+});
+
 test('a summary whose credential spans two lines is withheld, not retried forever', async () => {
   const { kit, memory, buffer } = await setup(async () => okRun('s', 'They shared the login.\npassword:\nhunter2hunter2 was mentioned.'));
   memory.recordUserMessage(msg({ text: 'here it is' }));

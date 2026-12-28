@@ -56,6 +56,11 @@ test('a handshake that hangs is given up, so that the next attempt can be made',
   assert.ok(typeof options.handshakeTimeoutMs === 'number' && options.handshakeTimeoutMs > 0 && options.handshakeTimeoutMs <= 60_000);
 });
 
+test('the SDK is given a time limit for its requests, between ten seconds and two minutes', () => {
+  const options = buildSdkChannelOptions();
+  assert.ok(typeof options.httpTimeoutMs === 'number' && options.httpTimeoutMs >= 10_000 && options.httpTimeoutMs <= 120_000, `httpTimeoutMs=${options.httpTimeoutMs}`);
+});
+
 test('the SDK keeps checking that the connection is there and makes a new one when it is not', async () => {
   const options = buildSdkChannelOptions();
   assert.equal(options.keepalive?.enabled, true);

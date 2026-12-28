@@ -413,22 +413,32 @@ export class CommandHandler {
   private async startNewConversation(ctx: CommandContext, key: string): Promise<string> {
     let summary: string | undefined;
     let note = '';
+    // The line between the two conversations is drawn before the archive starts. A message that arrives
+    // while it runs has its context read at once, and must not be handed what was said before /new.
+    await this.update(ctx, key, (r) => ({
+      ...r,
+      boundary: {
+        generation: (r.boundary?.generation ?? 0) + 1,
+        ...(ctx.messageId ? { cutoffMessageId: ctx.messageId } : {}),
+        cutoffTimestampMs: ctx.timestampMs ?? Date.now(),
+      },
+    }));
     if (this.memory?.hasBuffered(ctx.chatId, ctx.threadId)) {
-      await ctx.notify?.('正在归档上一段对话，稍等。').catch(() => undefined);
-      const outcome = await this.memory.flush(ctx.chatId, { threadId: ctx.threadId, reason: 'new_session' });
+      await ctx.notify?.('正在归档上一段对话，稍等。不想等可以发 /stop：新会话照常开始，只是不带摘要。').catch(() => undefined);
+      // The summary run is a turn of this session: /stop reaches it. Stopping it does not undo /new — the
+      // conversation starts over without the summary, and what was said stays to be archived later.
+      const outcome = await this.memory.flush(ctx.chatId, { threadId: ctx.threadId, reason: 'new_session', sessionKey: key });
       summary = outcome.status === 'flushed' ? outcome.summary : undefined;
-      if (!summary) note = outcome.status === 'failed' ? `归档失败（${(outcome.reason ?? '原因未知').replace(/\s+/g, ' ').slice(0, 300)}），没有带上之前的摘要；对话内容已保留，稍后会再试归档。` : '没有带上之前的摘要。';
+      if (!summary) {
+        note = outcome.aborted ? '归档已取消，没有带上之前的摘要；对话内容已保留，稍后会再归档。'
+          : outcome.status === 'failed' ? `归档失败（${(outcome.reason ?? '原因未知').replace(/\s+/g, ' ').slice(0, 300)}），没有带上之前的摘要；对话内容已保留，稍后会再试归档。` : '没有带上之前的摘要。';
+      }
     }
     await this.forgetSideState(ctx, key);
     await this.update(ctx, key, (r) => {
       const next = clearHandoff(withNewSession(r));
       return {
         ...next,
-        boundary: {
-          generation: (r.boundary?.generation ?? 0) + 1,
-          ...(ctx.messageId ? { cutoffMessageId: ctx.messageId } : {}),
-          cutoffTimestampMs: ctx.timestampMs ?? Date.now(),
-        },
         ...(summary ? { pendingHandoff: { from: '上一段对话', summary: summary.slice(0, HANDOFF_MAX_CHARS), createdAt: Date.now() } } : {}),
       };
     });

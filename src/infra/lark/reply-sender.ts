@@ -17,7 +17,7 @@ import { isFeishuOpenMessageId, resolveReplyRouting } from './reply-routing-poli
 import {
   createOpenApiLarkTransport,
 } from './lark-transport.js';
-import type { LarkTransport, LarkTransportInput } from './lark-transport-contracts.js';
+import type { LarkTransport, LarkTransportInput, LarkTransportSendResult } from './lark-transport-contracts.js';
 import type { FeishuRetryOptions } from './feishu-retry.js';
 import {
   fetchedMessageContentText,
@@ -71,6 +71,12 @@ export interface ReplyRequest {
   inlineImages?: ReplyInlineImage[];
   /** Stable outbox key used to derive deterministic Feishu UUIDs per emitted chunk. */
   idempotencyKey?: string;
+  /**
+   * Added for lark-connector: the parts of this reply that Feishu has confirmed, by the id each was sent
+   * with. A caller that sends the same reply again after a failure hands in the same map: what is in it is
+   * not sent again, however much later the repeat comes — Feishu itself drops a repeat for an hour only.
+   */
+  delivered?: Map<string, LarkTransportSendResult>;
   rawMessage?: { msgType: string; content: string };
   retry?: FeishuRetryOptions;
   /** Suppress conversational reply inference for scheduled/broadcast delivery. */
@@ -235,7 +241,8 @@ export async function sendFeishuReply(
       : undefined;
     // Added for lark-connector: where else in the thread the message can hang when its target is gone.
     const threadAnchors = args.replyTo ? otherThreadMessages(args.replyTo) : null;
-    const sent = await transport.sendMessage({
+    const before = uuid ? request.delivered?.get(uuid) : undefined;
+    const sent = before ?? await transport.sendMessage({
       chatId: chat_id,
       input: args.input,
       ...(args.replyTo ? { replyTo: args.replyTo } : {}),
@@ -244,6 +251,7 @@ export async function sendFeishuReply(
       ...(uuid ? { uuid } : {}),
       ...(retry ? { retry } : {}),
     });
+    if (uuid && sent?.messageId) request.delivered?.set(uuid, sent);
     if (sent?.outsideThread && sent.messageId) outsideThread.add(sent.messageId);
     return sent;
   }

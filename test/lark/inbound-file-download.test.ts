@@ -8,6 +8,7 @@ import { appConfig } from '../../src/config.js';
 import { AckReactionTracker } from '../../src/infra/lark/ack-reactions.js';
 import {
   addSdkFileDownloads,
+  addSdkImageDownloads,
   type InboundAttachmentMessage,
 } from '../../src/infra/lark/inbound-attachment-downloader.js';
 import { prepareInboundTurn } from '../../src/infra/lark/inbound-turn-pipeline.js';
@@ -193,4 +194,28 @@ test('control characters and line breaks never survive into the saved path or th
   assert.equal(failed.attachmentErrors?.length, 1);
   assert.doesNotMatch(failed.attachmentErrors![0], /[\u0000-\u001f\u007f]/);
   assert.ok(failed.attachmentErrors![0].length <= 400, `error text is bounded (${failed.attachmentErrors![0].length})`);
+});
+
+test('an image whose download never comes back is given up after the time limit, and the agent is told an image is missing', async () => {
+  const message: InboundAttachmentMessage = { messageId: 'om_img', chatId: 'oc_test' };
+  const transport = { downloadResource: () => new Promise<never>(() => {}) };
+  const outcome = await Promise.race([
+    addSdkImageDownloads(message, [{ type: 'image', fileKey: 'img_stuck', fileName: 'chart.png' }], transport, { inboxDir: tmpInbox(), timeoutMs: 50, ...quiet }).then(() => 'returned'),
+    new Promise<string>((resolve) => setTimeout(() => resolve('still waiting'), 2000)),
+  ]);
+  assert.equal(outcome, 'returned', 'the chat is not held by a request that does not answer');
+  assert.equal(message.imagePath, undefined);
+  assert.equal(message.attachmentErrors?.length, 1);
+  assert.match(message.attachmentErrors![0]!, /chart\.png/);
+  assert.match(message.attachmentErrors![0]!, /timed out/);
+});
+
+test('an image that fails to download is named among the attachment errors; one that arrives is not', async () => {
+  const inboxDir = tmpInbox();
+  const message: InboundAttachmentMessage = { messageId: 'om_img2', chatId: 'oc_test' };
+  const transport = { downloadResource: async (_m: string, fileKey: string) => { if (fileKey === 'img_bad') throw new Error('permission denied'); return Buffer.from('png'); } };
+  await addSdkImageDownloads(message, [{ type: 'image', fileKey: 'img_ok', fileName: 'a.png' }, { type: 'image', fileKey: 'img_bad', fileName: 'b.png' }], transport, { inboxDir, ...quiet });
+  assert.ok(message.imagePath, 'the image that arrived is there');
+  assert.equal(message.attachmentErrors?.length, 1);
+  assert.match(message.attachmentErrors![0]!, /b\.png.*permission denied/);
 });

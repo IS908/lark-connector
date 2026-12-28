@@ -271,6 +271,45 @@ test('/compact in a group can be stopped like any other, and has the same time l
   assert.deepEqual([(await kit.sessions.get('chat:oc_g'))?.sessionId, buffer.getMessages('oc_g').length], ['sid-a', 1], 'the session and what was said are both kept');
 });
 
+test('/new can be stopped while it archives: the new conversation starts without the summary and what was said is kept for later', async () => {
+  let n = 0;
+  const { kit, memory, buffer, run } = await setup((opts) => new Promise((resolve) => {
+    if (++n === 1) { resolve(okRun('sid-a', 'x')); return; }
+    opts.signal?.addEventListener('abort', () => resolve({ ...okRun('s', ''), events: [], exitCode: null, aborted: true }));
+  }));
+  await kit.runner.runChatTurn(turn());
+  memory.recordUserMessage(msg({ text: 'plan A or B?' }));
+  const starting = run('/new');
+  for (let i = 0; i < 400 && kit.calls.length < 2; i++) await tick(5);
+  assert.match((await run('/stop')).reply, /已终止/, '/stop reaches the summary run of /new');
+  const reply = (await starting).reply;
+  assert.match(reply, /已开始新会话/);
+  assert.match(reply, /取消/);
+  assert.deepEqual([(await kit.sessions.get('chat:oc_1'))?.sessionId, buffer.getMessages('oc_1').length], [null, 1], 'a new session, and the turns stay to be archived later');
+});
+
+test('a message sent while /new archives is not handed what was said before /new', async () => {
+  let n = 0;
+  const summary = deferred<void>();
+  const { kit, memory, run } = await setup(async () => {
+    if (++n === 1) return okRun('sid-old', 'x');
+    await summary.promise;
+    return okRun('s', 'Summary: plan B.');
+  });
+  await kit.runner.runChatTurn(turn());
+  memory.recordUserMessage(msg({ text: 'OLD-TOPIC: the launch is on March 3', timestampMs: Date.now() - 5000 }));
+  memory.recordBotReply('oc_1', undefined, 'OLD-TOPIC: noted, March 3.');
+  const starting = run('/new');
+  for (let i = 0; i < 400 && n < 2; i++) await tick(5);
+  // The chat's next message: its context is read as soon as it arrives, then it waits for the session.
+  const next = msg({ text: 'an unrelated question', timestampMs: Date.now() + 10 });
+  memory.recordUserMessage(next);
+  const during = await memory.enrich(next);
+  summary.resolve();
+  assert.match((await starting).reply, /已开始新会话/);
+  assert.doesNotMatch(JSON.stringify(during.memory?.recentTurns ?? ''), /OLD-TOPIC/);
+});
+
 test('/compact under a task report in a group is refused: a summary of the replies would drop what the run itself did', async () => {
   const { kit, memory, buffer, run } = await setup(async () => okRun('sid-run', 'x'));
   const under = { chatId: 'oc_g', chatType: 'group', threadId: 'om_report' };

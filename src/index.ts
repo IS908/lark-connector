@@ -14,6 +14,7 @@ import { startSdkChannelRuntimeWithRetry } from './infra/lark/sdk-channel-runtim
 const HOUSEKEEPING_INTERVAL_MS = 60 * 60 * 1000;
 const SHUTDOWN_WAIT_MS = 8_000;
 const JOB_DELIVERY_WAIT_MS = 5_000;
+const DISCONNECT_WAIT_MS = 5_000;
 const say = (line: string): void => { console.error(`[lark-connector] ${line}`); };
 let exitNotice: ExitNotice | null = null;
 
@@ -88,7 +89,10 @@ async function main(): Promise<void> {
     // A report that is on its way out gets a moment to arrive; one that does not make it is sent again on the next start.
     if (app.jobs) await Promise.race([app.jobs.runner.idle(), new Promise((resolve) => setTimeout(resolve, JOB_DELIVERY_WAIT_MS))]);
     try {
-      await sdkChannel?.disconnect();
+      // Disconnecting waits for what each chat is in the middle of; one request that gets no answer must
+      // not keep the process from ending.
+      const pending = sdkChannel as Pick<SdkLarkChannel, 'disconnect'> | null;
+      if (pending) await Promise.race([pending.disconnect(), new Promise((resolve) => setTimeout(resolve, DISCONNECT_WAIT_MS))]);
     } catch {
       // best effort
     }

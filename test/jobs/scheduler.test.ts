@@ -10,10 +10,10 @@ const iso = (ms: number): string => new Date(ms).toISOString();
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 
-async function setup(now: () => number, spawn = async () => okRun('s', 'report'), env: Record<string, string> = {}) {
+async function setup(now: () => number, spawn = async () => okRun('s', 'report'), env: Record<string, string> = {}, online?: () => Promise<boolean>) {
   const k = await jobKit(spawn, { env });
   const logs: string[] = [];
-  const scheduler = new JobScheduler({ config: k.kit.config, jobRunner: k.jobRunner, now, log: (l) => logs.push(l) });
+  const scheduler = new JobScheduler({ config: k.kit.config, jobRunner: k.jobRunner, now, log: (l) => logs.push(l), ...(online ? { online } : {}) });
   return { ...k, scheduler, schedLogs: logs };
 }
 
@@ -121,4 +121,56 @@ test('one broken job does not stop the others in the same scan', async () => {
   await scheduler.settled();
   assert.deepEqual(delivered.map((d) => d.jobId), [fine.meta.id]);
   assert.equal((await readJob(broken.meta.id))?.runtime.next_run_at, iso(T0));
+});
+
+test('while Feishu cannot be reached nothing is started and the slot stays due; it runs once the network is back', async () => {
+  let now = T0 + 30_000;
+  let online = false;
+  const { scheduler, delivered, kit, schedLogs } = await setup(() => now, undefined, {}, async () => online);
+  const job = await seedJob({ meta: { schedule: '*/5 * * * *' }, runtime: { next_run_at: iso(T0) } });
+  for (let i = 0; i < 3; i++) { await scheduler.tick(); now += MIN; }
+  await scheduler.settled();
+  assert.equal(kit.calls.length, 0);
+  assert.equal((await readJob(job.meta.id))?.runtime.next_run_at, iso(T0), 'the slot is not used up');
+  assert.equal(schedLogs.filter((l) => /put off/.test(l)).length, 1, 'said once, not at every scan');
+  online = true;
+  await scheduler.tick();
+  await scheduler.settled();
+  assert.deepEqual(delivered.map((d) => d.jobId), [job.meta.id]);
+});
+
+test('a scan that comes late, because the machine was asleep, starts nothing; the next one does', async () => {
+  let now = T0;
+  const { scheduler, kit } = await setup(() => now);
+  await scheduler.tick();
+  const job = await seedJob({ meta: { schedule: '*/5 * * * *' }, runtime: { next_run_at: iso(T0 + 5 * MIN) } });
+  now = T0 + 20 * MIN;
+  await scheduler.tick();
+  await scheduler.settled();
+  assert.equal(kit.calls.length, 0, 'right after waking the network is usually not there yet');
+  assert.equal((await readJob(job.meta.id))?.runtime.next_run_at, iso(T0 + 5 * MIN));
+  now += MIN;
+  await scheduler.tick();
+  await scheduler.settled();
+  assert.equal(kit.calls.length, 1);
+});
+
+test('a probe that never says yes does not keep jobs from running for ever', async () => {
+  let now = T0 + 30_000;
+  const { scheduler, kit } = await setup(() => now, undefined, {}, async () => false);
+  await seedJob({ meta: { schedule: '*/5 * * * *' }, runtime: { next_run_at: iso(T0) } });
+  for (let i = 0; i < 10; i++) { await scheduler.tick(); now += MIN; }
+  await scheduler.settled();
+  assert.equal(kit.calls.length, 0);
+  await scheduler.tick();
+  await scheduler.settled();
+  assert.equal(kit.calls.length, 1, 'where Feishu is reached through a proxy the probe is no use');
+});
+
+test('a probe that throws counts as not reachable and does not break the scan', async () => {
+  const { scheduler, kit } = await setup(() => T0 + 30_000, undefined, {}, async () => { throw new Error('boom'); });
+  await seedJob({ runtime: { next_run_at: iso(T0) } });
+  await assert.doesNotReject(scheduler.tick());
+  await scheduler.settled();
+  assert.equal(kit.calls.length, 0);
 });

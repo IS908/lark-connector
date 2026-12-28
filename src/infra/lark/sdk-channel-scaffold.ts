@@ -77,6 +77,12 @@ function describeRefusedRequest(args: unknown[]): string | null {
 const WS_PING_TIMEOUT_SECONDS = 10;
 /** One handshake may take this long. Without it a handshake that hangs is waited for forever, and no further attempt is ever made. */
 const WS_HANDSHAKE_TIMEOUT_MS = 15_000;
+/**
+ * Added for lark-connector: how long a request to Feishu may go without an answer. Well above what a slow
+ * day needs (8 s per call was measured), and it is the time until the answer begins, so a long download is
+ * not cut off by it.
+ */
+const HTTP_TIMEOUT_MS = 60_000;
 
 export function buildSdkChannelOptions(): LarkChannelOptions {
   return {
@@ -93,6 +99,10 @@ export function buildSdkChannelOptions(): LarkChannelOptions {
     },
     wsConfig: { pingTimeout: WS_PING_TIMEOUT_SECONDS },
     handshakeTimeoutMs: WS_HANDSHAKE_TIMEOUT_MS,
+    // Added for lark-connector. The SDK's requests have no time limit of their own: one that gets no answer
+    // (the lid was closed, the network changed) is waited for without end, and what waits with it is a
+    // chat's whole queue, or the shutdown. Calls that have a shorter limit of their own keep it.
+    httpTimeoutMs: HTTP_TIMEOUT_MS,
     // The SDK looks every 15 seconds; a connection that was not there three times in a row while Feishu can be reached is made anew.
     keepalive: {
       enabled: true,
