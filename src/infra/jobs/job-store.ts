@@ -212,6 +212,22 @@ export function computeNextRun(
 }
 
 /**
+ * Added for lark-connector: the shortest time between two runs among the next `samples` of a schedule,
+ * in milliseconds. A list of minutes can sit one minute apart once a day, so more than two are looked at.
+ */
+export function shortestScheduleGapMs(cronExpr: string, timezone = appConfig.cronTimezone, samples = 12): number {
+  const expr = CronExpressionParser.parse(cronExpr, { tz: normalizeJobTimezone(timezone) });
+  let previous = expr.next().getTime();
+  let shortest = Infinity;
+  for (let i = 1; i < samples; i++) {
+    const next = expr.next().getTime();
+    shortest = Math.min(shortest, next - previous);
+    previous = next;
+  }
+  return shortest;
+}
+
+/**
  * Compute the latest scheduled occurrence at or before `now`.
  *
  * Used by crash recovery for jobs that may have missed many intervals while

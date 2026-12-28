@@ -110,6 +110,7 @@ export class JobRunner {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly loadRules: () => Promise<string | null>;
   private readonly mayRun: (job: Job) => boolean;
+  private readonly creatorLeft: ((job: Job) => Promise<boolean>) | null;
   private readonly followUp: ((input: JobFollowUp) => Promise<void>) | null;
   private readonly inlineImages: boolean;
   private readonly now: () => number;
@@ -126,6 +127,8 @@ export class JobRunner {
     loadRules?: () => Promise<string | null>;
     /** False when the job's creator may no longer use the bot; the job is then paused instead of run. */
     mayRun?: (job: Job) => boolean;
+    /** True when the job's creator is no longer in the chat it reports to; the job is then paused instead of run. */
+    creatorLeft?: (job: Job) => Promise<boolean>;
     /** Makes a sent report the start of a conversation with the agent that wrote it. */
     followUp?: (input: JobFollowUp) => Promise<void>;
     /** The delivery shows the local images a report names in place, so a run is told how to name them. */
@@ -140,6 +143,7 @@ export class JobRunner {
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.loadRules = deps.loadRules ?? (async () => null);
     this.mayRun = deps.mayRun ?? (() => true);
+    this.creatorLeft = deps.creatorLeft ?? null;
     this.followUp = deps.followUp ?? null;
     this.inlineImages = deps.inlineImages ?? false;
     this.now = deps.now ?? Date.now;
@@ -199,6 +203,15 @@ export class JobRunner {
       });
       this.log(`[jobs] ${jobId} paused: its creator is no longer allowed to use the bot`);
       return { status: 'skipped', error: 'creator is no longer allowed' };
+    }
+    if (this.creatorLeft && await this.creatorLeft(job).catch(() => false)) {
+      // Where the chat is what lets its members use the bot, leaving it ends that; so does the job.
+      await mutateJob(jobId, (j) => {
+        j.meta.status = 'paused';
+        j.runtime.last_error = '创建者已不在这个会话里，任务已暂停。本实例的 owner 可以删除它，或由还在会话里的人重新创建。';
+      });
+      this.log(`[jobs] ${jobId} paused: its creator is no longer in the chat it reports to`);
+      return { status: 'skipped', error: 'creator left the chat' };
     }
 
     const runId = randomUUID();

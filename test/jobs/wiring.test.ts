@@ -218,3 +218,23 @@ test('an emoji on a report, or on an answer under it, belongs to that report\'s 
     assert.equal(b.requests.at(-1)!.resumeSessionId, 'sid-run');
   }
 });
+
+test('a job of someone who is allowed only through a group is paused once they have left it; someone allowed by name is not asked about', async () => {
+  const { app } = await makeApp(async () => okRun('sid-job', 'report'));
+  const { seedJob } = await import('./kit.js');
+  const asked: string[] = [];
+  (app.channel.getClient() as any).im.v1.chatMembers = {
+    get: async (args: any) => { asked.push(args.path.chat_id); return { data: { items: [{ member_id: 'ou_still_here', name: 'Here' }], has_more: false } }; },
+  };
+  await app.access.mutate({ action: 'add', list: 'allowed_chat_ids', value: 'oc_team', updatedBy: 'test' });
+  await app.access.mutate({ action: 'add', list: 'allowed_user_ids', value: 'ou_named', updatedBy: 'test' });
+  const left = await seedJob({ meta: { name: 'Left', created_by: 'ou_left', target_chat_id: 'oc_team' } });
+  const here = await seedJob({ meta: { name: 'Here', created_by: 'ou_still_here', target_chat_id: 'oc_team' } });
+  const named = await seedJob({ meta: { name: 'Named', created_by: 'ou_named', target_chat_id: 'oc_named_dm' } });
+
+  assert.equal((await app.jobs!.runner.run(left.meta.id, 'schedule')).status, 'skipped');
+  assert.equal((await readJob(left.meta.id))?.meta.status, 'paused');
+  assert.equal((await app.jobs!.runner.run(here.meta.id, 'schedule')).status, 'success');
+  assert.equal((await app.jobs!.runner.run(named.meta.id, 'schedule')).status, 'success');
+  assert.deepEqual(asked, ['oc_team'], 'Feishu was asked once, and only about the chat that grants access');
+});

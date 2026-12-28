@@ -107,6 +107,7 @@
 | `LARK_CRON_ENABLED` | `true` | 是否开启定时任务（按计划运行并把报告发到目标会话）。 |
 | `LARK_CRON_SCAN_INTERVAL` | `60` | 扫描到期任务的间隔（秒），最小 5。 |
 | `LARK_CRON_MAX_LATENESS_HOURS` | `6` | 启动时补跑错过的任务：只补最近一次，且错过的时间不超过这么多小时。 |
+| `LARK_CRON_MIN_INTERVAL_MINUTES` | `5` | 定时任务两次运行之间最短隔多少分钟。能和机器人对话的人都能创建任务，每次运行都是一轮 agent，所以有个下限；更密的时间表在创建和修改时会被拒绝，已有的任务不受影响。最小 1。 |
 | `LARK_CRON_MAX_JOBS_PER_USER` | `50` | 每个用户最多能创建的定时任务数。 |
 
 ## 按 agent 配置

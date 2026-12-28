@@ -218,3 +218,22 @@ function appendInlineCodeRanges(line: string, offset: number, ranges: ProtectedR
     cursor = end + runLength;
   }
 }
+
+// Added for lark-connector: everything below.
+// In a JSON text the quotes around the value are escaped, hence the optional backslashes.
+const MENTION_ALL = /<at\s+(?:user_id|open_id|id|email)\s*=\s*\\?["']?all\\?["']?\s*(?:\/>|>(?:([^<]*)<\/at\s*>)?)/gi;
+
+/**
+ * What is about to be sent, with every mention of everyone in the chat turned into plain words. The text
+ * an agent writes is not the connector's own: an agent that was talked into it, or that quotes what it
+ * read, must not be able to notify a whole group. Takes a text, or anything that holds texts (a card).
+ */
+export function withoutMentionAll<T>(value: T, depth = 0): T {
+  if (typeof value === 'string') {
+    return value.replace(MENTION_ALL, (_tag, inner: string | undefined) => `@${(inner ?? '').replace(/^@/, '').trim() || '所有人'}`) as T;
+  }
+  if (!value || typeof value !== 'object' || depth > 12) return value;
+  if (Array.isArray(value)) return value.map((item) => withoutMentionAll(item, depth + 1)) as T;
+  return Object.fromEntries(Object.entries(value).map(([key, held]) => [key, withoutMentionAll(held, depth + 1)])) as T;
+}
+

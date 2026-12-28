@@ -9,6 +9,7 @@ import {
 import { LarkTransportCardContext } from './lark-transport-card-context.js';
 import { createLarkCliUserMessageFetcher } from './lark-user-message-fetch.js';
 import { formatSdkFallbackLog } from './lark-transport-diagnostics.js';
+import { withoutMentionAll } from './outbound-mentions.js';
 import {
   editMessageViaRaw,
   recallMessageViaRaw,
@@ -197,7 +198,10 @@ class DefaultLarkTransport implements LarkTransport {
     while (this.goneTargets.size > GONE_TARGETS) this.goneTargets.delete(this.goneTargets.keys().next().value as string);
   }
 
-  async sendMessage(request: LarkTransportSendRequest): Promise<LarkTransportSendResult> {
+  async sendMessage(asked: LarkTransportSendRequest): Promise<LarkTransportSendResult> {
+    // Added for lark-connector: nothing that leaves here notifies everyone in a chat. Checked at the last
+    // step, so that it holds for answers, notices, progress and whatever is added later.
+    const request = { ...asked, input: withoutMentionAll(asked.input) };
     // Added for lark-connector: a reply inside a thread.
     if (request.replyTo && request.threadAnchors && this.rawClient) {
       const anchors = [...new Set(request.threadAnchors)].filter((id) => id && id !== request.replyTo);
@@ -306,7 +310,8 @@ class DefaultLarkTransport implements LarkTransport {
     throw new Error(`Chat ${chatId} roster exceeds the safe pagination limit`);
   }
 
-  async editMessage(request: { messageId: string; text: string }): Promise<void> {
+  async editMessage(asked: { messageId: string; text: string }): Promise<void> {
+    const request = withoutMentionAll(asked); // Added for lark-connector, as in sendMessage.
     if (this.sdkChannel?.editMessage) {
       await this.sdkChannel.editMessage(request.messageId, request.text);
       return;
@@ -314,7 +319,8 @@ class DefaultLarkTransport implements LarkTransport {
     await editMessageViaRaw(this.requireRawClient(), request);
   }
 
-  async updateCard(request: { messageId: string; card: object | string }): Promise<void> {
+  async updateCard(asked: { messageId: string; card: object | string }): Promise<void> {
+    const request = withoutMentionAll(asked); // Added for lark-connector, as in sendMessage.
     if (this.sdkChannel?.updateCard) {
       const card = typeof request.card === 'string' ? JSON.parse(request.card) : request.card;
       await this.sdkChannel.updateCard(request.messageId, card);
@@ -359,6 +365,10 @@ class DefaultLarkTransport implements LarkTransport {
   }
 
   async downloadResource(messageId: string, fileKey: string, resourceType: 'image' | 'file'): Promise<unknown> {
+    // Changed for lark-connector: the platform's own client first. It hands the file over as a stream, which
+    // is cut off at the size limit while it is written; the channel SDK reads the whole file into memory
+    // before anything can say it is too large.
+    if (this.rawClient) return await downloadResourceViaRaw(this.rawClient, messageId, fileKey, resourceType);
     if (this.sdkChannel?.downloadResource) {
       return await this.sdkChannel.downloadResource(messageId, fileKey, resourceType);
     }

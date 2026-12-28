@@ -175,3 +175,61 @@ test('a run whose report did not arrive is not shown as a plain success: get_job
   const waiting = await seedJob({ meta: { name: 'Noon note', created_by: 'ou_alice', target_chat_id: 'oc_dm_alice' }, runtime: { last_run_at: '2026-06-01T01:00:00.000Z', run_status: 'success', delivery_status: 'sending', delivery_error: null } });
   assert.match((await act({ type: 'get_job', job_id: waiting.meta.id })).notice ?? '', /报告还没有送达/);
 });
+
+// The owner's reach over every job on the instance belongs to the owner's own direct chat. In a group the
+// agent reads what other members wrote; with that reach it could be talked into showing or deleting a job
+// that has nothing to do with the group.
+test('in a group the owner manages the jobs of that group and nothing else on the instance', async () => {
+  const handlers = jobActionHandlers({
+    currentTarget: async () => ({ agentId: 'a', modelName: null }), isUsableAgent: () => true,
+    startRun: () => 'started', isOwner: (id) => id === 'ou_owner',
+  });
+  const act = (action: Record<string, unknown>, ctx: Partial<ActionContext>): Promise<ActionResult> =>
+    handlers.find((h) => h.type === action.type)!.handle(action as never, { chatId: 'oc_team', chatType: 'group', replyTo: 'om_1', senderId: 'ou_owner', cwd: '/tmp', currentImagePaths: [], ...ctx });
+  const elsewhere = await seedJob({ meta: { name: 'Private digest', created_by: 'ou_owner', target_chat_id: 'oc_dm_owner', prompt: 'SECRET-PRIVATE-PROMPT' } });
+  const others = await seedJob({ meta: { name: 'Other team', created_by: 'ou_carol', target_chat_id: 'oc_other', prompt: 'SECRET-OTHER-PROMPT' } });
+  const here = await seedJob({ meta: { name: 'Team report', created_by: 'ou_bob', target_chat_id: 'oc_team', prompt: 'SECRET-BOB-PROMPT' } });
+  const inGroup = {};
+
+  for (const job of [elsewhere, others]) {
+    for (const type of ['get_job', 'run_job', 'disable_job', 'delete_job']) {
+      const result = await act({ type, job_id: job.meta.id }, inGroup);
+      assert.equal(result.ok, false, `${type} ${job.meta.name}`);
+      assert.doesNotMatch(`${result.message} ${result.notice ?? ''}`, /SECRET|Private digest|Other team/, `${type} says nothing about a job of another chat`);
+    }
+    assert.equal((await act({ type: 'update_job', job_id: job.meta.id, new_name: 'Taken over' }, inGroup)).ok, false);
+    assert.ok(await readJob(job.meta.id), 'still there');
+  }
+  // A job of this group, made by someone else: the owner sees it as any member does, and may stop it.
+  const seen = await act({ type: 'get_job', job_id: here.meta.id }, inGroup);
+  assert.equal(seen.ok, true);
+  assert.doesNotMatch(seen.notice ?? '', /SECRET-BOB-PROMPT/);
+  assert.equal((await act({ type: 'disable_job', job_id: here.meta.id }, inGroup)).ok, true);
+  assert.equal((await readJob(here.meta.id))?.meta.status, 'paused');
+  assert.equal((await act({ type: 'delete_job', job_id: here.meta.id }, inGroup)).ok, true);
+
+  // From the owner's own direct chat everything is in reach, as before.
+  const direct = { chatId: 'oc_dm_owner', chatType: 'p2p' as const };
+  assert.match((await act({ type: 'get_job', job_id: others.meta.id }, direct)).notice ?? '', /SECRET-OTHER-PROMPT/);
+  assert.equal((await act({ type: 'delete_job', job_id: others.meta.id }, direct)).ok, true);
+});
+
+// Every run of a prompt job is an agent turn on the owner's account. Anyone who may talk to the bot can
+// create jobs, so how often one may run has a floor (LARK_CRON_MIN_INTERVAL_MINUTES, five minutes unless set).
+test('a schedule that would run more often than every five minutes is refused, when a job is created and when it is changed', async () => {
+  const { act } = await setup();
+  for (const schedule of ['every 1m', '* * * * *', '*/2 * * * *', '0,1 9 * * *']) {
+    const refused = await act({ ...create, name: `Too often ${schedule}`, schedule });
+    assert.equal(refused.ok, false, schedule);
+    assert.match(refused.message, /5 minutes/, schedule);
+  }
+  assert.equal((await listAllJobs()).length, 0);
+  for (const schedule of ['every 5m', '*/10 * * * *', 'daily at 09:00', '0 9,18 * * 1-5']) assert.equal((await act({ ...create, name: `Fine ${schedule}`, schedule })).ok, true, schedule);
+
+  const job = (await listAllJobs())[0]!;
+  const changed = await act({ type: 'update_job', job_id: job.meta.id, schedule: '* * * * *' });
+  assert.equal(changed.ok, false);
+  assert.match(changed.message, /5 minutes/);
+  assert.equal((await readJob(job.meta.id))?.meta.schedule, job.meta.schedule, 'the job keeps the schedule it had');
+  assert.equal((await act({ type: 'upsert_job', name: job.meta.name, job_type: 'prompt', schedule: 'every 1m', prompt: 'x' })).ok, false);
+});

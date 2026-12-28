@@ -79,3 +79,33 @@ test('what the SDK says a refused request was for stays in front of the line', (
   assert.equal(lines.length, 1);
   assert.match(lines[0]!, /\[ws\] pull connect config failed · request failed: HTTP 502 · GET \/open-apis\/x\/y$/);
 });
+
+// The SDK logs more than failures: a warning can carry the request it was about, a debug line the address
+// of the long connection. A credential in any of them would sit in a log file that agents can be asked to read.
+test('no credential reaches the log through any level of the SDK logger, whatever shape it comes in', () => {
+  const logger = buildSdkChannelOptions().logger as any;
+  const token = 't-g1041bcdEFGHijklMNOPqrstUVWXyz0123456789';
+  const lines = capture(() => {
+    logger.warn(['[http]', `retrying request with Authorization: Bearer ${token}`]);
+    logger.warn(['[http]', { message: 'slow request', config: { url: 'https://open.feishu.cn/open-apis/im/v1/messages', headers: { Authorization: `Bearer ${token}` } } }]);
+    logger.info(['[ws]', 'connecting to wss://msg-frontier.feishu.cn/ws/v2?device_id=77&access_key=AK-very-secret-1234567890&ticket=TK-very-secret-0987654321&service_id=3']);
+    logger.debug(['[ws]', { url: 'wss://msg-frontier.feishu.cn/ws/v2', params: { access_key: 'AK-very-secret-1234567890', ticket: 'TK-very-secret-0987654321' } }]);
+    logger.trace(['[auth]', { app_id: 'cli_sdk_log_app_id', app_secret: 'sdk_log_secret', tenant_access_token: token }]);
+    logger.error(['[http]', `token ${token} was refused`]);
+  });
+  const all = lines.join('\n');
+  assert.equal(lines.length, 6);
+  for (const secret of [token, 'AK-very-secret-1234567890', 'TK-very-secret-0987654321', 'sdk_log_secret']) assert.ok(!all.includes(secret), `${secret.slice(0, 6)}… is in the log:\n${all}`);
+  // What tells one line from another stays readable.
+  assert.match(all, /slow request/);
+  assert.match(all, /device_id=77/);
+  assert.match(all, /service_id=3/);
+  assert.match(all, /cli_sdk_log_app_id/);
+});
+
+test('an ordinary line of the SDK is logged as it was', () => {
+  const logger = buildSdkChannelOptions().logger as any;
+  const lines = capture(() => { logger.info(['[ws]', 'ws client ready']); logger.warn(['[ws]', 'reconnect in 3 s, attempt 2 of t-minus-zero']); });
+  assert.match(lines[0], /\["\[ws\]","ws client ready"\]$/);
+  assert.match(lines[1], /t-minus-zero/);
+});

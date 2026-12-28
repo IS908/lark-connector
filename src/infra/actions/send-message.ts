@@ -123,7 +123,7 @@ async function refusal(real: string, fileIdentity: string, limits: SendLimits, o
  * sandbox, so the turn's boundary is enforced here. Everything is checked on the opened file: what is
  * read later is what was checked, whatever happens to the path in the meantime.
  */
-async function openChecked(source: Source, rawPath: string | undefined, ctx: SendFrom, limits: SendLimits, ownOnly = false): Promise<{ handle: FileHandle; resolved: string } | { error: string }> {
+async function openChecked(source: Source, rawPath: string | undefined, ctx: SendFrom, limits: SendLimits, ownOnly = false, maxBytes?: number): Promise<{ handle: FileHandle; resolved: string } | { error: string }> {
   if (source === 'quoted_message:first_image') return { error: 'source quoted_message:first_image is not supported in this version.' };
   let resolved: string;
   if (source === 'current_message:first_image') {
@@ -146,6 +146,10 @@ async function openChecked(source: Source, rawPath: string | undefined, ctx: Sen
     if (identity(await fs.lstat(real, { bigint: true })) !== identity(opened)) return { error: 'The file changed while it was being checked. Try again.' };
     const reason = await refusal(real, identity(opened), limits, ctx.ownDirs ?? [ctx.cwd], ownOnly);
     if (reason) return { error: REFUSALS[reason] };
+    // After the checks on whose file it is: the size of a file that may not be sent is nobody's business.
+    if (maxBytes !== undefined && opened.size > BigInt(maxBytes)) {
+      return { error: `The file is too large to send: ${(Number(opened.size) / MB).toFixed(1)} MB, and the largest Feishu takes here is ${Math.floor(maxBytes / MB)} MB.` };
+    }
     const checked = handle;
     handle = null;
     return { handle: checked, resolved };
@@ -168,8 +172,15 @@ async function stage(handle: FileHandle, name: string, stagingDir: string): Prom
 /** Where a turn sends from: what its relative paths resolve against, and the directories that are its own. */
 export type SendFrom = Pick<ActionContext, 'cwd' | 'ownDirs' | 'currentImagePaths'>;
 
+const MB = 1024 * 1024;
+/** What Feishu takes in one upload. Checked before a file is copied aside and read, not left to the upload to refuse. */
+export const MAX_SEND_FILE_BYTES = 30 * MB;
+export const MAX_SEND_IMAGE_BYTES = 10 * MB;
+
 interface PrepareDeps {
   limits: SendLimits;
+  /** The largest file to accept. */
+  maxBytes?: number;
   stagingDir?: string;
   /** Only a file inside one of the turn's own directories: stricter than the action, which also sends from elsewhere on the machine. */
   ownOnly?: boolean;
@@ -187,7 +198,7 @@ export async function prepareLocalFile(rawPath: string, from: SendFrom, deps: Pr
 async function prepareFile(
   source: Source, rawPath: string | undefined, from: SendFrom, deps: PrepareDeps, staged: string[],
 ): Promise<{ path: string } | { error: string }> {
-  const opened = await openChecked(source, rawPath, from, deps.limits, deps.ownOnly);
+  const opened = await openChecked(source, rawPath, from, deps.limits, deps.ownOnly, deps.maxBytes);
   if ('error' in opened) return opened;
   try {
     if (!deps.stagingDir) return { path: opened.resolved };
@@ -217,8 +228,8 @@ export function sendMessageHandler(deps: {
   const limits: SendLimits = { protectedPaths: deps.protectedPaths ?? [], chatAreas: deps.chatAreas ?? [] };
 
   /** The path to upload for one named file, or why not. Copies made on the way are recorded in `staged`. */
-  const prepare = (source: Source, rawPath: string | undefined, ctx: ActionContext, staged: string[]): Promise<{ path: string } | { error: string }> => (
-    prepareFile(source, rawPath, ctx, { limits, ...(deps.stagingDir ? { stagingDir: deps.stagingDir } : {}) }, staged)
+  const prepare = (source: Source, rawPath: string | undefined, ctx: ActionContext, staged: string[], kind: 'file' | 'image'): Promise<{ path: string } | { error: string }> => (
+    prepareFile(source, rawPath, ctx, { limits, maxBytes: kind === 'image' ? MAX_SEND_IMAGE_BYTES : MAX_SEND_FILE_BYTES, ...(deps.stagingDir ? { stagingDir: deps.stagingDir } : {}) }, staged)
   );
 
   return {
@@ -256,14 +267,14 @@ export function sendMessageHandler(deps: {
           parts.push({ type: 'text', text: part.text });
           continue;
         }
-        const resolved = await prepare(part.source, part.path, ctx, staged);
+        const resolved = await prepare(part.source, part.path, ctx, staged, 'image');
         if ('error' in resolved) return fail(resolved.error);
         parts.push({ type: 'image', path: resolved.path, ...(part.alt ? { alt: part.alt } : {}) });
       }
       expectedFiles = parts.filter((p) => p.type === 'image').length;
       request = { ...base, richParts: parts };
     } else {
-      const resolved = await prepare(message.source, message.path, ctx, staged);
+      const resolved = await prepare(message.source, message.path, ctx, staged, message.kind);
       if ('error' in resolved) return fail(resolved.error);
       expectedFiles = 1;
       request = { ...base, text: message.text ?? '', files: [{ path: resolved.path, type: message.kind }] };

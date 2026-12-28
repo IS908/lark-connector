@@ -2,7 +2,7 @@
 import { createLarkChannel, type LarkChannelOptions } from '@larksuite/channel';
 import { LoggerLevel } from '@larksuiteoapi/node-sdk';
 import { appConfig } from '../../config.js';
-import { redactErrorForLog } from './safe-log.js';
+import { redactErrorForLog, redactForLog } from './safe-log.js';
 
 // Changed for lark-connector: every line carries the time. Most of what the SDK logs is about the
 // connection, and "it stopped answering after I changed networks" cannot be traced without it.
@@ -18,16 +18,17 @@ function makeSdkChannelLogger(prefix: string) {
         if (noticeShown) return;
         noticeShown = true;
       }
-      console.error(`[${prefix}] ${at()}`, ...args);
+      console.error(`[${prefix}] ${at()}`, ...args.map((arg) => redactForLog(arg)));
     },
-    warn: (...args: any[]) => console.error(`[${prefix}][warn] ${at()}`, ...args),
+    // Changed for lark-connector: every level goes through the same removal of credentials, not only errors.
+    warn: (...args: any[]) => console.error(`[${prefix}][warn] ${at()}`, ...args.map((arg) => redactForLog(arg))),
     error: (...args: any[]) => {
       const refused = describeRefusedRequest(args);
       if (refused) console.error(`[${prefix}][error] ${at()} ${refused}`);
-      else console.error(`[${prefix}][error] ${at()}`, ...args.map(redactErrorForLog));
+      else console.error(`[${prefix}][error] ${at()}`, ...args.map((arg) => redactForLog(arg)));
     },
-    debug: (...args: any[]) => console.error(`[${prefix}][debug] ${at()}`, ...args),
-    trace: (...args: any[]) => console.error(`[${prefix}][trace] ${at()}`, ...args),
+    debug: (...args: any[]) => console.error(`[${prefix}][debug] ${at()}`, ...args.map((arg) => redactForLog(arg))),
+    trace: (...args: any[]) => console.error(`[${prefix}][trace] ${at()}`, ...args.map((arg) => redactForLog(arg))),
   };
 }
 

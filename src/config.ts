@@ -102,6 +102,7 @@ export interface AppConfig {
   cronEnabled: boolean;
   cronScanIntervalSeconds: number;
   cronMaxLatenessHours: number;
+  cronMinIntervalMinutes: number;
   cronMaxJobsPerUser: number;
 }
 

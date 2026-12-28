@@ -13,6 +13,7 @@ import {
   mutateJob,
   normalizeJobTimezone,
   readJob,
+  shortestScheduleGapMs,
   jobIdForName,
   writeJob,
   type Job,
@@ -31,6 +32,7 @@ export type JobServiceErrorCode =
   | 'unknown_agent'
   | 'invalid_timezone'
   | 'invalid_schedule'
+  | 'schedule_too_frequent'
   | 'job_limit_reached'
   | 'job_exists'
   | 'job_not_found'
@@ -159,6 +161,8 @@ function validateJobDefinition(input: NewJobFileInput): JobServiceResult<Normali
 
   try {
     const expanded = expandSchedule(input.schedule, timezone);
+    const tooFrequent = scheduleTooFrequentError(expanded.cron, timezone);
+    if (tooFrequent) return tooFrequent;
     const nextRunAt = computeNextRun(expanded.cron, timezone);
     return {
       ok: true,
@@ -200,6 +204,20 @@ function buildJobFile(
     },
     runtime: createInitialJobRuntime(normalized.nextRunAt),
   };
+}
+
+/**
+ * Added for lark-connector: a schedule may not run more often than LARK_CRON_MIN_INTERVAL_MINUTES. Anyone
+ * who may talk to the bot can create jobs, and every run of one is an agent turn as the machine's user.
+ */
+function scheduleTooFrequentError(cron: string, timezone: string): JobServiceError | null {
+  const floorMinutes = appConfig.cronMinIntervalMinutes;
+  const gapMinutes = shortestScheduleGapMs(cron, timezone) / 60_000;
+  if (gapMinutes >= floorMinutes) return null;
+  return serviceError(
+    'schedule_too_frequent',
+    `This schedule would run ${gapMinutes <= 1 ? 'every minute' : `${gapMinutes} minutes apart`}; the shortest interval allowed is ${floorMinutes} minutes (LARK_CRON_MIN_INTERVAL_MINUTES, set by the operator).`,
+  );
 }
 
 /** One creator may hold at most LARK_CRON_MAX_JOBS_PER_USER jobs, active or paused. */
@@ -377,11 +395,11 @@ function normalizeUpdateSchedule(
   }
 
   try {
-    return {
-      ok: true,
-      requestedTimezone,
-      expandedSchedule: expandSchedule(updates.schedule, requestedTimezone ?? jobTimezone(job.meta)),
-    };
+    const timezone = requestedTimezone ?? jobTimezone(job.meta);
+    const expandedSchedule = expandSchedule(updates.schedule, timezone);
+    const tooFrequent = scheduleTooFrequentError(expandedSchedule.cron, timezone);
+    if (tooFrequent) return tooFrequent;
+    return { ok: true, requestedTimezone, expandedSchedule };
   } catch (err) {
     return serviceError('invalid_schedule', `Invalid schedule: ${errorMessage(err, updates.schedule)}`);
   }
