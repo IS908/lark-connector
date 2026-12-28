@@ -3,6 +3,7 @@ import path from 'node:path';
 import { AgentTurnRunner, chatAreas, outboxDir, protectedPaths, resolveTarget } from '../app/agent-turn-runner.js';
 import { CommandHandler } from '../app/command-handler.js';
 import { createJobDelivery } from '../app/job-delivery.js';
+import { createChatMembership } from '../app/job-membership.js';
 import { followUpThread, JOB_FOLLOW_UP_MAX_AGE_MS, registerJobFollowUp, removeJobFollowUps, sweepJobFollowUps } from '../app/job-follow-up.js';
 import { JobRunner, jobWorkDir } from '../app/job-runner.js';
 import { JobScheduler } from '../app/job-scheduler.js';
@@ -145,6 +146,7 @@ export async function createApp(opts: AppOptions): Promise<App> {
 
   let jobs: App['jobs'] = null;
   if (config.cronEnabled) {
+    const membership = createChatMembership({ members: (chatId) => channel.getLarkTransport().getChatMembers(chatId), log });
     const jobRunner = new JobRunner({
       config, runner, registry, log,
       delivery: createJobDelivery({ sendReply, inlineImages, workDir: (job) => jobWorkDir(config.agentCwd, job.meta.id), log, ...online }),
@@ -152,6 +154,11 @@ export async function createApp(opts: AppOptions): Promise<App> {
       loadRules: () => readOperatorRules(config.agentRulesFile),
       // The same rule that decides whether a message is accepted, applied to the job's creator and its chat at run time.
       mayRun: (job) => accessControlStore.allowsMessage(job.meta.created_by, job.meta.target_chat_id),
+      // Asked only where the chat is what lets the creator use the bot. Someone allowed by name, the owner,
+      // or anyone on an instance open to all loses nothing by leaving a chat, and Feishu is not asked.
+      creatorLeft: async (job) => job.meta.created_by !== config.ownerOpenId
+        && !accessControlStore.allowsMessage(job.meta.created_by, '')
+        && await membership.left(job.meta.target_chat_id, job.meta.created_by),
       followUp: (input) => registerJobFollowUp(sessions, input),
     });
     jobs = { runner: jobRunner, scheduler: new JobScheduler({ config, jobRunner, log, ...online }) };

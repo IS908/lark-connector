@@ -96,3 +96,13 @@ test('a work directory outside the chat areas is the turn\'s own too: a project 
   assert.match(resolved.problems[0], /x\.png: .*not inside the working directory of this turn/);
   await resolved.cleanup();
 });
+
+test('an image larger than Feishu takes is refused before it is copied aside', async () => {
+  const { put, staging, resolve, own } = layout();
+  const huge = put('workdir', 'oc_1', 'huge.png');
+  fs.truncateSync(huge, 11 * 1024 * 1024);
+  const resolved = await resolve(`![big](${huge})`, own);
+  assert.deepEqual(resolved.images.map((i) => Boolean(i.path)), [false]);
+  assert.match(resolved.problems.join(' '), /10 MB/);
+  assert.deepEqual(fs.existsSync(staging) ? fs.readdirSync(staging) : [], [], 'nothing was copied');
+});

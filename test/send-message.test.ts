@@ -301,3 +301,25 @@ test('a second name for another chat\'s file inside the chat\'s own directory is
   assert.match(r.message, /more than one name/);
   assert.equal(sent.length, 0);
 });
+
+// Feishu takes files up to 30 MB and images up to 10 MB. Without a check here a file of any size is first
+// copied aside and read into memory, and only then refused by the upload.
+test('a file larger than Feishu takes is refused before anything is copied or sent, with the limit in the message', async () => {
+  const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'send-message-staging-'));
+  const sent: ReplyRequest[] = [];
+  const handler = sendMessageHandler({ sendReply: async (request) => { sent.push(request); return { sentCount: 1, statusText: 'sent', fileSentCount: 1 }; }, stagingDir: staging });
+  const sized = (name: string, mb: number): string => { const p = path.join(dir, name); fs.writeFileSync(p, ''); fs.truncateSync(p, mb * 1024 * 1024); return p; };
+
+  const big = await handler.handle({ type: 'send_message', message: { kind: 'file', source: 'local_path', path: sized('dump.bin', 31) } }, ctx());
+  assert.equal(big.ok, false);
+  assert.match(big.message, /30 MB/);
+  const picture = await handler.handle({ type: 'send_message', message: { kind: 'image', source: 'local_path', path: sized('huge.png', 11) } }, ctx());
+  assert.equal(picture.ok, false);
+  assert.match(picture.message, /10 MB/);
+  const inRich = await handler.handle({ type: 'send_message', message: { kind: 'rich', parts: [{ type: 'text', text: 'see' }, { type: 'image', source: 'local_path', path: sized('huge2.png', 11) }] } }, ctx());
+  assert.equal(inRich.ok, false);
+  assert.deepEqual([sent.length, fs.readdirSync(staging).length], [0, 0], 'nothing sent, nothing copied aside');
+
+  const fine = await handler.handle({ type: 'send_message', message: { kind: 'file', source: 'local_path', path: sized('ok.bin', 29) } }, ctx());
+  assert.equal(fine.ok, true);
+});

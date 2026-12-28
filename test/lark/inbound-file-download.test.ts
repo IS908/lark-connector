@@ -13,6 +13,7 @@ import {
 } from '../../src/infra/lark/inbound-attachment-downloader.js';
 import { prepareInboundTurn } from '../../src/infra/lark/inbound-turn-pipeline.js';
 import type { LarkMessage } from '../../src/infra/lark/lark-message.js';
+import { createSdkLarkTransport } from '../../src/infra/lark/lark-transport.js';
 
 const tmpInbox = (): string => fs.mkdtempSync(path.join(os.tmpdir(), 'inbound-file-test-'));
 const quiet = { log: () => {} };
@@ -218,4 +219,40 @@ test('an image that fails to download is named among the attachment errors; one 
   assert.ok(message.imagePath, 'the image that arrived is there');
   assert.equal(message.attachmentErrors?.length, 1);
   assert.match(message.attachmentErrors![0]!, /b\.png.*permission denied/);
+});
+
+// The channel SDK hands a download over as one buffer: the whole file is in memory before anything can
+// say it is too large. The platform's own client hands it over as a stream, which is cut off at the limit.
+test('an attachment is fetched as a stream, so one larger than the limit is given up at the limit and never held in memory', async () => {
+  const MB = 1024 * 1024;
+  let produced = 0;
+  const endless = () => Readable.from((async function* () { for (;;) { produced += MB; yield Buffer.alloc(MB, 1); } })());
+  const raw = { im: { v1: { messageResource: { get: async () => ({ getReadableStream: endless, headers: {} }) } } } };
+  const sdkChannel = { downloadResource: async () => { throw new Error('the whole file was asked for as one buffer'); } };
+  const transport = createSdkLarkTransport(sdkChannel as never, raw as never, {});
+
+  const message: InboundAttachmentMessage = { messageId: 'om_big', chatId: 'oc_test' };
+  await addSdkFileDownloads(message, [{ type: 'file', fileKey: 'file_big', fileName: 'big.bin' }], transport, { ...quiet, inboxDir: tmpInbox(), maxBytes: 2 * MB });
+  assert.equal(message.filePaths, undefined);
+  assert.match(message.attachmentErrors?.[0] ?? '', /larger than/);
+  assert.ok(produced <= 6 * MB, `read ${produced / MB} MB of a file limited to 2 MB`);
+});
+
+test('prepareInboundTurn fetches attachments through the transport, not as a buffer from the channel SDK', async () => {
+  const body = Buffer.from('streamed,file\n');
+  const message: LarkMessage = { messageId: 'om_pipeline_stream', chatId: 'oc_pipeline_stream', chatType: 'p2p', senderId: 'ou_sender', text: '', messageType: 'file', rawContent: '{}' };
+  await prepareInboundTurn(message, {
+    latestMessageTracker: { record: () => {} },
+    ackReactions: new AckReactionTracker(),
+    larkTransport: {
+      addReaction: async () => undefined, removeReaction: async () => {}, fetchMessageText: async () => null, fetchMessageContext: async () => null,
+      downloadResource: async () => ({ getReadableStream: () => Readable.from([body]), headers: {} }),
+    } as any,
+    chatTypeCache: { set: () => {} },
+  }, {
+    resources: [{ type: 'file', fileKey: 'file_s', fileName: 's.csv' }],
+    sdkChannel: { downloadResource: async () => { throw new Error('the whole file was asked for as one buffer'); } } as any,
+  });
+  assert.equal(message.attachmentErrors, undefined);
+  assert.deepEqual(fs.readFileSync(message.filePaths![0]), body);
 });

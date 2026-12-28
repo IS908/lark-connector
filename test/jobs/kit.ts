@@ -38,7 +38,7 @@ export async function jobKit(spawn: SpawnFn, opts: {
   agents?: Record<string, FakeAdapterOptions>; env?: Record<string, string>;
   deliver?: (job: Job, report: JobReport) => Promise<{ status: 'sent' | 'failed' | 'target-gone'; error?: string; messageIds?: string[] }>;
   /** Keep the job files of the previous kit: a second runner over the same files stands for a restarted process. */
-  keepJobs?: boolean; loadRules?: () => Promise<string | null>; mayRun?: (job: Job) => boolean; now?: () => number;
+  keepJobs?: boolean; loadRules?: () => Promise<string | null>; mayRun?: (job: Job) => boolean; creatorLeft?: (job: Job) => Promise<boolean>; now?: () => number;
   /** The delivery shows the images a report names in place. */
   inlineImages?: boolean;
 } = {}) {
@@ -55,7 +55,7 @@ export async function jobKit(spawn: SpawnFn, opts: {
     config: kit.config, runner: kit.runner, registry: kit.registry, delivery, log: (l) => logs.push(l),
     followUp: (input) => registerJobFollowUp(kit.sessions, input),
     sleep: async (ms) => { sleeps.push(ms); },
-    ...(opts.loadRules ? { loadRules: opts.loadRules } : {}), ...(opts.mayRun ? { mayRun: opts.mayRun } : {}), ...(opts.now ? { now: opts.now } : {}),
+    ...(opts.loadRules ? { loadRules: opts.loadRules } : {}), ...(opts.mayRun ? { mayRun: opts.mayRun } : {}), ...(opts.creatorLeft ? { creatorLeft: opts.creatorLeft } : {}), ...(opts.now ? { now: opts.now } : {}),
     ...(opts.inlineImages ? { inlineImages: true } : {}),
   });
   return { kit, jobRunner, delivered, sleeps, logs, jobsDir: appConfig.jobsDir };

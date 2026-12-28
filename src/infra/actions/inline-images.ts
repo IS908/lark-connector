@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { localImageTargets } from '../lark/feishu-card.js';
 import type { ReplyInlineImage } from '../lark/reply-sender.js';
-import { prepareLocalFile, type SendLimits } from './send-message.js';
+import { MAX_SEND_IMAGE_BYTES, prepareLocalFile, type SendLimits } from './send-message.js';
 
 /** The images of one answer, ready for the reply sender. */
 export interface InlineImages {
@@ -59,7 +59,7 @@ export function inlineImageResolver(deps: {
       }
       const prepared = await prepareLocalFile(
         target, { cwd: from.cwd, ...(from.ownDirs ? { ownDirs: from.ownDirs } : {}), currentImagePaths: [] },
-        { limits, ownOnly: true, ...(deps.stagingDir ? { stagingDir: deps.stagingDir } : {}) }, staged,
+        { limits, ownOnly: true, maxBytes: MAX_SEND_IMAGE_BYTES, ...(deps.stagingDir ? { stagingDir: deps.stagingDir } : {}) }, staged,
       );
       if ('error' in prepared) {
         refused(prepared.error);

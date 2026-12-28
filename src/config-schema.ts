@@ -190,6 +190,8 @@ export const GLOBAL_CONFIG_ITEMS: readonly ConfigItem[] = [
     zh: '扫描到期任务的间隔（秒），最小 5。', en: 'Seconds between scans for due jobs. Minimum 5.' }),
   item({ env: 'LARK_CRON_MAX_LATENESS_HOURS', field: 'cronMaxLatenessHours', kind: 'int', min: 0, group: 'Scheduled jobs', default: 6,
     zh: '启动时补跑错过的任务：只补最近一次，且错过的时间不超过这么多小时。', en: 'On startup a missed run is made up only if it is at most this many hours late (latest slot only).' }),
+  item({ env: 'LARK_CRON_MIN_INTERVAL_MINUTES', field: 'cronMinIntervalMinutes', kind: 'int', min: 1, group: 'Scheduled jobs', default: 5,
+    zh: '定时任务两次运行之间最短隔多少分钟。能和机器人对话的人都能创建任务，每次运行都是一轮 agent，所以有个下限；更密的时间表在创建和修改时会被拒绝，已有的任务不受影响。最小 1。', en: 'The shortest time, in minutes, between two runs of a scheduled job. Anyone who may talk to the bot can create jobs and every run is an agent turn, hence a floor; a denser schedule is refused when a job is created or changed, and existing jobs are left as they are. Minimum 1.' }),
   item({ env: 'LARK_CRON_MAX_JOBS_PER_USER', field: 'cronMaxJobsPerUser', kind: 'int', min: 1, group: 'Scheduled jobs', default: 50,
     zh: '每个用户最多能创建的定时任务数。', en: 'Maximum scheduled jobs one user may create.' }),
 ];

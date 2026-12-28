@@ -55,8 +55,11 @@ export async function prepareInboundTurn(
   // acknowledged later, if the agent gets to work on it: see `acknowledgeInboundMessage`.
   if (!message.unmentionedGroupTrigger) addAckReaction(message, deps);
 
-  await addSdkImageDownloads(message, source.resources ?? [], source.sdkChannel);
-  await addSdkFileDownloads(message, source.resources ?? [], source.sdkChannel);
+  // Changed for lark-connector: through the transport where it can download, which fetches a file as a
+  // stream; the channel SDK itself hands it over as one buffer, however large.
+  const downloads = typeof deps.larkTransport.downloadResource === 'function' ? deps.larkTransport : source.sdkChannel;
+  await addSdkImageDownloads(message, source.resources ?? [], downloads);
+  await addSdkFileDownloads(message, source.resources ?? [], downloads);
 
   await addQuotedContext(message, deps.larkTransport, {
     maxDepth: appConfig.quotedContextMaxDepth,

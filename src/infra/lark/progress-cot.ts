@@ -1,4 +1,5 @@
 import type { ProgressHandle, ProgressStep, ProgressView } from '../../app/progress-reporter.js';
+import { withoutMentionAll } from './outbound-mentions.js';
 
 /**
  * Progress as Feishu's own "thinking" bubble: a message that shows a run's steps as they happen and
@@ -403,7 +404,9 @@ export class ProgressCot {
 
   /** One request. An answer that carries an error code is a failure like a refused request. */
   private async request(method: string, url: string, rest: { params?: Record<string, unknown>; data?: unknown }): Promise<unknown> {
-    const response = await this.client().request({ method, url, ...rest }) as { code?: unknown } | undefined;
+    // The bubble does not go through the transport, so what it shows is checked here: a step's text is the
+    // agent's, and must not notify everyone in the chat.
+    const response = await this.client().request({ method, url, ...withoutMentionAll(rest) }) as { code?: unknown } | undefined;
     if (response && typeof response.code === 'number' && response.code !== 0) {
       throw Object.assign(new Error('the interface answered with an error code'), { response: { data: { code: response.code } } });
     }

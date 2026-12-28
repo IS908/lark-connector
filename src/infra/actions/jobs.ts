@@ -128,18 +128,26 @@ export function jobActionHandlers(deps: JobActionDeps): ActionHandler[] {
     : '';
   const scope = (ctx: ActionContext) => ({ caller: ctx.senderId, chatId: ctx.chatId, isPrivateChat: ctx.chatType === 'p2p' });
   const isOwner = (ctx: ActionContext): boolean => deps.isOwner?.(ctx.senderId) === true;
+  /**
+   * The owner's reach over every job on the instance holds in the owner's own direct chat only. In a group
+   * the agent reads what other members wrote, and must not be able to show or remove, on their word, a job
+   * that has nothing to do with that group. There the owner sees what any member sees, and may stop it.
+   */
+  const reachesEverything = (ctx: ActionContext): boolean => isOwner(ctx) && ctx.chatType === 'p2p';
 
   /** A job the sender can see from this chat and owns. Jobs they cannot see are reported as missing. */
   async function owned(ref: { job_id?: string; name?: string }, ctx: ActionContext): Promise<{ job: Job } | { refused: ActionResult }> {
     if (!ref.job_id && !ref.name) return { refused: fail('job_id or name is required.') };
-    if (isOwner(ctx)) {
+    if (reachesEverything(ctx)) {
       const any = await resolveJobReference({ jobId: ref.job_id, name: ref.name });
       return any.ok ? { job: any.job } : { refused: refusal(any) };
     }
     const found = await getVisibleJob({ ...scope(ctx), reference: { jobId: ref.job_id, name: ref.name } });
     if (!found.ok) return { refused: refusal(found) };
-    if (found.job.meta.created_by !== ctx.senderId) return { refused: fail('只有任务的创建者或本实例的 owner 可以这样做。') };
-    return { job: found.job };
+    if (found.job.meta.created_by !== ctx.senderId && !isOwner(ctx)) return { refused: fail('只有任务的创建者或本实例的 owner 可以这样做。') };
+    // What is seen from a chat can be a copy without its body; what is acted on is the job itself.
+    const full = await resolveJobReference({ jobId: found.job.meta.id });
+    return full.ok ? { job: full.job } : { refused: refusal(full) };
   }
 
   async function define(action: z.infer<typeof Schemas.create_job> | z.infer<typeof Schemas.upsert_job>, ctx: ActionContext): Promise<ActionResult> {
@@ -189,7 +197,7 @@ export function jobActionHandlers(deps: JobActionDeps): ActionHandler[] {
     },
     async get_job(action, ctx) {
       if (!action.job_id && !action.name) return fail('job_id or name is required.');
-      if (isOwner(ctx)) {
+      if (reachesEverything(ctx)) {
         const any = await resolveJobReference({ jobId: action.job_id, name: action.name });
         return any.ok ? done(`get_job ${any.job.meta.id}`, details(any.job, true)) : refusal(any);
       }
